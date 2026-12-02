@@ -36,6 +36,12 @@ impl Gb300ModelRunner {
     /// Clear per-slot incremental 128-token sliding-window history at the start of a new sequence.
     #[inline]
     pub fn reset_slot_prefix_blocks(&mut self, seq_slot: usize) {
+        if let Some(flag) = self.slot_encoder_only_skipped.get_mut(seq_slot) {
+            *flag = false;
+        }
+        if let Some(cov) = self.slot_ring_cov.get_mut(seq_slot) {
+            *cov = SlotRingCoverage::default();
+        }
         if let Some(ref mut pool) = self.win_bounce {
             pool.discard_slot(seq_slot);
             if let Some(v) = self.slot_win_blocks.get_mut(seq_slot) {
@@ -70,7 +76,13 @@ impl Gb300ModelRunner {
         if self.is_probe_mode || end_pos == 0 || !end_pos.is_multiple_of(PREFIX_WIN_BLOCK) {
             return Ok(());
         }
-        if seq_slot >= self.slot_win_blocks.len() {
+        if seq_slot >= self.slot_win_blocks.len()
+            || self
+                .slot_encoder_only_skipped
+                .get(seq_slot)
+                .copied()
+                .unwrap_or(false)
+        {
             return Ok(());
         }
         let block_idx = end_pos / PREFIX_WIN_BLOCK - 1;
@@ -242,7 +254,13 @@ impl Gb300ModelRunner {
                 "prefix_save_win_kv",
             )?;
         }
-        let has_mtp = save_mtp && self.dspark.is_some();
+        let slot_cov = self
+            .slot_ring_cov
+            .get(seq_slot)
+            .copied()
+            .unwrap_or_default();
+        let ring_cov = slot_cov.snapshot_at(len, save_mtp && self.dspark.is_some(), WINDOW_RING_CAP);
+        let has_mtp = save_mtp && self.dspark.is_some() && ring_cov.dspark_valid_from < len;
         if has_mtp {
             let dsp = self.dspark.as_ref().expect("dspark loaded for the snapshot path");            for m_lid in 0..ds41::NUM_MTP_LAYERS {
                 let src_off = (m_lid * max_b + seq_slot) * win_elems;
@@ -404,6 +422,7 @@ impl Gb300ModelRunner {
                 engram_hist,
                 window_kv,
                 mtp_window_kv,
+                ring_cov,
                 window_blocks,
                 compress_kv,
                 index_k,
@@ -476,6 +495,14 @@ impl Gb300ModelRunner {
                 continue;
             }
             let (cand_len, is_exact) = if lcp == slen {
+                if !snap.ring_cov.tail_ring_covers_window(
+                    slen,
+                    slen,
+                    PREFIX_WIN_BLOCK,
+                    WINDOW_RING_CAP,
+                ) {
+                    continue;
+                }
                 (slen, true)
             } else {
                 // Arbitrary partial prefix must stop on an EVEN position so ratio-2 compressor
@@ -484,8 +511,12 @@ impl Gb300ModelRunner {
                 if even_lcp < 64 {
                     continue;
                 }
-                let in_tail_ring = even_lcp.saturating_sub(PREFIX_WIN_BLOCK)
-                    >= slen.saturating_sub(WINDOW_RING_CAP);
+                let in_tail_ring = snap.ring_cov.tail_ring_covers_window(
+                    even_lcp,
+                    slen,
+                    PREFIX_WIN_BLOCK,
+                    WINDOW_RING_CAP,
+                );
                 let blk_cov = snap.window_blocks.len() * PREFIX_WIN_BLOCK;
                 if !in_tail_ring && even_lcp > blk_cov {
                     even_lcp = blk_cov;
@@ -521,6 +552,7 @@ impl Gb300ModelRunner {
         let snap = &mut self.prefix_cache[idx];
         snap.last_used = clock;
         let slen = snap.prefix_tokens.len();
+        let snap_ring_cov = snap.ring_cov;
 
         let hist = if best_exact {
             snap.engram_hist
@@ -537,8 +569,12 @@ impl Gb300ModelRunner {
         };
 
         let use_tail_ring = best_exact
-            || best_len.saturating_sub(PREFIX_WIN_BLOCK)
-                >= slen.saturating_sub(WINDOW_RING_CAP);
+            || snap_ring_cov.tail_ring_covers_window(
+                best_len,
+                slen,
+                PREFIX_WIN_BLOCK,
+                WINDOW_RING_CAP,
+            );
         let mut dspark_restored = self.dspark.is_some();
         let win_total = n_layers * win_elems;
         let mtp_total = ds41::NUM_MTP_LAYERS * win_elems;
@@ -555,7 +591,13 @@ impl Gb300ModelRunner {
             .as_mut_slice();
         if use_tail_ring {
             par_copy_u16(&mut bounce_sl[..win_total], &snap.window_kv);
-            if let Some(ref mtp_buf) = snap.mtp_window_kv {
+            let dspark_tail_ok = snap_ring_cov.dspark_tail_ring_covers_window(
+                best_len,
+                slen,
+                PREFIX_WIN_BLOCK,
+                WINDOW_RING_CAP,
+            );
+            if dspark_tail_ok && let Some(ref mtp_buf) = snap.mtp_window_kv {
                 bounce_sl[win_total..win_total + mtp_total].copy_from_slice(mtp_buf);
             } else {
                 dspark_restored = false;
@@ -756,6 +798,17 @@ impl Gb300ModelRunner {
             snap.window_blocks[..keep_blocks].to_vec();
         if let Some(slot_v) = self.slot_win_blocks.get_mut(seq_slot) {
             *slot_v = inherited;
+        }
+        if let Some(cov) = self.slot_ring_cov.get_mut(seq_slot) {
+            *cov = SlotRingCoverage::after_restore(
+                snap_ring_cov,
+                slen,
+                best_len,
+                use_tail_ring,
+                dspark_restored,
+                PREFIX_WIN_BLOCK,
+                WINDOW_RING_CAP,
+            );
         }
 
         self.stream.sync()?;

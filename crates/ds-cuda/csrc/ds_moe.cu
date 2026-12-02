@@ -397,8 +397,8 @@ __global__ void moe_gate_topk_and_group_384_6_kernel(
     __syncthreads();
 
     int32_t* u_exp = group_ws + 1;
-    int32_t* u_cnt = group_ws + 1 + 128;
-    int32_t* u_pairs = group_ws + 1 + 256;
+    int32_t* u_cnt = group_ws + 1 + DS_MAX_MOE_GROUPS;
+    int32_t* u_pairs = group_ws + 1 + 2 * DS_MAX_MOE_GROUPS;
 
     if (fast_384) {
         for (int e = threadIdx.x; e < 384; e += blockDim.x) {
@@ -466,7 +466,7 @@ __global__ void moe_gate_topk_and_group_384_6_kernel(
             while (mask) {
                 int t = __ffs(mask) - 1;
                 mask &= (mask - 1u);
-                u_pairs[g * 16 + p] = (t << 8) | static_cast<int>(s_sk[e][t]);
+                u_pairs[g * DS_MAX_TOKS_PER_GROUP + p] = (t << 8) | static_cast<int>(s_sk[e][t]);
                 ++p;
             }
         }
@@ -535,7 +535,7 @@ __global__ void moe_gate_topk_and_group_384_6_kernel(
         u_exp[g] = s_exp[src];
         int c = s_cnt[src];
         u_cnt[g] = c;
-        for (int p = 0; p < c; ++p) u_pairs[g * 16 + p] = s_pairs[src][p];
+        for (int p = 0; p < c; ++p) u_pairs[g * DS_MAX_TOKS_PER_GROUP + p] = s_pairs[src][p];
     }
 }
 
@@ -556,11 +556,11 @@ __global__ void moe_gate_topk_and_group_kernel(
     int lane = threadIdx.x & 31;
 
     __shared__ int32_t s_tok_idx[16][8];
-    __shared__ int32_t s_exp[64];
-    __shared__ int32_t s_cnt[64];
-    __shared__ int32_t s_pairs[64][16];
-    __shared__ uint8_t s_is_hbm[64];
-    __shared__ int32_t s_order[64];
+    __shared__ int32_t s_exp[128];
+    __shared__ int32_t s_cnt[128];
+    __shared__ int32_t s_pairs[128][DS_MAX_TOKS_PER_GROUP];
+    __shared__ uint8_t s_is_hbm[128];
+    __shared__ int32_t s_order[128];
     __shared__ int32_t s_num_u;
 
     if (tok < m) {
@@ -630,7 +630,7 @@ __global__ void moe_gate_topk_and_group_kernel(
                         break;
                     }
                 }
-                if (found < 0 && num_u < 64) {
+                if (found < 0 && num_u < 128) {
                     found = num_u++;
                     s_exp[found] = e;
                     s_cnt[found] = 0;
@@ -664,14 +664,14 @@ __global__ void moe_gate_topk_and_group_kernel(
     __syncthreads();
 
     int32_t* u_exp = group_ws + 1;
-    int32_t* u_cnt = group_ws + 1 + 64;
-    int32_t* u_pairs = group_ws + 1 + 128;
+    int32_t* u_cnt = group_ws + 1 + DS_MAX_MOE_GROUPS;
+    int32_t* u_pairs = group_ws + 1 + 2 * DS_MAX_MOE_GROUPS;
     for (int g = threadIdx.x; g < num_u; g += blockDim.x) {
         int src = s_order[g];
         u_exp[g] = s_exp[src];
         int c = s_cnt[src];
         u_cnt[g] = c;
-        for (int p = 0; p < c; ++p) u_pairs[g * 16 + p] = s_pairs[src][p];
+        for (int p = 0; p < c; ++p) u_pairs[g * DS_MAX_TOKS_PER_GROUP + p] = s_pairs[src][p];
     }
 }
 

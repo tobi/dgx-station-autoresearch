@@ -542,3 +542,248 @@
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    fn fmt_usize_list(items: &[usize]) -> String {
+        items.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+    }
+
+    fn run_everystate_conform(spec_rel: &str, cfg_rel: &str, trace_name: &str, lines: &[String]) {
+        use std::io::Write as _;
+        let tmp = std::env::temp_dir().join(format!("{}_{trace_name}", std::process::id()));
+        let mut f = std::fs::File::create(&tmp).expect("create trace");
+        for line in lines {
+            writeln!(f, "{line}").expect("write trace");
+        }
+        drop(f);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let out = std::process::Command::new("everystate")
+            .args([
+                "conform",
+                "-config",
+                root.join(cfg_rel).to_str().expect("utf-8 cfg path"),
+                "-trace",
+                tmp.to_str().expect("utf-8 trace path"),
+                root.join(spec_rel).to_str().expect("utf-8 tla path"),
+            ])
+            .output()
+            .expect("run everystate conform");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            out.status.success(),
+            "{spec_rel} conform failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn ced_terminal_prefill_receptive_field_guard_and_boundaries() {
+        let shape = CedWindowShape::for_model(ds41::NUM_HIDDEN_LAYERS);
+        let guard = shape.guard_tokens();
+        assert_eq!(guard, 2688, "40-layer guard must be 19 * 128 + 256 = 2,688 tokens");
+        for (start, k, plen, shared, fin, want) in [
+            (0, 8192, 9200, false, false, false),
+            (0, 8192, 15_000, false, false, true),
+            (0, 8192, 8192 + guard - 1, false, false, false),
+            (0, 8192, 8192 + guard, false, false, true),
+            (4096, 4096, 8192 + guard - 1, false, false, false),
+            (4096, 4096, 8192 + guard, false, false, true),
+            (0, 8192, 32_768, false, true, false),
+            (0, 8192, 32_768, true, false, false),
+        ] {
+            assert_eq!(
+                shape.is_encoder_only_chunk(start, k, plen, shared, fin),
+                want,
+                "start={start} k={k} plen={plen} shared={shared} fin={fin}"
+            );
+        }
+        assert!(
+            !CedWindowShape::for_model(21).is_encoder_only_chunk(0, 8192, 32_768, false, false),
+            "model with <= 21 layers has no decoder layers to skip"
+        );
+    }
+
+    #[test]
+    fn tail_ring_partial_restore_short_continuation_prevents_ancestor_aliasing() {
+        let mut slot_a = SlotRingCoverage::default();
+        slot_a.record_dspark_seed(131_744, 132_000);
+        let snap_a = slot_a.snapshot_at(132_000, true, WINDOW_RING_CAP);
+        assert_eq!(snap_a.win_valid_from, 131_744, "Turn A valid ring floor is 131,744");
+        assert!(
+            snap_a.tail_ring_covers_window(131_872, 132_000, PREFIX_WIN_BLOCK, WINDOW_RING_CAP),
+            "Turn B restore at 131,872 is covered by Turn A tail ring"
+        );
+
+        let mut slot_b = SlotRingCoverage::after_restore(
+            snap_a, 132_000, 131_872, true, true, PREFIX_WIN_BLOCK, WINDOW_RING_CAP,
+        );
+        slot_b.record_dspark_seed(131_872, 131_936);
+        let snap_b = slot_b.snapshot_at(131_936, true, WINDOW_RING_CAP);
+        assert_eq!(snap_b.win_valid_from, 131_744, "Turn B must keep win_valid_from=131,744 (not 131,680)");
+        assert!(
+            !snap_b.tail_ring_covers_window(131_808, 131_936, PREFIX_WIN_BLOCK, WINDOW_RING_CAP),
+            "Turn C at 131,808 MUST be rejected from B's tail ring to avoid A's aliased future KV"
+        );
+        assert!(
+            snap_b.tail_ring_covers_window(131_872, 131_936, PREFIX_WIN_BLOCK, WINDOW_RING_CAP),
+            "Turn C' at 131,872 only reads [131,744..131,872) and remains valid"
+        );
+
+        let ced_shape = CedWindowShape::for_model(ds41::NUM_HIDDEN_LAYERS);
+        let mut slot_ced = SlotRingCoverage::default();
+        slot_ced.record_encoder_only_skip(8192, ced_shape);
+        assert_eq!(slot_ced.win_valid_from, 8192 + 19 * 128, "CED clean frontier is 10,624");
+        let snap_ced_a = slot_ced.snapshot_at(15_000, false, WINDOW_RING_CAP);
+        assert_eq!(snap_ced_a.win_valid_from, 14_744, "15k CED snapshot A valid from 14,744");
+        let slot_ced_b = SlotRingCoverage::after_restore(
+            snap_ced_a, 15_000, 14_872, true, false, PREFIX_WIN_BLOCK, WINDOW_RING_CAP,
+        );
+        let snap_ced_b = slot_ced_b.snapshot_at(14_936, false, WINDOW_RING_CAP);
+        assert!(
+            !snap_ced_b.tail_ring_covers_window(14_808, 14_936, PREFIX_WIN_BLOCK, WINDOW_RING_CAP),
+            "15k CED Turn C at 14,808 MUST be rejected from B's tail ring"
+        );
+    }
+
+    #[test]
+    fn dspark_mid_prefill_shared_target_gap_prevents_stale_mtp_restore() {
+        let mut slot_a = SlotRingCoverage::default();
+        slot_a.record_dspark_seed(8192, 8256);
+        let snap_8256 = slot_a.snapshot_at(8256, true, WINDOW_RING_CAP);
+        assert_eq!(snap_8256.dspark_valid_from, 8192, "MTP ring only seeded from 8,192");
+        assert!(
+            !snap_8256.dspark_tail_ring_covers_window(8256, 8256, PREFIX_WIN_BLOCK, WINDOW_RING_CAP),
+            "restore at 8,256 needs MTP [8128..8256) so dspark_restored MUST be false"
+        );
+        slot_a.record_dspark_seed(8256, 8320);
+        let snap_8320 = slot_a.snapshot_at(8320, true, WINDOW_RING_CAP);
+        assert!(
+            snap_8320.dspark_tail_ring_covers_window(8320, 8320, PREFIX_WIN_BLOCK, WINDOW_RING_CAP),
+            "full 128-token contiguous MTP seed [8192..8320) cleanly restores DSpark at 8,320"
+        );
+    }
+
+    struct TerminalPrefillTraceState {
+        phase: &'static str,
+        prompt_len: usize,
+        pos: usize,
+        encoder_skipped: bool,
+        kv_exact: Vec<Vec<usize>>,
+        final_logit_exact: bool,
+        captured_blocks: usize,
+        ring_valid_from: usize,
+        advertised_valid_from: usize,
+        snap_b_len: usize,
+    }
+
+    impl TerminalPrefillTraceState {
+        fn to_jsonl(&self, flags: u8) -> String {
+            let block_contaminated = (flags & 1) != 0;
+            let ring_alias_read = (flags & 2) != 0;
+            format!(
+                r#"{{"state":{{"phase":"{}","promptLen":{},"hasSharedTarget":false,"pos":{},"encoderSkipped":{},"winKvExact":{{"1":[{}],"2":[{}],"3":[{}]}},"finalLogitExact":{},"capturedBlocks":{},"blockContaminated":{},"ringValidFrom":{},"advertisedValidFrom":{},"snapBLen":{},"ringAliasRead":{}}}}}"#,
+                self.phase, self.prompt_len, self.pos, self.encoder_skipped,
+                fmt_usize_list(&self.kv_exact[0]), fmt_usize_list(&self.kv_exact[1]),
+                fmt_usize_list(&self.kv_exact[2]), self.final_logit_exact,
+                self.captured_blocks, block_contaminated, self.ring_valid_from,
+                self.advertised_valid_from, self.snap_b_len, ring_alias_read,
+            )
+        }
+    }
+
+    fn drive_terminal_prefill_production_trace(
+        shape: CedWindowShape,
+        prompt_len: usize,
+        chunks: &[usize],
+    ) -> Vec<String> {
+        let mut st = TerminalPrefillTraceState {
+            phase: "init",
+            prompt_len: 0,
+            pos: 0,
+            encoder_skipped: false,
+            kv_exact: vec![Vec::new(); shape.num_dec_layers],
+            final_logit_exact: false,
+            captured_blocks: 0,
+            ring_valid_from: 0,
+            advertised_valid_from: 0,
+            snap_b_len: 0,
+        };
+        let mut flags = 0u8;
+        let mut slot_cov = SlotRingCoverage::default();
+        let mut snap_a = SnapRingCoverage { win_valid_from: 0, dspark_valid_from: 0 };
+        let mut lines = vec![st.to_jsonl(0)];
+        st.phase = "prefilling";
+        st.prompt_len = prompt_len;
+        lines.push(st.to_jsonl(0));
+
+        for &k in chunks {
+            let end_pos = st.pos + k;
+            let is_final = end_pos == prompt_len;
+            if shape.is_encoder_only_chunk(st.pos, k, prompt_len, false, is_final) {
+                st.encoder_skipped = true;
+                slot_cov.record_encoder_only_skip(end_pos, shape);
+                st.pos = end_pos;
+                lines.push(st.to_jsonl(flags));
+                continue;
+            }
+            let mut prev_out: Vec<usize> = (st.pos..end_pos).collect();
+            for kv_l in &mut st.kv_exact {
+                for &t in &prev_out {
+                    if !kv_l.contains(&t) {
+                        kv_l.push(t);
+                    }
+                }
+                kv_l.sort_unstable();
+                prev_out = (st.pos..end_pos)
+                    .filter(|&p| (p.saturating_sub(shape.win_width - 1)..=p).all(|q| kv_l.binary_search(&q).is_ok()))
+                    .collect();
+            }
+            let new_blks = shape.completed_window_blocks(st.captured_blocks, st.pos, k, prompt_len, 16, st.encoder_skipped);
+            for &b_idx in &new_blks {
+                let (b_start, b_end) = (b_idx * shape.win_width, (b_idx + 1) * shape.win_width);
+                if st.kv_exact.iter().any(|kv_l| (b_start..b_end).any(|q| kv_l.binary_search(&q).is_err())) {
+                    flags |= 1;
+                }
+            }
+            st.captured_blocks += new_blks.len();
+            st.pos = end_pos;
+            if is_final {
+                st.final_logit_exact = prev_out.contains(&(prompt_len - 1));
+                snap_a = slot_cov.snapshot_at(prompt_len, false, shape.tail_ring_cap);
+                let rvf = snap_a.effective_win_valid_from(prompt_len, shape.tail_ring_cap);
+                st.phase = "saved_a";
+                st.ring_valid_from = rvf;
+                st.advertised_valid_from = rvf;
+            }
+            lines.push(st.to_jsonl(flags));
+        }
+
+        let b_restore = prompt_len - shape.win_width;
+        let b_len = b_restore + (shape.win_width / 2);
+        let slot_b = SlotRingCoverage::after_restore(snap_a, prompt_len, b_restore, true, false, shape.win_width, shape.tail_ring_cap);
+        let snap_b = slot_b.snapshot_at(b_len, false, shape.tail_ring_cap);
+        let b_rvf = snap_b.effective_win_valid_from(b_len, shape.tail_ring_cap);
+        st.phase = "saved_b";
+        st.ring_valid_from = b_rvf;
+        st.advertised_valid_from = b_rvf;
+        st.snap_b_len = b_len;
+        lines.push(st.to_jsonl(flags));
+
+        let c_len = b_len - shape.win_width;
+        let c_admitted = snap_b.tail_ring_covers_window(c_len, b_len, shape.win_width, shape.tail_ring_cap);
+        st.phase = "done";
+        if c_admitted && c_len.saturating_sub(shape.win_width) < b_rvf {
+            flags |= 2;
+        }
+        lines.push(st.to_jsonl(flags));
+        lines
+    }
+
+    #[test]
+    fn everystate_conform_terminal_prefill_trace() {
+        let shape = CedWindowShape { num_dec_layers: 3, win_width: 2, tail_ring_cap: 4 };
+        let trace_12 = drive_terminal_prefill_production_trace(shape, 12, &[2, 4, 4, 2]);
+        run_everystate_conform("specs/TerminalPrefill.tla", "specs/TerminalPrefill.cfg", "ds_terminal_prefill_conform_12.jsonl", &trace_12);
+        let trace_8 = drive_terminal_prefill_production_trace(shape, 8, &[4, 4]);
+        run_everystate_conform("specs/TerminalPrefill.tla", "specs/TerminalPrefill.cfg", "ds_terminal_prefill_conform_8.jsonl", &trace_8);
+    }

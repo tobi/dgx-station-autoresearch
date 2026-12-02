@@ -46,6 +46,7 @@ check_expected_fail() {
   local spec="$3"
   local want_rc="$4"
   local want_status="$5"
+  local want_prop="${6:-}"
   local out rc
   set +e
   out="$(everystate -json -config "$cfg" "$spec" 2>&1)"
@@ -57,8 +58,8 @@ check_expected_fail() {
   got_status="$(printf '%s\n' "$last_line" | jq -r '.status // "?"')"
   got_name="$(printf '%s\n' "$last_line" | jq -r '.name // "-"' )"
   depth="$(printf '%s\n' "$last_line" | jq -r '.depth // "?"')"
-  if (( rc != want_rc )) || [[ "$got_status" != "$want_status" ]]; then
-    echo "FAIL [$label] expected rc=$want_rc status=$want_status, got rc=$rc status=$got_status ($last_line)" >&2
+  if (( rc != want_rc )) || [[ "$got_status" != "$want_status" ]] || [[ -n "$want_prop" && "$got_name" != "$want_prop" ]]; then
+    echo "FAIL [$label] expected rc=$want_rc status=$want_status prop=${want_prop:-*} got rc=$rc status=$got_status prop=$got_name ($last_line)" >&2
     exit 1
   fi
   printf "  CAUGHT %-25s status=%-9s prop=%-22s depth=%s\n" "$label" "$got_status" "$got_name" "$depth"
@@ -88,6 +89,7 @@ check_pass "RtxSidecarMux"            specs/RtxSidecarMux.cfg          specs/Rtx
 check_pass "RtxSidecarMux (liveness)" specs/RtxSidecarMuxLiveness.cfg  specs/RtxSidecarMux.tla       1
 check_pass "VisionCache"              specs/VisionCache.cfg            specs/VisionCache.tla         auto
 check_pass "StructuredOutput"         specs/StructuredOutput.cfg       specs/StructuredOutput.tla    auto
+check_pass "TerminalPrefill"          specs/TerminalPrefill.cfg        specs/TerminalPrefill.tla     auto
 
 # 2. Broken-mutation configs must keep catching their exact real-world bugs.
 check_expected_fail "Gb300EngineDeadlock"            specs/Gb300EngineDeadlock.cfg            specs/Gb300Engine.tla         11 deadlock
@@ -117,5 +119,8 @@ check_expected_fail "RtxSidecarMuxBrokenGpuMix"      specs/RtxSidecarMuxBrokenGp
 check_expected_fail "VisionCacheBrokenCap"           specs/VisionCacheBrokenCap.cfg             specs/VisionCache.tla         12 invariant
 check_expected_fail "VisionCacheBrokenArena"         specs/VisionCacheBrokenArena.cfg           specs/VisionCache.tla         12 invariant
 check_expected_fail "StructuredOutputBroken"         specs/StructuredOutputBroken.cfg           specs/StructuredOutput.tla    12 invariant
+check_expected_fail "TerminalPrefillBrokenGuard"     specs/TerminalPrefillBrokenGuard.cfg       specs/TerminalPrefill.tla     12 invariant NoStaleTailRing
+check_expected_fail "TerminalPrefillBrokenBlocks"    specs/TerminalPrefillBrokenBlocks.cfg      specs/TerminalPrefill.tla     12 invariant PrefixSnapshotWindowComplete
+check_expected_fail "TerminalPrefillBrokenRingAlias" specs/TerminalPrefillBrokenRingAlias.cfg   specs/TerminalPrefill.tla     12 invariant NoAliasedTailRingRead
 
-echo "=== All 23 specs (16 modules + 7 liveness) + 27 mutation checks verified ==="
+echo "=== All 24 specs (17 modules + 7 liveness) + 30 mutation checks verified ==="

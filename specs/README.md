@@ -34,6 +34,7 @@ just test-conform
 | `DecisionEndpoint.tla` | `crates/d1-decision/src/server.rs` (`ds-d1` `/v1/decisions` admission & bounded concurrency) | `InvalidNeverAdmitted`, `InFlightBounded`, plus liveness | `DecisionEndpointBrokenValidation.cfg`, `DecisionEndpointBrokenCapacity.cfg` |
 | `D1Sidecar.tla` | `crates/ds-server/src/d1_proxy.rs` + `crates/d1-decision/src/server.rs` (lazy RTX PRO 2000 sidecar spawn, GPU isolation, 15m idle VRAM unload) | `ZeroVramUntilDemand`, `StrictGpuIsolation`, `IdleUnloadOnlyWhenQuiescent`, `VramMatchesSidecarState`, plus `RequestAlwaysCompletes` & `IdleEventuallyUnloadsVram` liveness | `D1SidecarBrokenGpuMix.cfg` (exit 12: inheriting GB300 ATS modality), `D1SidecarBrokenUnloadBusy.cfg` (exit 12: idle-exiting while `inFlight > 0`) |
 | `RtxSidecarMux.tla` | `crates/ds-server/src/d1_proxy.rs` (`RtxSidecarMux` mutually-exclusive `ds-d1` ↔ `ds-embed` sidecar swap on 16 GiB RTX PRO 2000) | `MutualExclusionNoOom`, `SwapDrainsBeforeUnload`, `ZeroVramUntilDemand`, `StrictGpuIsolation`, plus `AllDecisionReqsComplete`, `AllEmbedReqsComplete`, `IdleEventuallyUnloadsBoth` liveness | `RtxSidecarMuxBrokenOom.cfg`, `RtxSidecarMuxBrokenKillBusy.cfg`, `RtxSidecarMuxBrokenGpuMix.cfg` |
+| `TerminalPrefill.tla` | `crates/ds-engine/src/model/{mod,prefill,prefix_cache}.rs` (`CedWindowShape`, `SlotRingCoverage`, `SnapRingCoverage`, `forward_real_prefill_large`, `save_prefix_snapshot`, `restore_prefix_snapshot`) | `NoStaleFinalLogit`, `NoStaleTailRing`, `PrefixSnapshotWindowComplete`, `NoAliasedTailRingRead`, deadlock-freedom | `TerminalPrefillBrokenGuard.cfg` (exit 12: `ec0d7dc` `guard = WINDOW_RING_CAP` stale `window_kv[21..39]` read), `TerminalPrefillBrokenBlocks.cfg` (exit 12: capturing contaminated `WindowBlock`s after an encoder-only skip), `TerminalPrefillBrokenRingAlias.cfg` (exit 12: tail-ring restore -> short continuation -> save aliasing ancestor future KV) |
 
 ## Trace Conformance (`everystate conform`)
 
@@ -46,6 +47,7 @@ checking emitted JSONL traces directly against its `.tla` spec using `everystate
 - `ds-engine`: `kv_cache::tests::everystate_conform_kv_cache_pool_trace` → `specs/KvCachePool.tla`
 - `ds-engine`: `scheduler::tests::everystate_conform_expert_hot_swap_trace` → `specs/ExpertHotSwap.tla`
 - `ds-engine`: `scheduler::tests::everystate_conform_idle_warmup_trace` → `specs/IdleWarmup.tla`
+- `ds-engine`: `model::tests::everystate_conform_terminal_prefill_trace` → `specs/TerminalPrefill.tla`
 - `ds-server`: `sse_fsm::tests::everystate_conform_responses_sse_trace` → `specs/ResponsesSse.tla`
 - `ds-server`: `tests::everystate_conform_chat_completions_sse_trace` → `specs/ChatCompletionsSse.tla`
 - `ds-server`: `tests::everystate_conform_http_api_surface_trace` → `specs/HttpApiSurface.tla`

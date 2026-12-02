@@ -105,6 +105,11 @@ impl Gb300ModelRunner {
             })?;
             self.dspark_mut().seed_graphs.insert(n_tokens, graph);
         }
+        if let (Ok(slot_u), Ok(start_u)) = (usize::try_from(seq_slot), usize::try_from(start_pos))
+            && let Some(cov) = self.slot_ring_cov.get_mut(slot_u)
+        {
+            cov.record_dspark_seed(start_u, start_u.saturating_add(n_tokens));
+        }
         Ok(())
     }
 
