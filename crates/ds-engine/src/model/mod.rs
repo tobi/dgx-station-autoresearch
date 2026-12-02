@@ -568,7 +568,7 @@ pub struct ScratchBuffers {
     pub sub_out_f32: DeviceBuf<f32>,
     /// [`max_batch` * 6, 5120] deterministic zero-atomic W2 partials
     pub moe_w2_partial_f32: DeviceBuf<f32>,
-    /// `[4096]`
+    /// `[8192]` (`>= 1 + 2 * 384 + 384 * 16 = 6913`)
     pub moe_group_ws: DeviceBuf<i32>,
     /// `[B, 5120]`
     pub expert_out: DeviceBuf<u16>,
@@ -721,7 +721,7 @@ impl ScratchBuffers {
             moe_act: DeviceBuf::alloc(max_batch * ds41::NUM_EXPERTS_PER_TOK * inter)?,
             sub_out_f32: DeviceBuf::alloc(max_batch * d)?,
             moe_w2_partial_f32: DeviceBuf::alloc(max_batch * ds41::NUM_EXPERTS_PER_TOK * d)?,
-            moe_group_ws: DeviceBuf::alloc(4096)?,
+            moe_group_ws: DeviceBuf::alloc(8192)?,
             expert_out: DeviceBuf::alloc(max_batch * d)?,
             window_kv: DeviceBuf::alloc(
                 num_layers * max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM,
@@ -1243,8 +1243,208 @@ pub(crate) fn prefill_strip_pow2(rem: usize, cap: usize) -> usize {
     1usize << (usize::BITS - 1 - c.leading_zeros())
 }
 
+/// Leading encoder layers (`0..21`) that write compressed MLA KV (`KV_SOURCE_LAYER_IDS = [2, 8, 14, 20]`).
+/// Layers `21..n_layers` still read layer-20 compressed KV, but only write sliding-window KV (`128`).
+pub(super) const CED_ENCODER_LAYERS: usize = 21;
+
+/// Decoder sliding-window geometry for CED `TerminalPrefill` guard & `WindowBlock` planning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CedWindowShape {
+    pub num_dec_layers: usize,
+    pub win_width: usize,
+    pub tail_ring_cap: usize,
+}
+
+impl CedWindowShape {
+    #[inline]
+    pub(crate) const fn for_model(n_layers: usize) -> Self {
+        Self {
+            num_dec_layers: n_layers.saturating_sub(CED_ENCODER_LAYERS),
+            win_width: ds41::SLIDING_WINDOW,
+            tail_ring_cap: WINDOW_RING_CAP,
+        }
+    }
+
+    /// Sufficient conservative guard (`num_dec_layers * win_width + tail_ring_cap = 2,688` for 40L;
+    /// dominates the exact inclusive-window minimum `18 * 127 + 256 = 2,542` for trailing 256 KV).
+    #[inline]
+    pub(crate) const fn guard_tokens(self) -> usize {
+        self.num_dec_layers.saturating_mul(self.win_width).saturating_add(self.tail_ring_cap)
+    }
+
+    #[inline]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the two flags are consumed directly as one guard predicate at the prefill call site"
+    )]
+    pub(crate) const fn is_encoder_only_chunk(
+        self,
+        start_pos: usize,
+        k: usize,
+        prompt_len: usize,
+        has_shared_target: bool,
+        is_final_or_warmup: bool,
+    ) -> bool {
+        !is_final_or_warmup
+            && !has_shared_target
+            && self.num_dec_layers > 0
+            && start_pos.saturating_add(k).saturating_add(self.guard_tokens()) <= prompt_len
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "boolean flag mirrors slot_encoder_only_skipped directly at the prefill call site"
+    )]
+    pub(crate) fn completed_window_blocks(
+        self,
+        existing_blocks: usize,
+        start_pos: usize,
+        k: usize,
+        prompt_len: usize,
+        max_blocks: usize,
+        slot_skipped_dec: bool,
+    ) -> Vec<usize> {
+        if slot_skipped_dec || self.win_width == 0 {
+            return Vec::new();
+        }
+        let end_pos = start_pos.saturating_add(k);
+        let mut blocks = Vec::new();
+        let mut b_idx = existing_blocks;
+        while b_idx < max_blocks {
+            let b_end = (b_idx + 1) * self.win_width;
+            if b_end > end_pos || b_end >= prompt_len || b_idx * self.win_width < start_pos.saturating_sub(self.win_width) {
+                break;
+            }
+            blocks.push(b_idx);
+            b_idx += 1;
+        }
+        blocks
+    }
+}
+
+/// Per-slot exact causal coverage of the backbone `window_kv` ring and `DSpark` MTP ring.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SlotRingCoverage {
+    pub win_valid_from: usize,
+    pub dspark_valid_from: usize,
+    pub dspark_valid_end: usize,
+}
+
+/// Exact ring-coverage lower bounds stored on each `PrefixSnapshot` at `slen = prefix_tokens.len()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SnapRingCoverage {
+    pub win_valid_from: usize,
+    pub dspark_valid_from: usize,
+}
+
+impl SnapRingCoverage {
+    #[inline]
+    pub(crate) fn effective_win_valid_from(self, slen: usize, tail_ring_cap: usize) -> usize {
+        self.win_valid_from.max(slen.saturating_sub(tail_ring_cap))
+    }
+
+    #[inline]
+    pub(crate) fn effective_dspark_valid_from(self, slen: usize, tail_ring_cap: usize) -> usize {
+        self.dspark_valid_from.max(self.effective_win_valid_from(slen, tail_ring_cap))
+    }
+
+    #[inline]
+    pub(crate) fn tail_ring_covers_window(
+        self,
+        restore_len: usize,
+        slen: usize,
+        win_width: usize,
+        tail_ring_cap: usize,
+    ) -> bool {
+        restore_len <= slen
+            && self.win_valid_from < slen
+            && restore_len.saturating_sub(win_width) >= self.effective_win_valid_from(slen, tail_ring_cap)
+    }
+
+    #[inline]
+    pub(crate) fn dspark_tail_ring_covers_window(
+        self,
+        restore_len: usize,
+        slen: usize,
+        win_width: usize,
+        tail_ring_cap: usize,
+    ) -> bool {
+        restore_len <= slen
+            && self.dspark_valid_from < slen
+            && restore_len.saturating_sub(win_width) >= self.effective_dspark_valid_from(slen, tail_ring_cap)
+    }
+}
+
+impl SlotRingCoverage {
+    #[inline]
+    pub(crate) fn record_encoder_only_skip(&mut self, end_pos: usize, shape: CedWindowShape) {
+        self.win_valid_from = self
+            .win_valid_from
+            .max(end_pos.saturating_add(shape.num_dec_layers.saturating_mul(shape.win_width)));
+    }
+
+    #[inline]
+    pub(crate) fn record_dspark_seed(&mut self, seed_start: usize, seed_end: usize) {
+        if seed_end <= seed_start {
+            return;
+        }
+        if seed_start > self.dspark_valid_end {
+            self.dspark_valid_from = seed_start;
+        }
+        self.dspark_valid_from = self.dspark_valid_from.max(self.win_valid_from);
+        self.dspark_valid_end = self.dspark_valid_end.max(seed_end);
+    }
+
+    #[inline]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "boolean flag mirrors save_mtp directly from save_prefix_snapshot"
+    )]
+    pub(crate) fn snapshot_at(self, slen: usize, save_mtp: bool, tail_ring_cap: usize) -> SnapRingCoverage {
+        let win_valid_from = self.win_valid_from.max(slen.saturating_sub(tail_ring_cap));
+        let dspark_valid_from = if !save_mtp || self.dspark_valid_end < slen {
+            slen
+        } else {
+            self.dspark_valid_from
+                .max(self.dspark_valid_end.saturating_sub(tail_ring_cap))
+                .max(win_valid_from)
+        };
+        SnapRingCoverage { win_valid_from, dspark_valid_from }
+    }
+
+    #[inline]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the two flags mirror use_tail_ring and dspark_restored directly from restore_prefix_snapshot"
+    )]
+    pub(crate) fn after_restore(
+        snap_cov: SnapRingCoverage,
+        slen: usize,
+        best_len: usize,
+        use_tail_ring: bool,
+        dspark_restored: bool,
+        win_width: usize,
+        tail_ring_cap: usize,
+    ) -> Self {
+        let win_valid_from = if use_tail_ring {
+            snap_cov.effective_win_valid_from(slen, tail_ring_cap)
+        } else {
+            best_len.saturating_sub(win_width)
+        };
+        let dspark_valid_from = if !dspark_restored {
+            best_len
+        } else if use_tail_ring {
+            snap_cov.effective_dspark_valid_from(slen, tail_ring_cap)
+        } else {
+            best_len.saturating_sub(win_width)
+        };
+        Self { win_valid_from, dspark_valid_from, dspark_valid_end: best_len }
+    }
+}
+
 /// Compute which 128-token `WindowBlock` indices complete during a prefill chunk `[start_pos .. start_pos + k)`
 /// strictly before `prompt_len` (matching `capture_prefill_window_block` semantics).
+#[cfg(test)]
 pub(crate) fn prefill_completed_window_blocks(
     existing_blocks: usize,
     start_pos: usize,
@@ -1252,24 +1452,8 @@ pub(crate) fn prefill_completed_window_blocks(
     prompt_len: usize,
     max_blocks: usize,
 ) -> Vec<usize> {
-    let end_pos = start_pos.saturating_add(k);
-    let mut blocks = Vec::new();
-    let mut b_idx = existing_blocks;
-    while b_idx < max_blocks {
-        let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
-        let b_start = b_idx * PREFIX_WIN_BLOCK;
-        if b_end > end_pos || b_end >= prompt_len {
-            break;
-        }
-        // Only capture if all tokens in `[b_start .. b_end)` are available in `prefill_win_kv`
-        // (either copied from the prior 128-token sliding window or computed in this chunk).
-        if b_start < start_pos.saturating_sub(ds41::SLIDING_WINDOW) {
-            break;
-        }
-        blocks.push(b_idx);
-        b_idx += 1;
-    }
-    blocks
+    CedWindowShape::for_model(ds41::NUM_HIDDEN_LAYERS)
+        .completed_window_blocks(existing_blocks, start_pos, k, prompt_len, max_blocks, false)
 }
 
 /// Determine whether a large-chunk prefill step `[start_pos .. start_pos + k)` needs `DSpark` KV seeding.
@@ -1747,6 +1931,8 @@ struct PrefixSnapshot {
     engram_hist: [i64; 3],
     window_kv: Vec<u16>,             // [40, 256, 512] (exact tail ring at prefix_tokens.len())
     mtp_window_kv: Option<Vec<u16>>, // [3, 256, 512]
+    /// Exact non-aliased ring coverage bounds for `window_kv` and `mtp_window_kv` at `prefix_tokens.len()`.
+    ring_cov: SnapRingCoverage,
     /// 128-token block history covering `[0 .. window_blocks.len() * 128)` for arbitrary partial-prefix reuse!
     window_blocks: Vec<Arc<WindowBlock>>,
     compress_kv: Vec<Vec<u16>>,      // 4 x [comp_len, 512]
@@ -1902,6 +2088,11 @@ pub struct Gb300ModelRunner {
     prefix_cache_clock: u64,
     /// Per-slot incremental 128-token window blocks captured during prefill for arbitrary-prefix reuse.
     slot_win_blocks: Vec<Vec<Arc<WindowBlock>>>,
+    /// Per-slot flag set once any chunk skipped decoder layers `21..n_layers` (CED `TerminalPrefill`);
+    /// suppresses subsequent incremental `WindowBlock` capture so snapshots never store stale decoder KV.
+    slot_encoder_only_skipped: Vec<bool>,
+    /// Per-slot exact causal ring coverage (prevents mod-256 tail-ring aliasing and MTP KV gaps).
+    slot_ring_cov: Vec<SlotRingCoverage>,
     /// Pre-allocated 2-bank pinned bounce pool for zero-cudaHostAlloc async `WindowBlock` capture (0 HBM).
     win_bounce: Option<WinBlockBouncePool>,
     /// Pre-allocated ~11.2 MiB pinned bounce buffer for zero-cudaHostAlloc `save/restore_prefix_snapshot`
@@ -2894,6 +3085,8 @@ impl Gb300ModelRunner {
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],
+            slot_encoder_only_skipped: vec![false; max_batch],
+            slot_ring_cov: vec![SlotRingCoverage::default(); max_batch],
             win_bounce: None,
             prefix_bounce_u16: None,
             prefill_async_in_flight: false,
@@ -3296,6 +3489,8 @@ impl Gb300ModelRunner {
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],
+            slot_encoder_only_skipped: vec![false; max_batch],
+            slot_ring_cov: vec![SlotRingCoverage::default(); max_batch],
             win_bounce,
             prefix_bounce_u16,
             prefill_async_in_flight: false,

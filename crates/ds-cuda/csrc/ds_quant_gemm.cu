@@ -98,8 +98,8 @@ __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
 }
 
-static constexpr int MAX_MOE_GROUPS = 128;
-static constexpr int MAX_TOKS_PER_GROUP = 16;
+static constexpr int MAX_MOE_GROUPS = DS_MAX_MOE_GROUPS;
+static constexpr int MAX_TOKS_PER_GROUP = DS_MAX_TOKS_PER_GROUP;
 
 template <int M_CONST>
 __global__ void __launch_bounds__(256, 4) bf16_gate_coop_kernel(
@@ -3623,7 +3623,9 @@ static inline void ensure_tc_smem_attr() {
     }
 }
 
-// Fast SMEM-resident moe_group_routes_kernel (~0.4us vs ~5us global-memory thrashing!)
+// Fast SMEM-resident moe_group_routes_kernel with O(1) direct-index grouping up to
+// MAX_MOE_GROUPS (384) groups x MAX_TOKS_PER_GROUP (16) pairs (~29.6 KiB SMEM, zero drops
+// for all m * topk <= 384) and parallel UVA-first partitioning.
 __global__ void moe_group_routes_kernel(
     const int32_t* __restrict__ moe_indices,
     const DsMxfp4ExpertPtrs* __restrict__ experts,
@@ -3631,10 +3633,18 @@ __global__ void moe_group_routes_kernel(
     int m,
     int topk,
     int n_loaded_experts) {
+    __shared__ int16_t s_cur_group[MAX_MOE_GROUPS];
     __shared__ int32_t s_exp[MAX_MOE_GROUPS];
     __shared__ int32_t s_cnt[MAX_MOE_GROUPS];
     __shared__ int32_t s_pairs[MAX_MOE_GROUPS][MAX_TOKS_PER_GROUP];
+    __shared__ uint8_t s_is_hbm[MAX_MOE_GROUPS];
+    __shared__ int32_t s_order[MAX_MOE_GROUPS];
     __shared__ int32_t s_num_u;
+
+    for (int e = threadIdx.x; e < MAX_MOE_GROUPS; e += blockDim.x) {
+        s_cur_group[e] = -1;
+    }
+    __syncthreads();
 
     if (threadIdx.x == 0) {
         int num_u = 0;
@@ -3642,17 +3652,25 @@ __global__ void moe_group_routes_kernel(
             for (int sk = 0; sk < topk; ++sk) {
                 int raw_e = moe_indices[tok * topk + sk];
                 int e = (raw_e >= 0 ? raw_e : 0) % n_loaded_experts;
-                int found = -1;
-                for (int g = 0; g < num_u; ++g) {
-                    if (s_exp[g] == e && s_cnt[g] < MAX_TOKS_PER_GROUP) {
-                        found = g;
-                        break;
+                int found = (e < MAX_MOE_GROUPS) ? static_cast<int>(s_cur_group[e]) : -1;
+                if (found >= 0 && s_cnt[found] >= MAX_TOKS_PER_GROUP) {
+                    found = -1;
+                }
+                if (found < 0 && e >= MAX_MOE_GROUPS) {
+                    for (int g = 0; g < num_u; ++g) {
+                        if (s_exp[g] == e && s_cnt[g] < MAX_TOKS_PER_GROUP) {
+                            found = g;
+                            break;
+                        }
                     }
                 }
                 if (found < 0 && num_u < MAX_MOE_GROUPS) {
                     found = num_u++;
                     s_exp[found] = e;
                     s_cnt[found] = 0;
+                    if (e < MAX_MOE_GROUPS) {
+                        s_cur_group[e] = static_cast<int16_t>(found);
+                    }
                 }
                 if (found >= 0) {
                     int pos = s_cnt[found]++;
@@ -3660,35 +3678,37 @@ __global__ void moe_group_routes_kernel(
                 }
             }
         }
-        int dst_uva = 0;
-        for (int g = 0; g < num_u; ++g) {
-            if (experts[s_exp[g]].is_hbm == 0) {
-                if (g != dst_uva) {
-                    int32_t te = s_exp[dst_uva]; s_exp[dst_uva] = s_exp[g]; s_exp[g] = te;
-                    int32_t tc = s_cnt[dst_uva]; s_cnt[dst_uva] = s_cnt[g]; s_cnt[g] = tc;
-                    int max_c = max(tc, s_cnt[dst_uva]);
-                    for (int p = 0; p < max_c; ++p) {
-                        int32_t tp = s_pairs[dst_uva][p];
-                        s_pairs[dst_uva][p] = s_pairs[g][p];
-                        s_pairs[g][p] = tp;
-                    }
-                }
-                ++dst_uva;
-            }
-        }
         s_num_u = num_u;
         group_ws[0] = num_u;
     }
     __syncthreads();
+
     int num_u = s_num_u;
+    for (int g = threadIdx.x; g < num_u; g += blockDim.x) {
+        s_is_hbm[g] = static_cast<uint8_t>(experts[s_exp[g]].is_hbm);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        int dst = 0;
+        for (int g = 0; g < num_u; ++g) {
+            if (s_is_hbm[g] == 0) s_order[dst++] = g;
+        }
+        for (int g = 0; g < num_u; ++g) {
+            if (s_is_hbm[g] != 0) s_order[dst++] = g;
+        }
+    }
+    __syncthreads();
+
     int32_t* u_exp = group_ws + 1;
     int32_t* u_cnt = group_ws + 1 + MAX_MOE_GROUPS;
     int32_t* u_pairs = group_ws + 1 + 2 * MAX_MOE_GROUPS;
     for (int g = threadIdx.x; g < num_u; g += blockDim.x) {
-        u_exp[g] = s_exp[g];
-        int c = s_cnt[g];
+        int src = s_order[g];
+        u_exp[g] = s_exp[src];
+        int c = s_cnt[src];
         u_cnt[g] = c;
-        for (int p = 0; p < c; ++p) u_pairs[g * MAX_TOKS_PER_GROUP + p] = s_pairs[g][p];
+        for (int p = 0; p < c; ++p) u_pairs[g * MAX_TOKS_PER_GROUP + p] = s_pairs[src][p];
     }
 }
 
@@ -5020,6 +5040,9 @@ int ds_moe_grouped_mxfp4_forward(
     float swiglu_limit,
     ds_stream_t stream) {
     if (m <= 0 || topk <= 0) return 0;
+    if (n_loaded_experts <= 0 || m > 64 || m * topk > MAX_MOE_GROUPS) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     auto st = static_cast<cudaStream_t>(stream);
     // Bank-free zero-spill sub-warp streaming MXFP4 (16-lane w13 + 8-lane w2, interleaved HBM+UVA!)
     // Deterministic fixed-order partial-sum reduction into caller-owned moe_w2_partial_f32 [topk, hidden_dim].
@@ -5052,9 +5075,11 @@ int ds_moe_grouped_mxfp4_forward(
             moe_bf16_to_fp16_kernel<<<(n8 + 255) / 256, 256, 0, st>>>(a_bf16, a_f16, a_elems);
         }
 
-        int max_groups = min(m * topk, min(n_loaded_experts, MAX_MOE_GROUPS));
+        int max_groups = min(
+            m * topk,
+            min(n_loaded_experts + (m * topk) / MAX_TOKS_PER_GROUP, MAX_MOE_GROUPS));
         if (moe_indices != nullptr) {
-            moe_group_routes_kernel<<<1, 32, 0, st>>>(moe_indices, experts, group_ws, m, topk, n_loaded_experts);
+            moe_group_routes_kernel<<<1, 128, 0, st>>>(moe_indices, experts, group_ws, m, topk, n_loaded_experts);
         }
         __half* moe_act_f16 = reinterpret_cast<__half*>(moe_act_bf16);
         // UVA-first wave-aligned grid dim3(n_blocks, max_groups) with 2-UVA+4-HBM interleaving:
@@ -5088,8 +5113,10 @@ int ds_moe_grouped_mxfp4_forward(
         int n8 = a_elems >> 3;
         moe_bf16_to_fp16_kernel<<<(n8 + 255) / 256, 256, 0, st>>>(a_bf16, a_f16, a_elems);
 
-        int max_groups = min(m * topk, min(n_loaded_experts, MAX_MOE_GROUPS));
-        moe_group_routes_kernel<<<1, 32, 0, st>>>(moe_indices, experts, group_ws, m, topk, n_loaded_experts);
+        int max_groups = min(
+            m * topk,
+            min(n_loaded_experts + (m * topk) / MAX_TOKS_PER_GROUP, MAX_MOE_GROUPS));
+        moe_group_routes_kernel<<<1, 128, 0, st>>>(moe_indices, experts, group_ws, m, topk, n_loaded_experts);
         // UVA-first single-wave launch: blockIdx.x = n_block, blockIdx.y = g_idx (cold UVA first!)
         dim3 g1((inter_dim * 2 + 63) / 64, max_groups);
         moe_grouped_w13_async_tc_kernel<<<g1, 128, TC_SMEM_BYTES, st>>>(

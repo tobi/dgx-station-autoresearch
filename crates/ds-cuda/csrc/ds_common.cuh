@@ -55,6 +55,19 @@ __device__ __forceinline__ float warp_reduce_max(float val) {
 
 static constexpr uint32_t DS_INVALID_TOKEN_ID = 0xFFFFFFFFu;
 
+// Shared MoE grouped-route workspace layout (`group_ws`) used by
+// ds_megakernel.cu, ds_moe.cu, and ds_quant_gemm.cu:
+//   group_ws[0]                                                                     = num_u
+//   group_ws[1 .. 1 + DS_MAX_MOE_GROUPS)                                            = u_exp[g]
+//   group_ws[1 + DS_MAX_MOE_GROUPS .. 1 + 2 * DS_MAX_MOE_GROUPS)                    = u_cnt[g]
+//   group_ws[1 + 2 * DS_MAX_MOE_GROUPS .. +DS_MAX_MOE_GROUPS * DS_MAX_TOKS_PER_GROUP) = u_pairs[g][p]
+// Sized to 384 groups x 16 tokens/group = 6,913 i32s (caller allocates >= 8,192 i32s) so
+// every routed pair up to MAX_RUNNER_TOKENS (64) x topk (6) = 384 is conserved with zero drops.
+static constexpr int DS_MAX_MOE_GROUPS = 384;
+static constexpr int DS_MAX_TOKS_PER_GROUP = 16;
+static constexpr int DS_MOE_GROUP_WS_ELEMS =
+    1 + 2 * DS_MAX_MOE_GROUPS + DS_MAX_MOE_GROUPS * DS_MAX_TOKS_PER_GROUP;
+
 __device__ __forceinline__ bool ds_argmax_better(
     float cand_v, uint32_t cand_i, float cur_v, uint32_t cur_i) {
     if (cand_i == DS_INVALID_TOKEN_ID || !isfinite(cand_v)) return false;

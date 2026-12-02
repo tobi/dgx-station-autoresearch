@@ -3152,7 +3152,7 @@ mod tests {
         let mut act_dev = DeviceBuf::<u16>::alloc(topk * inter).unwrap();
         let mut out_f32_dev = DeviceBuf::<f32>::alloc(hidden).unwrap();
         let mut partial_dev = DeviceBuf::<f32>::alloc(topk * hidden).unwrap();
-        let mut group_ws_dev = DeviceBuf::<i32>::alloc(4096).unwrap();
+        let mut group_ws_dev = DeviceBuf::<i32>::alloc(8192).unwrap();
 
         // Null partial buffer must fail cleanly with cudaErrorInvalidValue for M=1.
                       // SAFETY: the buffers, events and streams below are owned by this test body, stay live for
@@ -3397,12 +3397,22 @@ mod tests {
         run_and_verify_indexer("all_zero_600", &zero_k, 599);
     }
 
+    /// Serializes GPU tests that share process-global CUDA sampler/Markov scratch workspaces
+    /// (`g_mb_ws`, `g_dspark_reject_meta`, `g_dspark_am_*`) across concurrent `cargo test` threads.
+    static SAMPLER_GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_sampler_gpu_test() -> std::sync::MutexGuard<'static, ()> {
+        SAMPLER_GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn test_dspark_markov_pruned_argmax_bit_exact() {
+        let _gpu_guard = lock_sampler_gpu_test();
         let dev = Gb300Device::init().expect("GB300 init");
         let stream = dev.create_stream().expect("stream");
-        let vocab = 16_384usize;
-        let rank = 256usize;
+        let (vocab, rank) = (16_384usize, 256usize);
 
         let mut h_embed = vec![0u16; 4 * rank];
         for (i, slot) in h_embed.iter_mut().enumerate() {
@@ -3518,6 +3528,7 @@ mod tests {
     )]
     fn test_argmax_and_dspark_markov_invalid_logits_and_chained_oob_safety() {
         const INVALID_TOKEN_ID: u32 = u32::MAX;
+        let _gpu_guard = lock_sampler_gpu_test();
         let dev = Gb300Device::init().expect("GB300 init");
         let stream = dev.create_stream().expect("stream");
 
@@ -3968,6 +3979,7 @@ mod tests {
     #[test]
     fn test_sample_top_p_f32_exact_and_nan_safe() {
         const INVALID_TOKEN_ID: u32 = u32::MAX;
+        let _gpu_guard = lock_sampler_gpu_test();
         let dev = Gb300Device::init().expect("GB300 init");
         let stream = dev.create_stream().expect("stream");
         let vocab = 129_280usize;
@@ -4046,6 +4058,7 @@ mod tests {
         // Verify exact Leviathan/Chen rejection sampling over a 3-token support where
         // target p = [0.60, 0.30, 0.10] and skewed draft q = [0.20, 0.50, 0.30].
         // Regardless of q's mismatch, the emitted token at position 0 MUST match target p!
+        let _gpu_guard = lock_sampler_gpu_test();
         let dev = Gb300Device::init().expect("GB300 init");
         let stream = dev.create_stream().expect("stream");
         let vocab = 1024usize;
@@ -4136,6 +4149,468 @@ mod tests {
                 "token {i} empirical freq {emp:.4} deviated from exact target {:.4} (counts={counts:?})",
                 p_true[i]
             );
+        }
+    }
+
+    fn test_next_uniform_f32(state: &mut u64) -> f32 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        u64_sh(z >> 40) / u32_sh(1u32 << 24)
+    }
+
+    fn build_8192_fixture_logits(vocab: usize) -> (Vec<f32>, Vec<f32>) {
+        let v1_draft = 8192.0f32 - 2.0f32.powi(-11);
+        let mut h_target = vec![f32::NEG_INFINITY; 6 * vocab];
+        let mut h_draft = vec![f32::NEG_INFINITY; 5 * vocab];
+        for k in 0..6 {
+            h_target[k * vocab..k * vocab + 3].fill(0.0);
+        }
+        for k in 0..5 {
+            h_draft[k * vocab] = 8192.0;
+            h_draft[k * vocab + 1] = v1_draft;
+        }
+        (h_target, h_draft)
+    }
+
+    fn run_dspark_reject_once(
+        stream: &CudaStream,
+        vocab: usize,
+        h_target: &[f32],
+        h_draft: &[f32],
+        draft_id0: u32,
+        params_vals: [f32; 8],
+    ) -> (u32, u32) {
+        let d_target = DeviceBuf::from_slice(h_target, stream).expect("d_target");
+        let d_draft = DeviceBuf::from_slice(h_draft, stream).expect("d_draft");
+        let mut d_ids = UvaPinnedBuf::<u32>::alloc(5).expect("d_ids");
+        let mut d_params = UvaPinnedBuf::<f32>::alloc(8).expect("d_params");
+        let mut d_out_toks = UvaPinnedBuf::<u32>::alloc(6).expect("d_out_toks");
+        let mut d_out_cnt = UvaPinnedBuf::<u32>::alloc(1).expect("d_out_cnt");
+        d_ids.as_mut_slice().fill(draft_id0);
+        d_params.as_mut_slice().copy_from_slice(&params_vals);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        check_cuda(
+            // SAFETY: all test buffers stay live until `stream.sync()` below.
+            unsafe {
+                ffi::ds_dspark_reject_sample_f32(
+                    d_target.as_ptr(), d_draft.as_ptr(), d_ids.as_ptr(), d_params.as_ptr(),
+                    d_out_toks.as_mut_ptr(), d_out_cnt.as_mut_ptr(), d32(vocab), stream.raw(),
+                )
+            },
+            "ds_dspark_reject_sample_f32",
+        )
+        .expect("reject launch");
+        stream.sync().expect("sync");
+        (d_out_cnt.as_slice()[0], d_out_toks.as_slice()[0])
+    }
+
+    #[test]
+    fn test_dspark_reject_sample_f32_8192_rounding_parity() {
+        // Verifies exact consistency with the GPU 2-level binned-histogram nucleus law on the
+        // `8192` two-logit counterexample across both single-CTA (1024) and multi-block (4096) paths.
+        let _gpu_guard = lock_sampler_gpu_test();
+        let dev = Gb300Device::init().expect("GB300 init");
+        let stream = dev.create_stream().expect("stream");
+        let mut rng: u64 = 0x517C_C1B7_2722_0A95u64;
+
+        for &vocab in &[1024usize, 4096usize] {
+            let (h_target, h_draft) = build_8192_fixture_logits(vocab);
+            let d_target = DeviceBuf::from_slice(&h_target, &stream).expect("d_target");
+            let d_draft = DeviceBuf::from_slice(&h_draft, &stream).expect("d_draft");
+            let mut d_temps = UvaPinnedBuf::<f32>::alloc(5).expect("d_temps");
+            let mut d_top_ps = UvaPinnedBuf::<f32>::alloc(5).expect("d_top_ps");
+            let mut d_u = UvaPinnedBuf::<f32>::alloc(5).expect("d_u");
+            let mut d_ids = UvaPinnedBuf::<u32>::alloc(5).expect("d_ids");
+            let mut d_params = UvaPinnedBuf::<f32>::alloc(8).expect("d_params");
+            let mut d_toks = UvaPinnedBuf::<u32>::alloc(6).expect("d_toks");
+            let mut d_cnt = UvaPinnedBuf::<u32>::alloc(1).expect("d_cnt");
+            d_temps.as_mut_slice().fill(1.0);
+            d_top_ps.as_mut_slice().fill(0.5);
+
+            let (mut counts, n_trials) = ([0usize; 3], 1500usize);
+            for _ in 0..n_trials {
+                for u in d_u.as_mut_slice() {
+                    *u = test_next_uniform_f32(&mut rng);
+                }
+                let p = d_params.as_mut_slice();
+                p[0] = 1.0;
+                p[1] = 0.5;
+                for slot in &mut p[2..8] {
+                    *slot = test_next_uniform_f32(&mut rng);
+                }
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                check_cuda(
+                    // SAFETY: all test buffers stay live until `stream.sync()` below.
+                    unsafe {
+                        ffi::ds_sample_top_p_f32(
+                            d_draft.as_ptr(), d_temps.as_ptr(), d_top_ps.as_ptr(), d_u.as_ptr(),
+                            d_ids.as_mut_ptr(), 5, d32(vocab), stream.raw(),
+                        )
+                    },
+                    "sample_8192",
+                )
+                .expect("sample draft");
+                check_cuda(
+                    // SAFETY: all test buffers stay live until `stream.sync()` below.
+                    unsafe {
+                        ffi::ds_dspark_reject_sample_f32(
+                            d_target.as_ptr(), d_draft.as_ptr(), d_ids.as_ptr(), d_params.as_ptr(),
+                            d_toks.as_mut_ptr(), d_cnt.as_mut_ptr(), d32(vocab), stream.raw(),
+                        )
+                    },
+                    "reject_8192",
+                )
+                .expect("reject sample");
+                stream.sync().expect("sync");
+                let (cnt, tok0) = (z32(d_cnt.as_slice()[0]), z32(d_toks.as_slice()[0]));
+                assert!((1..=6).contains(&cnt), "vocab={vocab}: out_count={cnt}");
+                assert!(tok0 < 3, "vocab={vocab}: out-of-support token {tok0}");
+                counts[tok0] += 1;
+            }
+            for (i, &c) in counts.iter().enumerate() {
+                let emp = f64_of(c) / f64_of(n_trials);
+                assert!(
+                    (emp - (1.0 / 3.0)).abs() < 0.045,
+                    "vocab={vocab}: token {i} freq {emp:.4} != 0.3333 ({counts:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_dspark_reject_sample_b6_reuse_8192_rounding_parity() {
+        // Verifies saved-meta reuse hot path (`ds_dspark_markov_add_sample_save_meta_f32` ->
+        // `ds_dspark_reject_sample_b6_reuse_f32`) on the `8192` two-logit counterexample.
+        let _gpu_guard = lock_sampler_gpu_test();
+        let dev = Gb300Device::init().expect("GB300 init");
+        let stream = dev.create_stream().expect("stream");
+        let (vocab, rank) = (4096usize, 256usize);
+        let mut rng: u64 = 0x1357_9BDF_2468_ACE0u64;
+
+        let (h_target, h_draft) = build_8192_fixture_logits(vocab);
+        let d_target = DeviceBuf::from_slice(&h_target, &stream).expect("d_target");
+        let d_draft_tpl = DeviceBuf::from_slice(&h_draft, &stream).expect("d_draft_tpl");
+        let mut d_draft = DeviceBuf::<f32>::alloc(5 * vocab).expect("d_draft");
+        let d_zero = DeviceBuf::from_slice(&vec![0u16; vocab * rank], &stream).expect("zero");
+        let mut d_prev = UvaPinnedBuf::<u32>::alloc(1).expect("prev");
+        let mut d_temp = UvaPinnedBuf::<f32>::alloc(1).expect("temp");
+        let mut d_top_p = UvaPinnedBuf::<f32>::alloc(1).expect("top_p");
+        let mut d_u = UvaPinnedBuf::<f32>::alloc(5).expect("u");
+        let mut d_ids = UvaPinnedBuf::<u32>::alloc(5).expect("ids");
+        let mut d_params = UvaPinnedBuf::<f32>::alloc(8).expect("params");
+        let mut d_toks = UvaPinnedBuf::<u32>::alloc(6).expect("toks");
+        let mut d_cnt = UvaPinnedBuf::<u32>::alloc(1).expect("cnt");
+        d_prev.as_mut_slice()[0] = 0;
+        d_temp.as_mut_slice()[0] = 1.0;
+        d_top_p.as_mut_slice()[0] = 0.5;
+
+        let (mut counts, n_trials) = ([0usize; 3], 900usize);
+        for _ in 0..n_trials {
+            for u in d_u.as_mut_slice() {
+                *u = test_next_uniform_f32(&mut rng);
+            }
+            let p = d_params.as_mut_slice();
+            p[0] = 1.0;
+            p[1] = 0.5;
+            for slot in &mut p[2..8] {
+                *slot = test_next_uniform_f32(&mut rng);
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            check_cuda(
+                // SAFETY: `d_draft` and `d_draft_tpl` both hold `5 * vocab` f32s.
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2d(
+                        d_draft.as_mut_ptr().cast(), d_draft_tpl.as_ptr().cast(),
+                        5 * vocab * std::mem::size_of::<f32>(), stream.raw(),
+                    )
+                },
+                "copy_draft",
+            )
+            .expect("d2d draft");
+            for k in 0..5 {
+                // SAFETY: `k < 5` stays within `d_draft`.
+                let row_ptr = unsafe { d_draft.as_mut_ptr().add(k * vocab) };
+                // SAFETY: `k < 5` stays within `d_u`.
+                let u_ptr = unsafe { d_u.as_ptr().add(k) };
+                // SAFETY: `k < 5` stays within `d_ids`.
+                let id_ptr = unsafe { d_ids.as_mut_ptr().add(k) };
+                check_cuda(
+                    // SAFETY: all buffers remain live until `stream.sync()` below.
+                    unsafe {
+                        ffi::ds_dspark_markov_add_sample_save_meta_f32(
+                            row_ptr, d_zero.as_ptr(), d_zero.as_ptr(), d_prev.as_ptr(),
+                            d_temp.as_ptr(), d_top_p.as_ptr(), u_ptr, id_ptr,
+                            d32(vocab), d32(rank), d32(6 + k), stream.raw(),
+                        )
+                    },
+                    "save_meta_draft",
+                )
+                .expect("save meta");
+            }
+            check_cuda(
+                // SAFETY: all buffers remain live until `stream.sync()` below.
+                unsafe {
+                    ffi::ds_dspark_reject_sample_b6_reuse_f32(
+                        d_target.as_ptr(), d_draft.as_ptr(), d_ids.as_ptr(), d_params.as_ptr(),
+                        d_toks.as_mut_ptr(), d_cnt.as_mut_ptr(), d32(vocab), stream.raw(),
+                    )
+                },
+                "reject_b6_reuse",
+            )
+            .expect("reject b6 reuse");
+            stream.sync().expect("sync reuse");
+            let tok0 = z32(d_toks.as_slice()[0]);
+            assert!(tok0 < 3, "reuse: out-of-support token {tok0}");
+            counts[tok0] += 1;
+        }
+        for (i, &c) in counts.iter().enumerate() {
+            let emp = f64_of(c) / f64_of(n_trials);
+            assert!(
+                (emp - (1.0 / 3.0)).abs() < 0.055,
+                "reuse: token {i} freq {emp:.4} != 0.3333 ({counts:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dspark_reject_sample_f32_zero_prob_rejects_at_u_zero() {
+        let _gpu_guard = lock_sampler_gpu_test();
+        let dev = Gb300Device::init().expect("GB300 init");
+        let stream = dev.create_stream().expect("stream");
+        for &vocab in &[1024usize, 4096usize] {
+            let mut h_draft = vec![f32::NEG_INFINITY; 5 * vocab];
+            for k in 0..5 {
+                h_draft[k * vocab] = 5.0;
+            }
+            for &(label, vp0, vp1, top_p) in &[
+                ("neg_inf", f32::NEG_INFINITY, 5.0f32, 1.0f32),
+                ("outside_top_p", 0.0, 10.0, 0.5),
+                ("past_d40_cutoff", -45.0, 0.0, 1.0),
+            ] {
+                let mut h_target = vec![f32::NEG_INFINITY; 6 * vocab];
+                for k in 0..6 {
+                    h_target[k * vocab] = vp0;
+                    h_target[k * vocab + 1] = vp1;
+                }
+                let (cnt, tok0) = run_dspark_reject_once(
+                    &stream, vocab, &h_target, &h_draft, 0, [1.0, top_p, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                );
+                assert_eq!((cnt, tok0), (1, 1), "vocab={vocab} case={label}: must reject px==0 at u_acc==0 and draw 1");
+            }
+        }
+    }
+
+    #[test]
+    fn test_dspark_reject_sample_f32_small_positive_residual_not_dropped() {
+        // Q=[-21, 0, -inf], P=[-inf, 0, -21] => (P - Q)_+ is solely token 2 with mass ~7.58e-10 > 0.
+        let _gpu_guard = lock_sampler_gpu_test();
+        let dev = Gb300Device::init().expect("GB300 init");
+        let stream = dev.create_stream().expect("stream");
+        for &vocab in &[1024usize, 4096usize] {
+            let mut h_target = vec![f32::NEG_INFINITY; 6 * vocab];
+            let mut h_draft = vec![f32::NEG_INFINITY; 5 * vocab];
+            for k in 0..6 {
+                h_target[k * vocab + 1] = 0.0;
+                h_target[k * vocab + 2] = -21.0;
+            }
+            for k in 0..5 {
+                h_draft[k * vocab] = -21.0;
+                h_draft[k * vocab + 1] = 0.0;
+            }
+            let (cnt, tok0) = run_dspark_reject_once(
+                &stream, vocab, &h_target, &h_draft, 0, [1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.0],
+            );
+            assert_eq!((cnt, tok0), (1, 2), "vocab={vocab}: must resample token 2 from ~7.58e-10 residual");
+        }
+    }
+
+    #[test]
+    fn test_sample_top_p_f32_warp1_only_logits_no_smem_war_race() {
+        let _gpu_guard = lock_sampler_gpu_test();
+        let dev = Gb300Device::init().expect("GB300 init");
+        let stream = dev.create_stream().expect("stream");
+        let vocab = 1024usize;
+        let mut h_logits = vec![f32::NEG_INFINITY; vocab];
+        h_logits[32] = 2.0;
+        h_logits[33] = 2.0;
+        let d_logits = DeviceBuf::from_slice(&h_logits, &stream).expect("d_logits");
+        let mut d_t = UvaPinnedBuf::<f32>::alloc(1).expect("t");
+        let mut d_p = UvaPinnedBuf::<f32>::alloc(1).expect("p");
+        let mut d_u = UvaPinnedBuf::<f32>::alloc(1).expect("u");
+        let mut d_out = UvaPinnedBuf::<u32>::alloc(1).expect("out");
+        d_t.as_mut_slice()[0] = 1.0;
+        d_p.as_mut_slice()[0] = 0.5;
+        let (mut c32, mut c33, n_draws) = (0usize, 0usize, 256usize);
+        for step in 0..n_draws {
+            d_u.as_mut_slice()[0] = (sh(step) + 0.5) / sh(n_draws);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            check_cuda(
+                // SAFETY: all buffers live until `stream.sync()` below.
+                unsafe {
+                    ffi::ds_sample_top_p_f32(
+                        d_logits.as_ptr(), d_t.as_ptr(), d_p.as_ptr(), d_u.as_ptr(),
+                        d_out.as_mut_ptr(), 1, d32(vocab), stream.raw(),
+                    )
+                },
+                "sample_warp1",
+            )
+            .expect("sample");
+            stream.sync().expect("sync");
+            match d_out.as_slice()[0] {
+                32 => c32 += 1,
+                33 => c33 += 1,
+                other => panic!("unexpected token {other} (expected 32 or 33)"),
+            }
+        }
+        assert_eq!((c32, c33), (128, 128), "equal warp-1 logits must split 50/50");
+    }
+
+    fn assert_moe_group_ws_conserves_pairs(
+        label: &str,
+        ws: &[i32],
+        idx_host: &[i32],
+        m: usize,
+        topk: usize,
+        n_loaded: usize,
+        expected_groups: usize,
+    ) {
+        const MAX_G: usize = 384;
+        const MAX_P: usize = 16;
+        let num_u = usize::try_from(ws[0]).expect("num_u");
+        assert_eq!(num_u, expected_groups, "case={label}: num_u mismatch");
+        let (mut seen, mut sum) = (vec![false; m * topk], 0usize);
+        for g in 0..num_u {
+            let exp_id = usize::try_from(ws[1 + g]).expect("exp_id");
+            let cnt = usize::try_from(ws[1 + MAX_G + g]).expect("cnt");
+            assert!((1..=MAX_P).contains(&cnt), "case={label} g={g}: bad cnt={cnt}");
+            sum += cnt;
+            for p in 0..cnt {
+                let packed = ws[1 + 2 * MAX_G + g * MAX_P + p];
+                let (tok_idx, sk) = (usize::try_from(packed >> 8).expect("tok_idx"), usize::try_from(packed & 0xFF).expect("sk"));
+                let flat = tok_idx * topk + sk;
+                assert!(tok_idx < m && sk < topk && !seen[flat], "case={label}: bad/dup ({tok_idx},{sk})");
+                seen[flat] = true;
+                assert_eq!(exp_id, usize::try_from(idx_host[flat]).expect("idx") % n_loaded, "case={label}: wrong expert");
+            }
+        }
+        assert_eq!(sum, m * topk, "case={label}: pair count mismatch");
+        assert!(seen.iter().all(|&s| s), "case={label}: missing routed pairs");
+    }
+
+    fn run_moe_m22_m32_case(
+        stream: &CudaStream,
+        ptrs_host: &[ffi::DsMxfp4ExpertPtrs],
+        label: &str,
+        m: usize,
+        n_loaded: usize,
+        expected_groups: usize,
+    ) {
+        let (hidden, inter, topk, ws_elems) = (256usize, 256usize, 6usize, 8192usize);
+        let ptrs_dev = DeviceBuf::from_slice(&ptrs_host[..n_loaded], stream).expect("ptrs");
+        let a_host: Vec<u16> = (0..m)
+            .flat_map(|t| std::iter::repeat_n(bf16::from_f32(0.5 + 0.0625 * sh(t % 8)).to_bits(), hidden))
+            .collect();
+        let idx_host: Vec<i32> = (0..m)
+            .flat_map(|t| (0..topk).map(move |sk| d32(if n_loaded == 132 { t * topk + sk } else { sk % n_loaded })))
+            .collect();
+        let wts_host: Vec<f32> = (0..m)
+            .flat_map(|t| (0..topk).map(move |sk| 0.25 + 0.125 * sh((t + sk) % 4)))
+            .collect();
+        let a_dev = DeviceBuf::from_slice(&a_host, stream).expect("a");
+        let idx_dev = DeviceBuf::from_slice(&idx_host, stream).expect("idx");
+        let wts_dev = DeviceBuf::from_slice(&wts_host, stream).expect("wts");
+        let mut act_dev = DeviceBuf::<u16>::alloc(m * topk * inter).expect("act");
+        let mut out_dev = DeviceBuf::<f32>::alloc(m * hidden).expect("out");
+        let mut partial_dev = DeviceBuf::<f32>::alloc(m * topk * hidden).expect("partial");
+        let mut grp_ws_dev = DeviceBuf::<i32>::alloc(ws_elems).expect("ws");
+        out_dev.zero_async(stream).expect("zero out");
+        check_cuda(
+            // SAFETY: all buffers live until `stream.sync()` below.
+            unsafe {
+                ffi::ds_moe_grouped_mxfp4_forward(
+                    a_dev.as_ptr(), ptrs_dev.as_ptr(), idx_dev.as_ptr(), wts_dev.as_ptr(),
+                    act_dev.as_mut_ptr(), out_dev.as_mut_ptr(), partial_dev.as_mut_ptr(),
+                    grp_ws_dev.as_mut_ptr(), std::ptr::null_mut(), d32(m), d32(topk), d32(n_loaded),
+                    d32(hidden), d32(inter), 10.0, stream.raw(),
+                )
+            },
+            "moe_batched",
+        )
+        .expect("batched moe");
+        let (mut grp_ws_host, mut out_batched) = (vec![0i32; ws_elems], vec![0.0f32; m * hidden]);
+        grp_ws_dev.copy_to_host(&mut grp_ws_host, stream).expect("copy ws");
+        out_dev.copy_to_host(&mut out_batched, stream).expect("copy out");
+        stream.sync().expect("sync batched");
+        assert_moe_group_ws_conserves_pairs(label, &grp_ws_host, &idx_host, m, topk, n_loaded, expected_groups);
+
+        let mut ref_dev = DeviceBuf::<f32>::alloc(hidden).expect("ref");
+        let mut ref_host = vec![0.0f32; hidden];
+        for tok in 0..m {
+            ref_dev.zero_async(stream).expect("zero ref");
+            // SAFETY: `tok < m` stays inside `a_dev`.
+            let a_ptr = unsafe { a_dev.as_ptr().add(tok * hidden) };
+            // SAFETY: `tok < m` stays inside `idx_dev`.
+            let i_ptr = unsafe { idx_dev.as_ptr().add(tok * topk) };
+            // SAFETY: `tok < m` stays inside `wts_dev`.
+            let w_ptr = unsafe { wts_dev.as_ptr().add(tok * topk) };
+            check_cuda(
+                // SAFETY: all buffers live until `stream.sync()` below.
+                unsafe {
+                    ffi::ds_moe_grouped_mxfp4_forward(
+                        a_ptr, ptrs_dev.as_ptr(), i_ptr, w_ptr, act_dev.as_mut_ptr(),
+                        ref_dev.as_mut_ptr(), partial_dev.as_mut_ptr(), grp_ws_dev.as_mut_ptr(),
+                        std::ptr::null_mut(), 1, d32(topk), d32(n_loaded),
+                        d32(hidden), d32(inter), 10.0, stream.raw(),
+                    )
+                },
+                "moe_m1_ref",
+            )
+            .expect("m1 ref");
+            ref_dev.copy_to_host(&mut ref_host, stream).expect("copy ref");
+            stream.sync().expect("sync ref");
+            for (c, &want) in ref_host.iter().enumerate() {
+                let got = out_batched[tok * hidden + c];
+                assert!(
+                    got.is_finite() && (got - want).abs() <= 1e-2f32.max(want.abs() * 1e-2),
+                    "case={label} tok={tok} c={c}: got={got} want={want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_moe_grouped_mxfp4_m22_132_distinct_and_m32_concentrated() {
+        let dev = Gb300Device::init().expect("GB300 init");
+        let stream = dev.create_stream().expect("stream");
+        let (hidden, inter, max_e) = (256usize, 256usize, 132usize);
+        let w1 = DeviceBuf::from_slice(&vec![0x22u8; inter * (hidden / 2)], &stream).expect("w1");
+        let w1_sc = DeviceBuf::from_slice(&vec![120u8; inter * (hidden / 32)], &stream).expect("w1_sc");
+        let w2_bufs: Vec<_> = [0x22u8, 0x33, 0x44, 0x55]
+            .iter()
+            .map(|&b| DeviceBuf::from_slice(&vec![b; hidden * (inter / 2)], &stream).expect("w2"))
+            .collect();
+        let w2_scs: Vec<_> = [119u8, 120, 121, 122]
+            .iter()
+            .map(|&s| DeviceBuf::from_slice(&vec![s; hidden * (inter / 32)], &stream).expect("w2_sc"))
+            .collect();
+        let ptrs_host: Vec<_> = (0..max_e)
+            .map(|e| ffi::DsMxfp4ExpertPtrs {
+                w1: w1.as_ptr(), w1_scale: w1_sc.as_ptr(),
+                w2: w2_bufs[e & 3].as_ptr(), w2_scale: w2_scs[(e >> 2) & 3].as_ptr(),
+                w3: w1.as_ptr(), w3_scale: w1_sc.as_ptr(),
+                is_hbm: i32::from((e % 7) != 0),
+            })
+            .collect();
+        stream.sync().expect("upload");
+        for &(label, m, n_loaded, expected_groups) in &[
+            ("m22_132_distinct", 22usize, 132usize, 132usize),
+            ("m32_6_concentrated", 32, 6, 12),
+            ("m32_1_concentrated", 32, 1, 12),
+        ] {
+            run_moe_m22_m32_case(&stream, &ptrs_host, label, m, n_loaded, expected_groups);
         }
     }
 }

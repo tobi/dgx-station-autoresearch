@@ -9,7 +9,7 @@ use crate::nums::{    addr_ptr, addr_ptr_mut, byte_u8, count_i32, dim_usize, id_
     ptr_usize_mut, total_u64,
 };
 
-use super::{ensure, Result, Gb300ModelRunner, Context, prefill_chunk_needs_dspark_seed, FlightGuard, FlightPhase, FlightSubop, PREFIX_WIN_BLOCK, ds41, PREFILL_DSPARK_TAIL_M, WINDOW_RING_CAP, prefill_completed_window_blocks, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, MAX_MTP_BOUNCE_SLOTS, hash_prefill_tokens, bf16, check_cuda, ffi, PREFILL_WIN_RING, prefill_indexer_compact_plan, size_f32, PREFILL_STAGE_MAX_PER_BANK, Ordering, EXP_STRIDE, PendingWinBlock, PrefetchedEngram, Instant, DsparkBatchItem, next_uniform_f32};
+use super::{ensure, Result, Gb300ModelRunner, Context, prefill_chunk_needs_dspark_seed, FlightGuard, FlightPhase, FlightSubop, PREFIX_WIN_BLOCK, ds41, PREFILL_DSPARK_TAIL_M, WINDOW_RING_CAP, CED_ENCODER_LAYERS, CedWindowShape, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, MAX_MTP_BOUNCE_SLOTS, hash_prefill_tokens, bf16, check_cuda, ffi, PREFILL_WIN_RING, prefill_indexer_compact_plan, size_f32, PREFILL_STAGE_MAX_PER_BANK, Ordering, EXP_STRIDE, PendingWinBlock, PrefetchedEngram, Instant, DsparkBatchItem, next_uniform_f32};
 
 impl Gb300ModelRunner {
     /// Maximum prompt prefill chunk size supported by this runner (`512` with `PrefillScratch`, else `<= 16`).
@@ -253,24 +253,42 @@ impl Gb300ModelRunner {
         let dspark_tail_m = k.min(PREFILL_DSPARK_TAIL_M.min(strip_m));
         let dspark_tail_off = k - dspark_tail_m;
 
-        // Lossless CED TerminalPrefill: in DeepSeek-V4.1-Flash, only layers 2, 8, 14, 20 write
-        // compressed MLA KV (`compress_kv`); layers 21..39 are sliding-window 128 only.
-        // For any non-terminal chunk >= WINDOW_RING_CAP (256) tokens before prompt_len,
-        // layers 21..39 are 100% mathematically dead and can be skipped bit-exactly!
-        let encoder_only_chunk = !is_final
-            && shared_target.is_none()
-            && start_pos + k + WINDOW_RING_CAP <= prompt_len
-            && n_layers > 21;
+        // Lossless CED TerminalPrefill: only layers 2, 8, 14, 20 write compressed MLA KV;
+        // layers 21..39 read layer-20 compressed KV and write only sliding-window-128 KV.
+        // Skipping layers 21..39 is sound once `guard_tokens` = `(n_layers - 21) * 128 + 256 = 2,688`
+        // tokens remain before `prompt_len` (covering the 19-layer causal cone + 256-slot tail ring).
+        let ced_shape = CedWindowShape::for_model(n_layers);
+        let encoder_only_chunk = ced_shape.is_encoder_only_chunk(
+            start_pos,
+            k,
+            prompt_len,
+            shared_target.is_some(),
+            is_final || self.in_warmup,
+        );
+        if encoder_only_chunk {
+            if let Some(flag) = self.slot_encoder_only_skipped.get_mut(seq_slot_u) {
+                *flag = true;
+            }
+            if let Some(cov) = self.slot_ring_cov.get_mut(seq_slot_u) {
+                cov.record_encoder_only_skip(start_pos.saturating_add(k), ced_shape);
+            }
+        }
+        let slot_skipped_dec = self
+            .slot_encoder_only_skipped
+            .get(seq_slot_u)
+            .copied()
+            .unwrap_or(false);
         let existing_blocks = self.slot_total_win_blocks(seq_slot_u);
-        let block_ids = if self.is_probe_mode || self.in_warmup || encoder_only_chunk {
+        let block_ids = if self.is_probe_mode || self.in_warmup {
             Vec::new()
         } else {
-            prefill_completed_window_blocks(
+            ced_shape.completed_window_blocks(
                 existing_blocks,
                 start_pos,
                 k,
                 prompt_len,
                 MAX_PREFIX_WIN_BLOCKS_PER_SNAP,
+                encoder_only_chunk || slot_skipped_dec,
             )
         };
         debug_assert!(block_ids.len() <= MAX_WIN_BOUNCE_SLOTS, "the staging capacity must hold the request");
@@ -536,7 +554,7 @@ impl Gb300ModelRunner {
                     });
                 }
 
-            let active_layers = if encoder_only_chunk { 21 } else { n_layers };
+            let active_layers = if encoder_only_chunk { CED_ENCODER_LAYERS } else { n_layers };
             for lid in 0..active_layers {
             flight.set_layer(Some(byte_u8(lid)));
             flight.set_subop(FlightSubop::GpuExec);
@@ -1779,6 +1797,15 @@ impl Gb300ModelRunner {
 
         // 4. Tail-only DSpark KV seeding (<=512 trailing tokens from dspark_main_hidden,
         //    running in power-of-2 strips <= strip_m so cuBLASLt uses pre-warmed algos!).
+        if need_dspark_seed
+            && self.dspark.is_some()
+            && let Some(cov) = self.slot_ring_cov.get_mut(seq_slot_u)
+        {
+            cov.record_dspark_seed(
+                start_pos.saturating_add(dspark_tail_off),
+                start_pos.saturating_add(k),
+            );
+        }
         if need_dspark_seed
             && let Some(ref dsp) = self.dspark {
                 let mut so = 0usize;

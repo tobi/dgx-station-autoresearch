@@ -27,8 +27,8 @@ struct DsRouterHcSync {
 };
 
 static constexpr int MEGA_MAX_LAYERS = 64;
-static constexpr int MEGA_MAX_GROUPS = 128;
-static constexpr int MEGA_MAX_TOKS_PER_GROUP = 16;
+static constexpr int MEGA_MAX_GROUPS = DS_MAX_MOE_GROUPS;
+static constexpr int MEGA_MAX_TOKS_PER_GROUP = DS_MAX_TOKS_PER_GROUP;
 static constexpr int MEGA_HC_SPLITS = 5; // 25 x 5 = 125 CTAs (1 single wave on 160 SMs!) & CHUNK=512 = exact 2x256 (0 tail divergence!)
 static constexpr int MEGA_HC_CTAS = 25 * MEGA_HC_SPLITS;
 
@@ -694,9 +694,9 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
             }
             __syncthreads();
 
-            int n_uva = min(s_n_uva, MEGA_MAX_GROUPS);
-            int n_heavy = min(s_n_heavy, MEGA_MAX_GROUPS - n_uva);
-            int n_one = min(s_n_one, MEGA_MAX_GROUPS - n_uva - n_heavy);
+            int n_uva = min(s_n_uva, 128);
+            int n_heavy = min(s_n_heavy, 128 - n_uva);
+            int n_one = min(s_n_one, 128 - n_uva - n_heavy);
             int num_u = n_uva + n_heavy + n_one;
             if (tid == 0) {
                 group_ws[0] = num_u;
