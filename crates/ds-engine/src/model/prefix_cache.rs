@@ -1,7 +1,7 @@
 use crate::alined::{alined_slice, alined_slice_mut};
 use crate::nums::{count_i32};
 
-use super::{Gb300ModelRunner, Result, PREFIX_WIN_BLOCK, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, WINDOW_RING_CAP, ds41, check_cuda, ffi, PendingWinBlock, FlightGuard, FlightPhase, COMP_STATE_RING, u16_copy_alloc_thp, Context, Arc, WindowBlock, MAX_PREFIX_SNAPSHOTS, MAX_PREFIX_SNAPSHOT_BYTES, PrefixSnapshot, par_copy_u16, IdleWarmupTask, Instant, size_f64, size_f32};
+use super::{Gb300ModelRunner, Result, PREFIX_WIN_BLOCK, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, WINDOW_RING_CAP, ds41, check_cuda, ffi, PendingWinBlock, FlightGuard, FlightPhase, COMP_STATE_RING, u16_copy_alloc_thp, Context, Arc, WindowBlock, MAX_PREFIX_SNAPSHOTS, MAX_PREFIX_SNAPSHOT_BYTES, PrefixSnapshot, SlotRingCoverage, par_copy_u16, IdleWarmupTask, Instant, size_f64, size_f32};
 
 impl Gb300ModelRunner {
     /// Reports whether this runner carries `DSpark-5` speculative-decoding weights.

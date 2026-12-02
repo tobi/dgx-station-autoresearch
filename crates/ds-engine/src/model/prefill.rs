@@ -9,7 +9,7 @@ use crate::nums::{    addr_ptr, addr_ptr_mut, byte_u8, count_i32, dim_usize, id_
     ptr_usize_mut, total_u64,
 };
 
-use super::{ensure, Result, Gb300ModelRunner, Context, prefill_chunk_needs_dspark_seed, FlightGuard, FlightPhase, FlightSubop, PREFIX_WIN_BLOCK, ds41, PREFILL_DSPARK_TAIL_M, WINDOW_RING_CAP, prefill_completed_window_blocks, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, MAX_MTP_BOUNCE_SLOTS, hash_prefill_tokens, bf16, check_cuda, ffi, PREFILL_WIN_RING, prefill_indexer_compact_plan, size_f32, PREFILL_STAGE_MAX_PER_BANK, Ordering, EXP_STRIDE, PendingWinBlock, PrefetchedEngram, Instant, DsparkBatchItem, next_uniform_f32};
+use super::{ensure, Result, Gb300ModelRunner, Context, prefill_chunk_needs_dspark_seed, FlightGuard, FlightPhase, FlightSubop, PREFIX_WIN_BLOCK, ds41, PREFILL_DSPARK_TAIL_M, WINDOW_RING_CAP, CED_ENCODER_LAYERS, CedWindowShape, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, MAX_MTP_BOUNCE_SLOTS, hash_prefill_tokens, bf16, check_cuda, ffi, PREFILL_WIN_RING, prefill_indexer_compact_plan, size_f32, PREFILL_STAGE_MAX_PER_BANK, Ordering, EXP_STRIDE, PendingWinBlock, PrefetchedEngram, Instant, DsparkBatchItem, next_uniform_f32};
 
 impl Gb300ModelRunner {
     /// Maximum prompt prefill chunk size supported by this runner (`512` with `PrefillScratch`, else `<= 16`).

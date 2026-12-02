@@ -4489,9 +4489,9 @@ mod tests {
             sum += cnt;
             for p in 0..cnt {
                 let packed = ws[1 + 2 * MAX_G + g * MAX_P + p];
-                let (tok, sk) = (usize::try_from(packed >> 8).expect("tok"), usize::try_from(packed & 0xFF).expect("sk"));
-                let flat = tok * topk + sk;
-                assert!(tok < m && sk < topk && !seen[flat], "case={label}: bad/dup ({tok},{sk})");
+                let (tok_idx, sk) = (usize::try_from(packed >> 8).expect("tok_idx"), usize::try_from(packed & 0xFF).expect("sk"));
+                let flat = tok_idx * topk + sk;
+                assert!(tok_idx < m && sk < topk && !seen[flat], "case={label}: bad/dup ({tok_idx},{sk})");
                 seen[flat] = true;
                 assert_eq!(exp_id, usize::try_from(idx_host[flat]).expect("idx") % n_loaded, "case={label}: wrong expert");
             }
@@ -4525,7 +4525,7 @@ mod tests {
         let mut act_dev = DeviceBuf::<u16>::alloc(m * topk * inter).expect("act");
         let mut out_dev = DeviceBuf::<f32>::alloc(m * hidden).expect("out");
         let mut partial_dev = DeviceBuf::<f32>::alloc(m * topk * hidden).expect("partial");
-        let mut ws_dev = DeviceBuf::<i32>::alloc(ws_elems).expect("ws");
+        let mut grp_ws_dev = DeviceBuf::<i32>::alloc(ws_elems).expect("ws");
         out_dev.zero_async(stream).expect("zero out");
         check_cuda(
             // SAFETY: all buffers live until `stream.sync()` below.
@@ -4533,18 +4533,18 @@ mod tests {
                 ffi::ds_moe_grouped_mxfp4_forward(
                     a_dev.as_ptr(), ptrs_dev.as_ptr(), idx_dev.as_ptr(), wts_dev.as_ptr(),
                     act_dev.as_mut_ptr(), out_dev.as_mut_ptr(), partial_dev.as_mut_ptr(),
-                    ws_dev.as_mut_ptr(), std::ptr::null_mut(), d32(m), d32(topk), d32(n_loaded),
+                    grp_ws_dev.as_mut_ptr(), std::ptr::null_mut(), d32(m), d32(topk), d32(n_loaded),
                     d32(hidden), d32(inter), 10.0, stream.raw(),
                 )
             },
             "moe_batched",
         )
         .expect("batched moe");
-        let (mut ws_host, mut out_batched) = (vec![0i32; ws_elems], vec![0.0f32; m * hidden]);
-        ws_dev.copy_to_host(&mut ws_host, stream).expect("copy ws");
+        let (mut grp_ws_host, mut out_batched) = (vec![0i32; ws_elems], vec![0.0f32; m * hidden]);
+        grp_ws_dev.copy_to_host(&mut grp_ws_host, stream).expect("copy ws");
         out_dev.copy_to_host(&mut out_batched, stream).expect("copy out");
         stream.sync().expect("sync batched");
-        assert_moe_group_ws_conserves_pairs(label, &ws_host, &idx_host, m, topk, n_loaded, expected_groups);
+        assert_moe_group_ws_conserves_pairs(label, &grp_ws_host, &idx_host, m, topk, n_loaded, expected_groups);
 
         let mut ref_dev = DeviceBuf::<f32>::alloc(hidden).expect("ref");
         let mut ref_host = vec![0.0f32; hidden];
@@ -4561,7 +4561,7 @@ mod tests {
                 unsafe {
                     ffi::ds_moe_grouped_mxfp4_forward(
                         a_ptr, ptrs_dev.as_ptr(), i_ptr, w_ptr, act_dev.as_mut_ptr(),
-                        ref_dev.as_mut_ptr(), partial_dev.as_mut_ptr(), ws_dev.as_mut_ptr(),
+                        ref_dev.as_mut_ptr(), partial_dev.as_mut_ptr(), grp_ws_dev.as_mut_ptr(),
                         std::ptr::null_mut(), 1, d32(topk), d32(n_loaded),
                         d32(hidden), d32(inter), 10.0, stream.raw(),
                     )

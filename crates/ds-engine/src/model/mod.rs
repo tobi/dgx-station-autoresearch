@@ -1444,6 +1444,7 @@ impl SlotRingCoverage {
 
 /// Compute which 128-token `WindowBlock` indices complete during a prefill chunk `[start_pos .. start_pos + k)`
 /// strictly before `prompt_len` (matching `capture_prefill_window_block` semantics).
+#[cfg(test)]
 pub(crate) fn prefill_completed_window_blocks(
     existing_blocks: usize,
     start_pos: usize,

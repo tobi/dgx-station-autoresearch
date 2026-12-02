@@ -674,20 +674,69 @@
         ring_valid_from: usize,
         advertised_valid_from: usize,
         snap_b_len: usize,
+        mtp_seeded: Vec<usize>,
+        mtp_valid_from: usize,
+        mtp_valid_end: usize,
     }
 
     impl TerminalPrefillTraceState {
+        fn new(num_dec_layers: usize) -> Self {
+            Self {
+                phase: "init",
+                prompt_len: 0,
+                pos: 0,
+                encoder_skipped: false,
+                kv_exact: vec![Vec::new(); num_dec_layers],
+                final_logit_exact: false,
+                captured_blocks: 0,
+                ring_valid_from: 0,
+                advertised_valid_from: 0,
+                snap_b_len: 0,
+                mtp_seeded: Vec::new(),
+                mtp_valid_from: 0,
+                mtp_valid_end: 0,
+            }
+        }
+
         fn to_jsonl(&self, flags: u8) -> String {
             let block_contaminated = (flags & 1) != 0;
             let ring_alias_read = (flags & 2) != 0;
+            let mtp_stale_restore = (flags & 4) != 0;
             format!(
-                r#"{{"state":{{"phase":"{}","promptLen":{},"hasSharedTarget":false,"pos":{},"encoderSkipped":{},"winKvExact":{{"1":[{}],"2":[{}],"3":[{}]}},"finalLogitExact":{},"capturedBlocks":{},"blockContaminated":{},"ringValidFrom":{},"advertisedValidFrom":{},"snapBLen":{},"ringAliasRead":{}}}}}"#,
+                r#"{{"state":{{"phase":"{}","promptLen":{},"hasSharedTarget":false,"pos":{},"encoderSkipped":{},"winKvExact":{{"1":[{}],"2":[{}],"3":[{}]}},"finalLogitExact":{},"capturedBlocks":{},"blockContaminated":{},"ringValidFrom":{},"advertisedValidFrom":{},"snapBLen":{},"ringAliasRead":{},"mtpSeeded":[{}],"mtpValidFrom":{},"mtpValidEnd":{},"mtpStaleRestore":{}}}}}"#,
                 self.phase, self.prompt_len, self.pos, self.encoder_skipped,
                 fmt_usize_list(&self.kv_exact[0]), fmt_usize_list(&self.kv_exact[1]),
                 fmt_usize_list(&self.kv_exact[2]), self.final_logit_exact,
                 self.captured_blocks, block_contaminated, self.ring_valid_from,
                 self.advertised_valid_from, self.snap_b_len, ring_alias_read,
+                fmt_usize_list(&self.mtp_seeded), self.mtp_valid_from,
+                self.mtp_valid_end, mtp_stale_restore,
             )
+        }
+
+        fn propagate_decoder_chunk(&mut self, start: usize, end: usize, win_width: usize) -> Vec<usize> {
+            let mut prev_out: Vec<usize> = (start..end).collect();
+            for kv_l in &mut self.kv_exact {
+                for &t in &prev_out {
+                    if !kv_l.contains(&t) {
+                        kv_l.push(t);
+                    }
+                }
+                kv_l.sort_unstable();
+                prev_out = (start..end)
+                    .filter(|&p| (p.saturating_sub(win_width - 1)..=p).all(|q| kv_l.binary_search(&q).is_ok()))
+                    .collect();
+            }
+            prev_out
+        }
+
+        fn mark_mtp_seeded(&mut self, start: usize, end: usize) {
+            for t in start..end {
+                if !self.mtp_seeded.contains(&t) {
+                    self.mtp_seeded.push(t);
+                }
+            }
+            self.mtp_seeded.sort_unstable();
         }
     }
 
@@ -696,18 +745,7 @@
         prompt_len: usize,
         chunks: &[usize],
     ) -> Vec<String> {
-        let mut st = TerminalPrefillTraceState {
-            phase: "init",
-            prompt_len: 0,
-            pos: 0,
-            encoder_skipped: false,
-            kv_exact: vec![Vec::new(); shape.num_dec_layers],
-            final_logit_exact: false,
-            captured_blocks: 0,
-            ring_valid_from: 0,
-            advertised_valid_from: 0,
-            snap_b_len: 0,
-        };
+        let mut st = TerminalPrefillTraceState::new(shape.num_dec_layers);
         let mut flags = 0u8;
         let mut slot_cov = SlotRingCoverage::default();
         let mut snap_a = SnapRingCoverage { win_valid_from: 0, dspark_valid_from: 0 };
@@ -722,21 +760,15 @@
             if shape.is_encoder_only_chunk(st.pos, k, prompt_len, false, is_final) {
                 st.encoder_skipped = true;
                 slot_cov.record_encoder_only_skip(end_pos, shape);
+                st.ring_valid_from = slot_cov.win_valid_from;
                 st.pos = end_pos;
                 lines.push(st.to_jsonl(flags));
                 continue;
             }
-            let mut prev_out: Vec<usize> = (st.pos..end_pos).collect();
-            for kv_l in &mut st.kv_exact {
-                for &t in &prev_out {
-                    if !kv_l.contains(&t) {
-                        kv_l.push(t);
-                    }
-                }
-                kv_l.sort_unstable();
-                prev_out = (st.pos..end_pos)
-                    .filter(|&p| (p.saturating_sub(shape.win_width - 1)..=p).all(|q| kv_l.binary_search(&q).is_ok()))
-                    .collect();
+            let prev_out = st.propagate_decoder_chunk(st.pos, end_pos, shape.win_width);
+            if is_final || end_pos + shape.tail_ring_cap >= prompt_len {
+                slot_cov.record_dspark_seed(st.pos, end_pos);
+                st.mark_mtp_seeded(st.pos, end_pos);
             }
             let new_blks = shape.completed_window_blocks(st.captured_blocks, st.pos, k, prompt_len, 16, st.encoder_skipped);
             for &b_idx in &new_blks {
@@ -747,35 +779,86 @@
             }
             st.captured_blocks += new_blks.len();
             st.pos = end_pos;
+            st.mtp_valid_from = slot_cov.dspark_valid_from;
+            st.mtp_valid_end = slot_cov.dspark_valid_end;
             if is_final {
                 st.final_logit_exact = prev_out.contains(&(prompt_len - 1));
-                snap_a = slot_cov.snapshot_at(prompt_len, false, shape.tail_ring_cap);
+                snap_a = slot_cov.snapshot_at(prompt_len, true, shape.tail_ring_cap);
                 let rvf = snap_a.effective_win_valid_from(prompt_len, shape.tail_ring_cap);
                 st.phase = "saved_a";
                 st.ring_valid_from = rvf;
                 st.advertised_valid_from = rvf;
+                st.mtp_valid_from = snap_a.dspark_valid_from;
             }
             lines.push(st.to_jsonl(flags));
         }
 
         let b_restore = prompt_len - shape.win_width;
         let b_len = b_restore + (shape.win_width / 2);
-        let slot_b = SlotRingCoverage::after_restore(snap_a, prompt_len, b_restore, true, false, shape.win_width, shape.tail_ring_cap);
-        let snap_b = slot_b.snapshot_at(b_len, false, shape.tail_ring_cap);
+        let b_dspark_ok = snap_a.dspark_tail_ring_covers_window(b_restore, prompt_len, shape.win_width, shape.tail_ring_cap);
+        if b_dspark_ok && (b_restore - shape.win_width..b_restore).any(|q| st.mtp_seeded.binary_search(&q).is_err()) {
+            flags |= 4;
+        }
+        let mut slot_b = SlotRingCoverage::after_restore(snap_a, prompt_len, b_restore, true, b_dspark_ok, shape.win_width, shape.tail_ring_cap);
+        slot_b.record_dspark_seed(b_restore, b_len);
+        st.mark_mtp_seeded(b_restore, b_len);
+        let snap_b = slot_b.snapshot_at(b_len, true, shape.tail_ring_cap);
         let b_rvf = snap_b.effective_win_valid_from(b_len, shape.tail_ring_cap);
         st.phase = "saved_b";
         st.ring_valid_from = b_rvf;
         st.advertised_valid_from = b_rvf;
         st.snap_b_len = b_len;
+        st.mtp_valid_from = snap_b.dspark_valid_from;
+        st.mtp_valid_end = b_len;
         lines.push(st.to_jsonl(flags));
 
         let c_len = b_len - shape.win_width;
         let c_admitted = snap_b.tail_ring_covers_window(c_len, b_len, shape.win_width, shape.tail_ring_cap);
+        let c_dspark_ok = c_admitted && snap_b.dspark_tail_ring_covers_window(c_len, b_len, shape.win_width, shape.tail_ring_cap);
         st.phase = "done";
         if c_admitted && c_len.saturating_sub(shape.win_width) < b_rvf {
             flags |= 2;
         }
+        if c_dspark_ok && (c_len.saturating_sub(shape.win_width)..c_len).any(|q| st.mtp_seeded.binary_search(&q).is_err()) {
+            flags |= 4;
+        }
         lines.push(st.to_jsonl(flags));
+        lines
+    }
+
+    fn drive_mid_peer_mtp_gap_production_trace(shape: CedWindowShape) -> Vec<String> {
+        let prompt_len = 12usize;
+        let mut st = TerminalPrefillTraceState::new(shape.num_dec_layers);
+        let mut slot_cov = SlotRingCoverage::default();
+        let mut lines = vec![st.to_jsonl(0)];
+        st.phase = "prefilling";
+        st.prompt_len = prompt_len;
+        lines.push(st.to_jsonl(0));
+
+        // Chunk 0: [0..4) does not skip decoders (4 + 10 > 12) and does NOT seed MTP (4 + 4 < 12).
+        assert!(!shape.is_encoder_only_chunk(0, 4, prompt_len, false, false), "chunk 0 must run decoders");
+        st.propagate_decoder_chunk(0, 4, shape.win_width);
+        let blks = shape.completed_window_blocks(0, 0, 4, prompt_len, 16, false);
+        st.captured_blocks += blks.len();
+        st.pos = 4;
+        lines.push(st.to_jsonl(0));
+
+        // Mid-prefill peer arrives at 5 = 4 + (win_width / 2): only [4..5) is seeded via production
+        // `record_dspark_seed(4, 5)` before `snapshot_at(5, true, 4)`. Production
+        // `dspark_tail_ring_covers_window(5, 5, 2, 4)` MUST reject restoring the unseeded [3..5) window.
+        let mid_end = 4 + (shape.win_width / 2);
+        st.propagate_decoder_chunk(4, mid_end, shape.win_width);
+        slot_cov.record_dspark_seed(4, mid_end);
+        st.mark_mtp_seeded(4, mid_end);
+        let snap_mid = slot_cov.snapshot_at(mid_end, true, shape.tail_ring_cap);
+        let dspark_ok = snap_mid.dspark_tail_ring_covers_window(mid_end, mid_end, shape.win_width, shape.tail_ring_cap);
+        assert!(!dspark_ok, "production dspark_tail_ring_covers_window must reject unseeded MTP gap");
+        let stale = dspark_ok && (mid_end - shape.win_width..mid_end).any(|q| st.mtp_seeded.binary_search(&q).is_err());
+        st.pos = mid_end;
+        st.mtp_valid_from = snap_mid.dspark_valid_from;
+        st.mtp_valid_end = mid_end;
+        st.phase = "mid_peer_done";
+        lines.push(st.to_jsonl(if stale { 4 } else { 0 }));
         lines
     }
 
@@ -786,4 +869,6 @@
         run_everystate_conform("specs/TerminalPrefill.tla", "specs/TerminalPrefill.cfg", "ds_terminal_prefill_conform_12.jsonl", &trace_12);
         let trace_8 = drive_terminal_prefill_production_trace(shape, 8, &[4, 4]);
         run_everystate_conform("specs/TerminalPrefill.tla", "specs/TerminalPrefill.cfg", "ds_terminal_prefill_conform_8.jsonl", &trace_8);
+        let trace_gap = drive_mid_peer_mtp_gap_production_trace(shape);
+        run_everystate_conform("specs/TerminalPrefill.tla", "specs/TerminalPrefill.cfg", "ds_terminal_prefill_conform_mtp_gap.jsonl", &trace_gap);
     }

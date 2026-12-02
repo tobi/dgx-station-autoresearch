@@ -122,5 +122,6 @@ check_expected_fail "StructuredOutputBroken"         specs/StructuredOutputBroke
 check_expected_fail "TerminalPrefillBrokenGuard"     specs/TerminalPrefillBrokenGuard.cfg       specs/TerminalPrefill.tla     12 invariant NoStaleTailRing
 check_expected_fail "TerminalPrefillBrokenBlocks"    specs/TerminalPrefillBrokenBlocks.cfg      specs/TerminalPrefill.tla     12 invariant PrefixSnapshotWindowComplete
 check_expected_fail "TerminalPrefillBrokenRingAlias" specs/TerminalPrefillBrokenRingAlias.cfg   specs/TerminalPrefill.tla     12 invariant NoAliasedTailRingRead
+check_expected_fail "TerminalPrefillBrokenMtpGap"    specs/TerminalPrefillBrokenMtpGap.cfg      specs/TerminalPrefill.tla     12 invariant NoStaleMtpRestore
 
-echo "=== All 24 specs (17 modules + 7 liveness) + 30 mutation checks verified ==="
+echo "=== All 24 specs (17 modules + 7 liveness) + 31 mutation checks verified ==="
