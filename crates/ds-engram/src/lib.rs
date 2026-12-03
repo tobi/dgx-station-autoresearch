@@ -184,60 +184,39 @@ pub fn fp8_e4m3_to_bf16_bits_lut(f32_lut: &[f32; 256]) -> [u16; 256] {
     lut
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "must be inlined into the per-row Engram gather that issues 4 hints per row; an \
-              outlined call would add the very call latency the hint exists to hide"
-)]
-#[inline(always)]
-fn prefetch_read_l1(ptr: *const u8) {
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: `prfm pldl1keep` is a non-faulting cache prefetch hint: it derefrences nothing,
-    // has no architectural effect, and is valid for any address including unmapped ones.
-    unsafe {
-        std::arch::asm!(
-            "prfm pldl1keep, [{p}]",
-            p = in(reg) ptr,
-            options(nostack, readonly, preserves_flags)
-        );
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let _ = ptr;
-    }
+type WeightRow = [u8; ds41::ENGRAM_HEAD_DIM];
+type ScaleRow = [u8; ds41::ENGRAM_HEAD_DIM / ds41::FP8_BLOCK_SIZE];
+
+/// Check the row index before forming either byte offset, including for short tables.
+#[inline]
+fn engram_row<'a>(weight: &'a [u8], scale: &'a [u8], row: u64) -> Option<(&'a WeightRow, &'a ScaleRow)> {
+    let i = usize::try_from(row).ok()?;
+    Some((weight.as_chunks().0.get(i)?, scale.as_chunks().0.get(i)?))
 }
 
-#[inline(always)]
-fn prefetch_engram_row(weight_bytes: &[u8], scale_bytes: &[u8], row_u64: u64) {
-    const HEAD_DIM: usize = ds41::ENGRAM_HEAD_DIM; // 256 = 4 x 64B cache lines
-    const BLOCKS_PER_ROW: usize = HEAD_DIM / ds41::FP8_BLOCK_SIZE; // 8B
-    let Ok(row) = usize::try_from(row_u64) else {
-        return;
-    };
-    let w_off = row.wrapping_mul(HEAD_DIM);
-    let s_off = row.wrapping_mul(BLOCKS_PER_ROW);
-    if w_off + HEAD_DIM <= weight_bytes.len() && s_off + BLOCKS_PER_ROW <= scale_bytes.len() {
-        // SAFETY: `s_off` was bounds-checked against `scale_bytes` just above, so `add` stays
-        // inside that slice's allocation and the pointer is only used as a prefetch hint.
-        let sp = unsafe { scale_bytes.as_ptr().add(s_off) };
-        // SAFETY: same bounds argument for the 256-byte weight row base.
-        let wp = unsafe { weight_bytes.as_ptr().add(w_off) };
-        prefetch_read_l1(sp);
-        prefetch_read_l1(wp);
-        // SAFETY: `w_off + HEAD_DIM` bounds `w_off` inside `weight_bytes`, so the +64 cache
-        // line stays inside the same allocation; only a prefetch hint reads the pointer.
-        prefetch_read_l1(unsafe { wp.add(64) });
-        // SAFETY: same argument for the +128 cache line of the 256-byte row.
-        prefetch_read_l1(unsafe { wp.add(128) });
-        // SAFETY: same argument for the +192 cache line inside the row.
-        prefetch_read_l1(unsafe { wp.add(192) });
-        // Safetensors need not align the weight tensor to a cache line.
-        // The unaligned 256-byte rows occupy a fifth line, including
-        // the final byte consumed by the SVE readiness check.
-        if !weight_bytes.as_ptr().addr().is_multiple_of(64) {
-            prefetch_read_l1(&raw const weight_bytes[w_off + HEAD_DIM - 1]);
+#[inline]
+fn prefetch_engram_row(weight: &[u8], scale: &[u8], row: u64) {
+    #[cfg(target_arch = "aarch64")]
+    if let Some((w, s)) = engram_row(weight, scale, row) {
+        const { assert!(ds41::ENGRAM_HEAD_DIM == 256, "prefetch covers one 256-byte weight row") };
+        // SAFETY: PRFM/PRFUM are non-faulting cache hints. All offsets
+        // are inside the checked rows. The last byte brings in the fifth
+        // line when a safetensors tensor starts partway into a cache line.
+        unsafe {
+            std::arch::asm!(
+                "prfm pldl1keep, [{s}]",
+                "prfm pldl1keep, [{w}]",
+                "prfm pldl1keep, [{w}, #64]",
+                "prfm pldl1keep, [{w}, #128]",
+                "prfm pldl1keep, [{w}, #192]",
+                "prfum pldl1keep, [{w}, #255]",
+                w = in(reg) w.as_ptr(), s = in(reg) s.as_ptr(),
+                options(nostack, readonly, preserves_flags)
+            );
         }
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (weight, scale, row);
 }
 
 /// Avoid blocking the submitting core on a cold checkpoint page. This is
@@ -247,13 +226,7 @@ fn prefetch_engram_row(weight_bytes: &[u8], scale_bytes: &[u8], row_u64: u64) {
 fn row_ready(weight: &[u8], scale: &[u8], row: u64) -> bool {
     const D: usize = ds41::ENGRAM_HEAD_DIM;
     const S: usize = D / ds41::FP8_BLOCK_SIZE;
-    let Ok(row) = usize::try_from(row) else {
-        return false;
-    };
-    let Some(w) = weight.as_chunks::<D>().0.get(row) else {
-        return false;
-    };
-    let Some(s) = scale.as_chunks::<S>().0.get(row) else {
+    let Some((w, s)) = engram_row(weight, scale, row) else {
         return false;
     };
     const { assert!(S == 8, "LDNF1D requires exactly eight scale bytes") };
@@ -548,7 +521,7 @@ impl EngramHasher {
         out
     }
 
-    #[inline(always)]
+    #[inline]
     fn dequant_row_fast(
         &self,
         weight_bytes: &[u8],
@@ -556,20 +529,10 @@ impl EngramHasher {
         dst: &mut [bf16],
         row_u64: u64,
     ) {
-        const HEAD_DIM: usize = ds41::ENGRAM_HEAD_DIM; // 256
-        const BLOCKS_PER_ROW: usize = HEAD_DIM / ds41::FP8_BLOCK_SIZE; // 8
-        let Ok(row) = usize::try_from(row_u64) else {
+        let Some((w_row, s_row)) = engram_row(weight_bytes, scale_bytes, row_u64) else {
             dst.fill(bf16::ZERO);
             return;
         };
-        let w_off = row.wrapping_mul(HEAD_DIM);
-        let s_off = row.wrapping_mul(BLOCKS_PER_ROW);
-        if w_off + HEAD_DIM > weight_bytes.len() || s_off + BLOCKS_PER_ROW > scale_bytes.len() {
-            dst.fill(bf16::ZERO);
-            return;
-        }
-        let w_row = &weight_bytes[w_off..w_off + HEAD_DIM];
-        let s_row = &scale_bytes[s_off..s_off + BLOCKS_PER_ROW];
         for (blk, s_blk) in s_row.iter().enumerate() {
             let base = blk * ds41::FP8_BLOCK_SIZE;
             dequant_block32(
