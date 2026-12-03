@@ -304,26 +304,26 @@ impl SafetensorsStore {
         }
     }
 
-    /// Spawn a polite background thread to warm any non-resident pages of the 189 GiB Engram
-    /// shards (`layers.{1,14}.engram.embed.*`) into Grace `LPDDR5x` page cache without delaying
-    /// server boot. Uses `mincore` to skip already-resident 64 MiB chunks (zero I/O on warm
-    /// reloads) and stops immediately if `MemAvailable < 64 GiB` so Grace RAM is never pressured.
-    /// Eliminates multi-millisecond `NVMe` page-fault stalls inside `wait_uva_flag_u32_kernel`!
+    /// Warm non-resident Engram scale pages without delaying server boot.
+    /// A scale page covers 32 times as many random rows as a weight page.
+    /// Once the model is packed, the complete checkpoint file cache does
+    /// not fit alongside Grace slabs and KV: a full sequential scan churns
+    /// recently used rows. Leave the weight pages demand-mapped instead.
     ///
     /// # Panics
     ///
     /// Panics only if an Engram shard exceeds 2^64 bytes of mappable range, which cannot happen
     /// for the 189 GiB Engram tables on this machine.
     pub fn warm_engram_page_cache_bg(&self) {
-        let mut jobs: Vec<(File, usize)> = Vec::new();
-        for (idx, file) in self.shard_files.iter().enumerate() {
-            if !self.is_engram_shard[idx] {
-                continue;
-            }
-            if let Ok(cloned) = file.try_clone() {
-                jobs.push((cloned, self.shards[idx].len()));
+        let mut jobs = Vec::new();
+        for (name, meta) in &self.tensors {
+            if name.ends_with(".engram.embed.scale")
+                && let Ok(file) = self.shard_files[meta.shard_idx].try_clone()
+            {
+                jobs.push((meta.shard_idx, file, meta.file_offset, meta.file_offset + meta.byte_len));
             }
         }
+        jobs.sort_unstable_by_key(|job| job.0);
         if jobs.is_empty() {
             return;
         }
@@ -337,9 +337,10 @@ impl SafetensorsStore {
                 let mut buf = vec![0u8; READ_BUF_BYTES];
                 let mut vec_buf = vec![0u8; CHUNK_BYTES / page_sz + 2];
 
-                for (file, len) in jobs {
+                for (_, file, start, len) in jobs {
                     let fd = file.as_raw_fd();
-                    let mut off = 0usize;
+                    // mincore requires page-aligned probe addresses.
+                    let mut off = start - start % page_sz;
                     while off < len {
                         if let Some(avail) = host_mem_available_bytes()
                             && avail < PAGE_CACHE_DROP_THRESHOLD_BYTES {
