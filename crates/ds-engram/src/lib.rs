@@ -229,8 +229,14 @@ fn prefetch_engram_row(weight_bytes: &[u8], scale_bytes: &[u8], row_u64: u64) {
         prefetch_read_l1(unsafe { wp.add(64) });
         // SAFETY: same argument for the +128 cache line of the 256-byte row.
         prefetch_read_l1(unsafe { wp.add(128) });
-        // SAFETY: same argument for the +192 cache line, the last one inside the row.
+        // SAFETY: same argument for the +192 cache line inside the row.
         prefetch_read_l1(unsafe { wp.add(192) });
+        // Safetensors need not align the weight tensor to a cache line.
+        // The unaligned 256-byte rows occupy a fifth line, including
+        // the final byte consumed by the SVE readiness check.
+        if !weight_bytes.as_ptr().addr().is_multiple_of(64) {
+            prefetch_read_l1(&raw const weight_bytes[w_off + HEAD_DIM - 1]);
+        }
     }
 }
 
