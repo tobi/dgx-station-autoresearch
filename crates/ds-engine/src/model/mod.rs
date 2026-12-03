@@ -855,8 +855,8 @@ pub struct PrefillScratch {
     pub qr: DeviceBuf<u16>,
     /// `[512, 1280]`     (1.25 MiB)
     pub qr_norm: DeviceBuf<u16>,
-    /// `[512, 32768]`    (32.0 MiB: attn Q or Engram `kv_proj`)
-    pub q_or_shared: DeviceBuf<u16>,
+    /// Attention Q / Engram projection, then FP32 routed W2 partials on the same stream.
+    pub q_or_shared: DeviceBuf<f32>,
     /// `[512, 8192]`     (8.0 MiB)
     pub o_lora: DeviceBuf<u16>,
     /// `[512, 4608]`     (4.5 MiB)
@@ -873,11 +873,8 @@ pub struct PrefillScratch {
     pub idx_q_bf16: DeviceBuf<u16>,
     /// `[512, 32]`
     pub idx_w_f32: DeviceBuf<f32>,
-    // Full-chunk M<=8192 MoE & cross-layer attention index buffers (sub_out & gate_logits stay strip-sized!):
-    /// `[512, 5120]`     (5.0 MiB; shared expert streams into `sub_out_f32`!)
+    /// Shared expert BF16 output retained through post-FFN reduction for the whole chunk.
     pub sub_out: DeviceBuf<u16>,
-    /// `[8192, 5120]`    (160.0 MiB)
-    pub sub_out_f32: DeviceBuf<f32>,
     /// `[512, 384]`      (0.75 MiB; router runs in <=512 strips!)
     pub gate_logits: DeviceBuf<f32>,
     /// `[8192, 6]`
@@ -954,6 +951,11 @@ fn hash_prefill_tokens(tokens: &[u32]) -> u64 {
 }
 
 impl PrefillScratch {
+    /// BF16 view before the same stream reuses the storage for FP32 partials.
+    fn q_bf16_ptr(&self) -> *mut u16 {
+        self.q_or_shared.as_ptr().cast_mut().cast()
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
@@ -976,7 +978,12 @@ impl PrefillScratch {
         let inter = ds41::MOE_INTERMEDIATE_SIZE;
         let q_dim = ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM;
         let o_dim = ds41::O_GROUPS * ds41::O_LORA_RANK;
-        let shared_elems = (strip_m * q_dim).max(strip_m * (hc + 1) * d);
+        // Q dies before routed W2 on the main stream. Reuse its allocation
+        // for six FP32 partials, counted here in u16 elements (+288 MiB net
+        // at M=8192 after removing the old FP32 atomic accumulation buffer).
+        let shared_elems = (strip_m * q_dim)
+            .max(strip_m * (hc + 1) * d)
+            .max(max_m * ds41::NUM_EXPERTS_PER_TOK * d * 2);
 
         // Verify non-overlapping alias capacities at allocation time.
         let hc_elems = max_m * hc * d;
@@ -993,8 +1000,7 @@ impl PrefillScratch {
         let est_act_bytes =
             (hc_elems * 2) * 2
             + max_m * d * 2       // h_norm
-            + strip_m * d * 2     // sub_out (strip-sized!)
-            + max_m * d * 4       // sub_out_f32
+            + max_m * d * 2       // sub_out
             + max_m * (4 + 4 + 16 + 4 + 4) * 4
             + strip_m * (ds41::Q_LORA_RANK + ds41::HEAD_DIM + ds41::Q_LORA_RANK) * 2
             + shared_elems * 2
@@ -1048,7 +1054,7 @@ impl PrefillScratch {
         let next_pre_mix = DeviceBuf::alloc(max_m * hc)?;
         let qr = DeviceBuf::alloc(strip_m * (ds41::Q_LORA_RANK + ds41::HEAD_DIM))?;
         let qr_norm = DeviceBuf::alloc(strip_m * ds41::Q_LORA_RANK)?;
-        let q_or_shared = DeviceBuf::alloc(shared_elems)?;
+        let q_or_shared = DeviceBuf::alloc(shared_elems.div_ceil(2))?;
         let o_lora = DeviceBuf::alloc(strip_m * o_dim)?;
         let ffn_gate = DeviceBuf::alloc(strip_m * inter * 2)?;
         let comp_kv_f32 = DeviceBuf::alloc(strip_m * ds41::HEAD_DIM)?;
@@ -1057,8 +1063,7 @@ impl PrefillScratch {
         let idx_k_raw_f32 = DeviceBuf::alloc(strip_m * ds41::INDEX_HEAD_DIM)?;
         let idx_q_bf16 = DeviceBuf::alloc(strip_m * ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM)?;
         let idx_w_f32 = DeviceBuf::alloc(strip_m * ds41::INDEX_N_HEADS)?;
-        let sub_out = DeviceBuf::alloc(strip_m * d)?;
-        let sub_out_f32 = DeviceBuf::alloc(max_m * d)?;
+        let sub_out = DeviceBuf::alloc(max_m * d)?;
         let gate_logits = DeviceBuf::alloc(strip_m * ds41::N_ROUTED_EXPERTS)?;
         let moe_weights = DeviceBuf::alloc(max_m * ds41::NUM_EXPERTS_PER_TOK)?;
         let moe_indices = DeviceBuf::alloc(max_m * ds41::NUM_EXPERTS_PER_TOK)?;
@@ -1136,7 +1141,6 @@ impl PrefillScratch {
             idx_q_bf16,
             idx_w_f32,
             sub_out,
-            sub_out_f32,
             gate_logits,
             moe_weights,
             moe_indices,

@@ -997,8 +997,8 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
-        /// Prefill `MoE` stage 1: widens the activation, partitions active tiles into HBM and cold-UVA ranges, publishes cold-expert metadata, records `routes_ready_ev` and launches the HBM-only fused `MoE`.
-        pub fn ds_moe_prefill_mxfp4_prepare_and_hbm(
+        /// Prefill `MoE` stage 1: writes FP32 `[M, topk, hidden_dim]` partials (all routes must be valid), converts the activation, partitions active tiles into HBM and cold-UVA ranges, publishes cold-expert metadata, records `routes_ready_ev` and launches the HBM-only fused `MoE`.
+        pub fn ds_moe_prefill_mxfp4_prepare_and_hbm_partials(
             a_bf16: *const u16,
             experts: *const DsMxfp4ExpertPtrs,
             hbm_mask: *const u64,
@@ -1010,7 +1010,6 @@ pub mod ffi {
             group_ws: *mut i32,
             cold_meta_uva: *mut i32,
             routes_ready_ev: DsEvent,
-            zero_sub_out: i32,
             m: i32,
             topk: i32,
             n_loaded_experts: i32,
@@ -1019,8 +1018,8 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
-        /// Prefill `MoE` stage 2: runs the fused W13+SwiGLU+W2 over one contiguous cold tile range, reading either the HBM staging bank or the Grace-resident experts.
-        pub fn ds_moe_prefill_mxfp4_cold_range(
+        /// Prefill `MoE` stage 2: writes the remaining FP32 route partials. Runs the fused W13+SwiGLU+W2 over one contiguous cold tile range, reading either the HBM staging bank or the Grace-resident experts.
+        pub fn ds_moe_prefill_mxfp4_cold_range_partials(
             a_f16_ws: *const u16,
             experts: *const DsMxfp4ExpertPtrs,
             stage_bank_base: *const u8,
@@ -3247,6 +3246,46 @@ mod tests {
                     );
                 }
             }
+        }
+
+        // Cross a tcgen05 tile boundary and rotate routes for each token.
+        // Distinct W2 scales/signs catch confusing expert IDs with route slots.
+        let m = 225;
+        let input_host = a_host.repeat(m);
+        let inputs = DeviceBuf::from_slice(&input_host, &stream).unwrap();
+        let routes: Vec<i32> = (0..m * topk).map(|i| d32((i + i / topk) % topk)).collect();
+        let indices = DeviceBuf::from_slice(&routes, &stream).unwrap();
+        let route_weights = vec![1.0f32; m * topk];
+        let weights = DeviceBuf::from_slice(&route_weights, &stream).unwrap();
+        let mut input_ws = DeviceBuf::<u16>::alloc(m * hidden).unwrap();
+        let mut act_ws = DeviceBuf::<u16>::alloc(m * topk * inter).unwrap();
+        let mut groups = DeviceBuf::<i32>::alloc(65_536).unwrap();
+        let mut metadata = DeviceBuf::<i32>::alloc(1 + 3 * 384).unwrap();
+        let mut result = vec![f32::NAN; m * topk * hidden];
+        let mut partials = DeviceBuf::from_slice(&result, &stream).unwrap();
+        check_cuda(
+            // SAFETY: all six routes are valid and HBM-resident. The output
+            // has a full FP32 row per route; all storage outlives stream sync.
+            unsafe {
+                ffi::ds_moe_prefill_mxfp4_prepare_and_hbm_partials(
+                    inputs.as_ptr(), ptrs_dev.as_ptr(), std::ptr::null(), indices.as_ptr(), weights.as_ptr(),
+                    input_ws.as_mut_ptr(), act_ws.as_mut_ptr(), partials.as_mut_ptr(), groups.as_mut_ptr(),
+                    metadata.as_mut_ptr(), std::ptr::null_mut(), d32(m), d32(topk), d32(topk),
+                    d32(hidden), d32(inter), 10.0, stream.raw(),
+                )
+            },
+            "prefill route partials",
+        ).unwrap();
+        partials.copy_to_host(&mut result, &stream).unwrap();
+        stream.sync().unwrap();
+        // Gate = up = 1.25. SwiGLU gives ~1.215, exactly 1.25 after
+        // native MXFP8 rounding. Every W2 row is constant across K.
+        for (row, &e) in result.chunks_exact(hidden).zip(&routes) {
+            let (packed, exponent, _) = w2_specs[uz(e)];
+            let sign = if packed == 0xAA { -1.0 } else { 1.0 };
+            let expected = sign * 2304.0 * 1.25 * 2.0f32.powi(i32::from(exponent) - 127);
+            assert!(row.iter().all(|x| x.to_bits() == expected.to_bits()),
+                "prefill expert {e}: expected {expected}, first value {}", row[0]);
         }
 
         // 2. Indexer exact ordered-FP32 top-512 selection vs independent CPU oracle.

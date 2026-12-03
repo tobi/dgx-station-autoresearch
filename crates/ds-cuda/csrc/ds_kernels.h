@@ -809,24 +809,23 @@ int ds_moe_prefill_mxfp4_forward(
     float swiglu_limit,
     ds_stream_t stream);
 
-// Split HBM / Cold-UVA prefill MoE Stage 1 (M <= 4096):
-// Converts a_bf16->a_f16, partitions active tiles into [0..n_hbm) and [n_hbm..n_total),
+// Split HBM / Cold-UVA prefill MoE Stage 1 (M <= 8192):
+// Converts a_bf16->MXFP8, partitions active tiles into [0..n_hbm) and [n_hbm..n_total),
 // writes active cold-expert metadata into ATS-pinned cold_meta_uva ([1 + 3*384]),
-// records routes_ready_ev (so CPU wakes up while HBM MoE runs!), zeroes sub_out_f32,
+// records routes_ready_ev (so CPU wakes up while HBM MoE runs!),
 // and launches HBM-only fused W13+SwiGLU + W2 on stream.
-int ds_moe_prefill_mxfp4_prepare_and_hbm(
+int ds_moe_prefill_mxfp4_prepare_and_hbm_partials(
     const uint16_t* a_bf16,              // [M, hidden_dim] BF16
     const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table
     const uint64_t* hbm_mask,            // [6] 384-bit HBM residency mask (or NULL)
     const int32_t* moe_indices,          // [M, topk]
     const float* moe_weights,            // [M, topk]
-    uint16_t* a_f16_ws,                  // [M, hidden_dim] FP16 scratch (caller-owned)
-    uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] FP16 scratch (caller-owned)
-    float* sub_out_f32,                  // [M, hidden_dim] FP32 output
+    uint16_t* a_f16_ws,                  // [M, hidden_dim] MXFP8 scratch (caller-owned)
+    uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] MXFP8 scratch (caller-owned)
+    float* sub_out_f32,                  // [M, topk, hidden_dim] FP32 partials; every route must be valid
     int32_t* group_ws,                   // [65536] i32 workspace on GPU
     int32_t* cold_meta_uva,              // [1 + 3*384] ATS-pinned cold metadata
     ds_event_t routes_ready_ev,          // recorded after routing, before HBM MoE
-    int zero_sub_out,                    // 1 to zero sub_out_f32, 0 if pre-seeded with shared expert
     int m,
     int topk,
     int n_loaded_experts,
@@ -835,21 +834,21 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
     float swiglu_limit,
     ds_stream_t stream);
 
-// Split HBM / Cold-UVA prefill MoE Stage 2 (M <= 4096):
+// Split HBM / Cold-UVA prefill MoE Stage 2 (M <= 8192):
 // Executes fused W13+SwiGLU + W2 for contiguous cold tile range [tile_start .. tile_end)
-// and accumulates directly into sub_out_f32. When stage_bank_base != NULL, reads MXFP4 weights
-// from the HBM staging bank (4 contiguous EXP_STRIDE slots matched against se0..se3) at 8 TB/s;
+// and writes each cold route to its own FP32 partial. When stage_bank_base != NULL, reads MXFP4 weights
+// from the HBM staging bank (up to 16 contiguous EXP_STRIDE slots) at 8 TB/s;
 // when stage_bank_base == NULL, reads directly from experts[e].
-int ds_moe_prefill_mxfp4_cold_range(
-    const uint16_t* a_f16_ws,            // [M, hidden_dim] FP16 (from Stage 1)
+int ds_moe_prefill_mxfp4_cold_range_partials(
+    const uint16_t* a_f16_ws,            // [M, hidden_dim] MXFP8 (from Stage 1)
     const DsMxfp4ExpertPtrs* experts,    // [n_loaded] GPU table (fallback if stage_bank_base==NULL)
     const uint8_t* stage_bank_base,      // HBM staging bank base (or NULL for direct UVA)
     const int32_t* se_list,
     int n_se,
     const float* moe_weights,            // [M, topk]
-    uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] FP16 scratch
-    float* sub_out_f32,                  // [M, hidden_dim] FP32 output (accumulated!)
-    const int32_t* group_ws,             // [32768] i32 workspace from Stage 1
+    uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] MXFP8 scratch
+    float* sub_out_f32,                  // [M, topk, hidden_dim] FP32 partials; every route must be valid
+    const int32_t* group_ws,             // [65536] i32 workspace from Stage 1
     int tile_start,
     int tile_end,
     int m,

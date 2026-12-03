@@ -604,7 +604,7 @@ impl Gb300ModelRunner {
                                     .add(so * eng_row),
                                 eng.wkv.weight.as_ptr(),
                                 eng.wkv.scale_swizzled.as_ptr(),
-                                prefill.q_or_shared.as_ptr().cast_mut(),
+                                prefill.q_bf16_ptr(),
                                 count_i32(sub_m),
                                 count_i32(eng.wkv.n),
                                 count_i32(eng.wkv.k),
@@ -622,7 +622,7 @@ impl Gb300ModelRunner {
                         unsafe {
                             ffi::ds_engram_gate_bf16(
                                 h_a.add(so * hc_u * d_u),
-                                prefill.q_or_shared.as_ptr(),
+                                prefill.q_bf16_ptr(),
                                 eng.q_weight.as_ptr(),
                                 eng.k_weight.as_ptr(),
                                 count_i32(sub_m),
@@ -830,7 +830,9 @@ impl Gb300ModelRunner {
                 let h_b_strip = unsafe { h_b.add(so * hc_u * d_u) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 let h_norm_s = unsafe { prefill.h_norm.as_ptr().cast_mut().add(so * d_u) };
-                let sub_out_s = prefill.sub_out.as_ptr().cast_mut();
+                // SAFETY: sub_out is allocated for all rows, so each strip's
+                // BF16 shared output survives until the post-MoE reduction.
+                let sub_out_s = unsafe { prefill.sub_out.as_ptr().cast_mut().add(so * d_u) };
                 if aux_d2h_pending {
                     self.ev_join_kv.wait_on(&self.stream)?;
                     aux_d2h_pending = false;
@@ -1050,7 +1052,7 @@ impl Gb300ModelRunner {
                                 layer.q_norm.as_ptr(),
                                 layer.wq_b.weight.as_ptr(),
                                 layer.wq_b.scale_swizzled.as_ptr(),
-                                prefill.q_or_shared.as_ptr().cast_mut(),
+                                prefill.q_bf16_ptr(),
                                 sm,
                                 count_i32(layer.wq_b.n),
                                 count_i32(layer.wq_b.k),
@@ -1163,7 +1165,7 @@ impl Gb300ModelRunner {
                                 layer.q_norm.as_ptr(),
                                 layer.wq_b.weight.as_ptr(),
                                 layer.wq_b.scale_swizzled.as_ptr(),
-                                prefill.q_or_shared.as_ptr().cast_mut(),
+                                prefill.q_bf16_ptr(),
                                 sm,
                                 count_i32(layer.wq_b.n),
                                 count_i32(layer.wq_b.k),
@@ -1197,7 +1199,7 @@ impl Gb300ModelRunner {
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
-                            prefill.q_or_shared.as_ptr(),
+                            prefill.q_bf16_ptr(),
                             prefill.prefill_win_kv.as_ptr(),
                             comp_ptr,
                             prefill.d_zero_slots.as_ptr(),
@@ -1343,24 +1345,6 @@ impl Gb300ModelRunner {
                     },
                     "prefill_shared_w2",
                 )?;
-                // Convert shared-expert strip BF16 -> full-chunk sub_out_f32 directly on s (race-free,
-                // saves 75 MiB sub_out HBM + eliminates 160 MiB memset/layer!).
-                check_cuda(
-                    #[expect(
-                        clippy::multiple_unsafe_ops_per_block,
-                        reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                    )]
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_bf16_to_f32(
-                            sub_out_s,
-                            prefill.sub_out_f32.as_ptr().cast_mut().add(so * d_u),
-                            sm * d,
-                            s,
-                        )
-                    },
-                    "prefill_shared_to_f32",
-                )?;
                 // Capture any 128-token WindowBlocks completed during this strip from rolling 1536-slot ring
                 // asynchronously on aux_stream so main_stream never drains compute for D2H copies!
                 if !win_bounce_win_ptr.is_null() {
@@ -1498,12 +1482,15 @@ impl Gb300ModelRunner {
                 g_so += sub_m;
             }
 
-            // Stage 1: Prepare a_f16 (aliased into dead h_hc), split HBM/Cold tiles, record ev_routes_ready,
-            // and launch ALL HBM-resident experts accumulating directly onto shared-expert sub_out_f32!
+            // Q and the Engram projection are dead. This CUDA allocation is
+            // 256-byte aligned and sized for k * topk * d FP32 partials.
+            // The full router supplies one valid expert for every route.
+            let partials = prefill.q_or_shared.as_ptr().cast_mut();
+            let topk = count_i32(ds41::NUM_EXPERTS_PER_TOK);
             check_cuda(
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
-                    ffi::ds_moe_prefill_mxfp4_prepare_and_hbm(
+                    ffi::ds_moe_prefill_mxfp4_prepare_and_hbm_partials(
                         prefill.h_norm.as_ptr(),
                         layer.expert_ptr_table.as_ptr(),
                         layer.expert_hbm_mask.as_ptr(),
@@ -1511,11 +1498,10 @@ impl Gb300ModelRunner {
                         prefill.moe_weights.as_ptr(),
                         prefill.moe_a_f16_ptr(),
                         prefill.moe_act_f16_ptr(),
-                        prefill.sub_out_f32.as_ptr().cast_mut(),
+                        partials,
                         prefill.moe_group_ws.as_ptr().cast_mut(),
                         prefill.d_cold_meta_uva.as_ptr().cast_mut(),
                         prefill.ev_routes_ready.raw(),
-                        0, // sub_out_f32 already holds shared_w2 output in FP32!
                         m,
                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                         count_i32(layer.n_routed_experts),
@@ -1600,7 +1586,7 @@ impl Gb300ModelRunner {
                             check_cuda(
                                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                                 unsafe {
-                                    ffi::ds_moe_prefill_mxfp4_cold_range(
+                                    ffi::ds_moe_prefill_mxfp4_cold_range_partials(
                                         prefill.moe_a_f16_ptr(),
                                         layer.expert_ptr_table.as_ptr(),
                                         bank_base,
@@ -1608,7 +1594,7 @@ impl Gb300ModelRunner {
                                         count_i32(b_len),
                                         prefill.moe_weights.as_ptr(),
                                         prefill.moe_act_f16_ptr(),
-                                        prefill.sub_out_f32.as_ptr().cast_mut(),
+                                        partials,
                                         prefill.moe_group_ws.as_ptr(),
                                         t_start,
                                         t_end,
@@ -1628,7 +1614,7 @@ impl Gb300ModelRunner {
                             check_cuda(
                                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                                 unsafe {
-                                    ffi::ds_moe_prefill_mxfp4_cold_range(
+                                    ffi::ds_moe_prefill_mxfp4_cold_range_partials(
                                         prefill.moe_a_f16_ptr(),
                                         layer.expert_ptr_table.as_ptr(),
                                         std::ptr::null(),
@@ -1636,7 +1622,7 @@ impl Gb300ModelRunner {
                                         0,
                                         prefill.moe_weights.as_ptr(),
                                         prefill.moe_act_f16_ptr(),
-                                        prefill.sub_out_f32.as_ptr().cast_mut(),
+                                        partials,
                                         prefill.moe_group_ws.as_ptr(),
                                         t_start,
                                         t_end,
@@ -1659,7 +1645,7 @@ impl Gb300ModelRunner {
                     check_cuda(
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
-                            ffi::ds_moe_prefill_mxfp4_cold_range(
+                            ffi::ds_moe_prefill_mxfp4_cold_range_partials(
                                 prefill.moe_a_f16_ptr(),
                                 layer.expert_ptr_table.as_ptr(),
                                 std::ptr::null(),
@@ -1667,7 +1653,7 @@ impl Gb300ModelRunner {
                                 0,
                                 prefill.moe_weights.as_ptr(),
                                 prefill.moe_act_f16_ptr(),
-                                prefill.sub_out_f32.as_ptr().cast_mut(),
+                                partials,
                                 prefill.moe_group_ws.as_ptr(),
                                 t_start,
                                 t_end,
@@ -1687,8 +1673,9 @@ impl Gb300ModelRunner {
             // Ensure aux_stream win_kv_commit + WindowBlock D2H finished before next layer reuses prefill_win_kv!
             self.ev_join_kv.wait_on(&self.stream)?;
 
-            // STEP D: Post-MoE HC (sub_out_f32 already holds shared_w2 + routed MoE in FP32, so sub_out=NULL;
-            // on last layer when is_final, computes fused final_norm for ONLY the final token k-1!).
+            // Both HBM and cold W2 have written their own route rows on s.
+            // Sum FP32 partials in route order, then add the shared expert,
+            // as for decode. Only the last token needs the final norm.
             if is_last {
                 if is_final {
                     let last = k - 1;
@@ -1700,8 +1687,8 @@ impl Gb300ModelRunner {
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
-                                std::ptr::null(),
-                                prefill.sub_out_f32.as_ptr().cast_mut().add(last * d_u),
+                                prefill.sub_out.as_ptr().add(last * d_u),
+                                partials.add(last * ds41::NUM_EXPERTS_PER_TOK * d_u),
                                 h_b.add(last * hc_u * d_u),
                                 prefill.post_mix.as_ptr().add(last * hc_u),
                                 prefill.comb_mix.as_ptr().add(last * hc_u * hc_u),
@@ -1710,8 +1697,8 @@ impl Gb300ModelRunner {
                                 self.final_norm.as_ptr(),
                                 prefill.h_norm.as_ptr().cast_mut(),
                                 1,
-                                1,
-                                0,
+                                2, // REDUCE_TOPK
+                                topk,
                                 0,
                                 ds41::RMS_NORM_EPS,
                                 s,
@@ -1724,20 +1711,21 @@ impl Gb300ModelRunner {
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
-                        ffi::ds_hc_post_add_f32_bf16(
-                            std::ptr::null(),
-                            prefill.sub_out_f32.as_ptr().cast_mut(),
+                        ffi::ds_hc_post_add_moe_partials_batch_bf16(
+                            prefill.sub_out.as_ptr(),
+                            partials,
                             h_b,
                             prefill.post_mix.as_ptr(),
                             prefill.comb_mix.as_ptr(),
                             h_a,
                             m,
+                            topk,
                             d,
                             hc,
                             s,
                         )
                     },
-                    "prefill_hc_post_ffn_add_f32",
+                    "prefill_hc_post_ffn_add_partials",
                 )?;
             }
             }

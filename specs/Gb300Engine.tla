@@ -142,7 +142,7 @@ StartPrefillChunk(s) ==
                     bankOverwrites, hotSwapRace, engramExpected, engramReady>>
 
 \* Inside layer `prefillLayer`: stage one cold-expert bank on `swap_stream` and launch
-\* `ds_moe_prefill_mxfp4_cold_range` on `main_stream`.
+\* `ds_moe_prefill_mxfp4_cold_range_partials` on `main_stream`.
 PrefillColdStageBank ==
   /\ ~wedged /\ prefillLayer \in 1..NumLayers
   /\ stageBankSeq < NumStageBanks

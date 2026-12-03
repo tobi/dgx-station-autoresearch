@@ -3300,6 +3300,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w13_swiglu_tcgen05_kernel(
 }
 
 // Native SM103 tcgen05 v4 (UTCQMMA 5 PFLOPs) W2 down-projection with 256 threads + 2x96 weight reuse + 3-stage pipeline!
+template <bool DIRECT_PARTIALS>
 __global__ void __launch_bounds__(512, 1) moe_prefill_w2_tcgen05_kernel(
     const uint8_t* __restrict__ act_fp8,
     const uint8_t* __restrict__ act_sf,
@@ -3343,7 +3344,9 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_tcgen05_kernel(
     int offset = group_ws[1 + MAX_PREFILL_TILES + g_idx];
     const int32_t* pairs = group_ws + 1 + 3 * MAX_PREFILL_TILES + offset;
     if (tid < count) {
-        sm.s_tok[tid] = pairs[tid] >> 8;
+        int pair = pairs[tid];
+        // Each (token, route) owns exactly one row across HBM and cold tiles.
+        sm.s_tok[tid] = DIRECT_PARTIALS ? ((pair >> 8) * topk + (pair & 255)) : (pair >> 8);
     }
 
     int n_dim = max(32, (count + 15) & ~15);
@@ -3571,7 +3574,17 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_tcgen05_kernel(
             v0, warp_row_base + static_cast<uint32_t>(c0),
             v1, warp_row_base + 224u + static_cast<uint32_t>(c0));
         int n_lim = min(16, count - c0);
-        if (valid0 && valid1) {
+        if constexpr (DIRECT_PARTIALS) {
+            // Split prefill accepts only hidden sizes divisible by 256.
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if (j < n_lim) {
+                    float* row_p = sub_out_f32 + static_cast<size_t>(sm.s_tok[c0 + j]) * hidden_dim;
+                    row_p[col_out0] = v0[j];
+                    row_p[col_out1] = v1[j];
+                }
+            }
+        } else if (valid0 && valid1) {
             for (int j = 0; j < n_lim; ++j) {
                 float* row_p = sub_out_f32 + static_cast<size_t>(sm.s_tok[c0 + j]) * hidden_dim;
                 atomicAdd(row_p + col_out0, v0[j]);
@@ -3616,7 +3629,11 @@ static inline void ensure_tc_smem_attr() {
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(sizeof(Tcgen05W13Smem)));
         cudaFuncSetAttribute(
-            moe_prefill_w2_tcgen05_kernel,
+            moe_prefill_w2_tcgen05_kernel<false>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(sizeof(Tcgen05W2Smem)));
+        cudaFuncSetAttribute(
+            moe_prefill_w2_tcgen05_kernel<true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(sizeof(Tcgen05W2Smem)));
         g_tc_smem_inited = true;
@@ -5163,14 +5180,14 @@ int ds_moe_prefill_mxfp4_forward(
 
     cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
     dim3 g2((hidden_dim + 255) / 256, max_tiles);
-    moe_prefill_w2_tcgen05_kernel<<<g2, 512, sizeof(Tcgen05W2Smem), st>>>(
+    moe_prefill_w2_tcgen05_kernel<false><<<g2, 512, sizeof(Tcgen05W2Smem), st>>>(
         act_fp8, act_sf, experts, nullptr, empty_se, group_ws, sub_out_f32,
         0, 0, topk, hidden_dim, inter_dim);
 
     return static_cast<int>(cudaGetLastError());
 }
 
-int ds_moe_prefill_mxfp4_prepare_and_hbm(
+int ds_moe_prefill_mxfp4_prepare_and_hbm_partials(
     const uint16_t* a_bf16,
     const DsMxfp4ExpertPtrs* experts,
     const uint64_t* hbm_mask,
@@ -5182,7 +5199,6 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
     int32_t* group_ws,
     int32_t* cold_meta_uva,
     ds_event_t routes_ready_ev,
-    int zero_sub_out,
     int m,
     int topk,
     int n_loaded_experts,
@@ -5228,18 +5244,15 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
         a_fp8, a_sf, experts, nullptr, empty_se, moe_weights, group_ws,
         act_fp8, act_sf, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
 
-    if (zero_sub_out != 0) {
-        cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
-    }
     dim3 g2((hidden_dim + 255) / 256, max_tiles);
-    moe_prefill_w2_tcgen05_kernel<<<g2, 512, sizeof(Tcgen05W2Smem), st>>>(
+    moe_prefill_w2_tcgen05_kernel<true><<<g2, 512, sizeof(Tcgen05W2Smem), st>>>(
         act_fp8, act_sf, experts, nullptr, empty_se, group_ws, sub_out_f32,
         0, 0, topk, hidden_dim, inter_dim);
 
     return static_cast<int>(cudaGetLastError());
 }
 
-int ds_moe_prefill_mxfp4_cold_range(
+int ds_moe_prefill_mxfp4_cold_range_partials(
     const uint16_t* a_f16_ws,
     const DsMxfp4ExpertPtrs* experts,
     const uint8_t* stage_bank_base,
@@ -5284,7 +5297,7 @@ int ds_moe_prefill_mxfp4_cold_range(
         act_fp8, act_sf, tile_start, tile_end, topk, inter_dim, hidden_dim, swiglu_limit);
 
     dim3 g2((hidden_dim + 255) / 256, n_tiles);
-    moe_prefill_w2_tcgen05_kernel<<<g2, 512, sizeof(Tcgen05W2Smem), st>>>(
+    moe_prefill_w2_tcgen05_kernel<true><<<g2, 512, sizeof(Tcgen05W2Smem), st>>>(
         act_fp8, act_sf, experts, stage_bank_base, se_map, group_ws, sub_out_f32,
         tile_start, tile_end, topk, hidden_dim, inter_dim);
 
