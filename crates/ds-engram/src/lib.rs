@@ -234,6 +234,86 @@ fn prefetch_engram_row(weight_bytes: &[u8], scale_bytes: &[u8], row_u64: u64) {
     }
 }
 
+/// Avoid blocking the submitting core on a cold checkpoint page. This is
+/// only a hint: the actual gather always loads the weight and scale normally.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn row_ready(weight: &[u8], scale: &[u8], row: u64) -> bool {
+    const D: usize = ds41::ENGRAM_HEAD_DIM;
+    const S: usize = D / ds41::FP8_BLOCK_SIZE;
+    let Ok(row) = usize::try_from(row) else {
+        return false;
+    };
+    let Some(w) = weight.as_chunks::<D>().0.get(row) else {
+        return false;
+    };
+    let Some(s) = scale.as_chunks::<S>().0.get(row) else {
+        return false;
+    };
+    const { assert!(S == 8, "LDNF1D requires exactly eight scale bytes") };
+    let ready: u32;
+    // SAFETY: Grace supports SVE. Only predicate bit 0 is enabled: the
+    // two byte reads touch valid weight endpoints, and the doubleword read
+    // covers the 8-byte scale row. No partially loaded value escapes. Save
+    // and restore the compiler-reserved first fault register inside the asm.
+    unsafe {
+        std::arch::asm!(
+            "rdffr p2.b",
+            "ptrue p0.b, vl1",
+            "setffr",
+            "ldnf1b {{z0.b}}, p0/z, [{w}]",
+            "ldnf1b {{z0.b}}, p0/z, [{we}]",
+            "ldnf1d {{z0.d}}, p0/z, [{s}]",
+            "rdffrs p1.b, p0/z",
+            "wrffr p2.b",
+            "cset {ready:w}, ne",
+            w = in(reg) w.as_ptr(), we = in(reg) &raw const w[D - 1],
+            s = in(reg) s.as_ptr(), ready = lateout(reg) ready,
+            out("v0") _, out("p0") _, out("p1") _, out("p2") _,
+            options(nostack, readonly)
+        );
+    }
+    ready != 0
+}
+
+/// Convert a half-block whose scale keeps all nonzero FP8 values normal in BF16.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+fn dequant_normal16(src: &[u8; 16], dst: &mut [bf16; 16], scale: u8) {
+    use std::arch::aarch64::{
+        uint8x16x2_t, vaddq_u8, vandq_u8, vbicq_u8, vceqq_u8, vdupq_n_u8, vld1q_s8, vld1q_u8,
+        vorrq_u8, vqtbx1q_u8, vreinterpretq_u8_s8, vshlq_n_u8, vshrq_n_u8, vst2q_u8,
+    };
+    // Normal E4M3 maps to BF16 magnitude bits (scale - 7) * 128
+    // + 16 * (8 * exponent + mantissa). Normalize the seven nonzero
+    // subnormals (m * 2^-9) via TBX; indices >= 16 pass through.
+    // Code 127 marks zero magnitude for both zeros and both NaN codes.
+    const NORMALIZED: [i8; 16] = [127, -16, -8, -4, 0, 2, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+    // SAFETY: the table contains exactly 16 initialized bytes.
+    let table = unsafe { vld1q_s8(NORMALIZED.as_ptr()) };
+    // SAFETY: src is an initialized 16-byte array.
+    let raw = unsafe { vld1q_u8(src.as_ptr()) };
+    let mag = vandq_u8(raw, vdupq_n_u8(127));
+    // Zero keeps its sign; both NaN codes map to +0, as in the scalar LUT.
+    let nan = vceqq_u8(mag, vdupq_n_u8(127));
+    let sign = vbicq_u8(vandq_u8(raw, vdupq_n_u8(128)), nan);
+    let normalized = vqtbx1q_u8(mag, vreinterpretq_u8_s8(table), mag);
+    let zero = vceqq_u8(normalized, vdupq_n_u8(127));
+
+    // Work on 16 lanes at once. Move one high-byte unit (+16 codes)
+    // into the low part so even the smallest subnormal is nonnegative.
+    // Include the odd exponent bit here so the carry is simply biased >> 4.
+    let bias = scale - 9;
+    let biased = vaddq_u8(normalized, vdupq_n_u8(16 + 8 * (bias & 1)));
+    let low = vbicq_u8(vshlq_n_u8::<4>(biased), zero);
+    let high = vaddq_u8(vshrq_n_u8::<4>(biased), vdupq_n_u8(bias >> 1));
+    let high = vorrq_u8(vbicq_u8(high, zero), sign);
+    // SAFETY: dst owns exactly 32 writable bytes. ST2 interleaves the
+    // low/high bytes as little-endian BF16 (transparent over u16) on Grace.
+    unsafe { vst2q_u8(dst.as_mut_ptr().cast(), uint8x16x2_t(low, high)) };
+}
+
 /// Bit-exact FP8 E4M3FN + UE8M0 -> BF16 dequantization for one 32-element block.
 ///
 /// For `s_byte in 10..=245`, multiplying any nonzero FP8 E4M3FN value (exponent in [-9, +8],
@@ -257,55 +337,20 @@ fn dequant_block32(
     debug_assert_eq!(dst_blk.len(), 32, "dequant_block32 writes exactly one 32-element block");
 
     if (10..=245).contains(&s_byte) {
-        let exp_delta = i16::try_from((i32::from(s_byte) - 127) << 7)
-            .expect("FP8 E4M3FN exponent delta fits in 16 bits")
-            .cast_unsigned();
         #[cfg(target_arch = "aarch64")]
         {
-            use std::arch::aarch64::{
-                vaddq_u16, vandq_u16, vdupq_n_u16, vld1q_u16, vst1q_u16, vtstq_u16,
-            };
-            // SAFETY: `vdupq_n_u16` is a pure register broadcast of a `u16` immediate and
-            // derefrences nothing.
-            let v_abs_mask = unsafe { vdupq_n_u16(0x7FFF) };
-            // SAFETY: same register-only broadcast, of the already-bounds-checked 16-bit
-            // exponent delta above.
-            let v_delta = unsafe { vdupq_n_u16(exp_delta) };
-            for chunck in 0..4usize {
-                let off = chunck * 8;
-                let src = &w_blk[off..off + 8];
-                // Every `u8` index is latently inside the 256-entry LUT, so this gather needs
-                // no raw pointers and no runtime range checks at all.
-                let raw: [u16; 8] = [
-                    bf16_lut[usize::from(src[0])],
-                    bf16_lut[usize::from(src[1])],
-                    bf16_lut[usize::from(src[2])],
-                    bf16_lut[usize::from(src[3])],
-                    bf16_lut[usize::from(src[4])],
-                    bf16_lut[usize::from(src[5])],
-                    bf16_lut[usize::from(src[6])],
-                    bf16_lut[usize::from(src[7])],
-                ];
-                // SAFETY: `raw` is a live, fully initialised 8-element `u16` array and this
-                // vector load neither escapes nor outlives the borrow of it.
-                let v = unsafe { vld1q_u16(raw.as_ptr()) };
-                // SAFETY: `vtstq_u16` is a register-only NEON test intrinsic over the loaded
-                // vector and the broadcast absolute-value mask; it touches no memory.
-                let nz = unsafe { vtstq_u16(v, v_abs_mask) };
-                // SAFETY: `vandq_u16` is a register-only NEON logical op; it derefrences nothing.
-                let masked = unsafe { vandq_u16(v_delta, nz) };
-                // SAFETY: register-only NEON add of the masked exponent delta onto the loaded
-                // BF16 bit patterns (vectors are values, no memory is touched).
-                let out_v = unsafe { vaddq_u16(v, masked) };
-                let dst_chunk = &mut dst_blk[off..off + 8];
-                // SAFETY: `dst_chunk` is exactly that chunk's 8 `bf16` slots, exclusively
-                // borrowed here for this one store, and `bf16` is `u16`-sized and alined.
-                unsafe { vst1q_u16(dst_chunk.as_mut_ptr().cast::<u16>(), out_v) };
+            let _ = bf16_lut; // Only the scalar path needs a table of BF16 values.
+            let (input, _) = w_blk.as_chunks::<16>();
+            let (output, _) = dst_blk.as_chunks_mut::<16>();
+            for (src, dst) in input.iter().zip(output) {
+                // SAFETY: Grace Neoverse-V2 supports NEON.
+                unsafe { dequant_normal16(src, dst, s_byte) };
             }
             return;
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
+            let exp_delta = ((i16::from(s_byte) - 127) << 7).cast_unsigned();
             for (w, dst) in w_blk.iter().zip(dst_blk.iter_mut()) {
                 let bits = bf16_lut[usize::from(*w)];
                 *dst = bf16::from_bits(if (bits & 0x7FFF) != 0 {
@@ -318,6 +363,12 @@ fn dequant_block32(
         }
     }
 
+    dequant_extreme_scale(w_blk, s_byte, dst_blk, f32_lut);
+}
+
+/// Out-of-range scales need IEEE underflow, overflow and BF16 rounding.
+#[cold]
+fn dequant_extreme_scale(w_blk: &[u8], s_byte: u8, dst_blk: &mut [bf16], f32_lut: &[f32; 256]) {
     let scale = ue8m0_to_f32(s_byte);
     for (w, dst) in w_blk.iter().zip(dst_blk.iter_mut()) {
         *dst = bf16::from_f32(f32_lut[usize::from(*w)] * scale);
@@ -525,32 +576,38 @@ impl EngramHasher {
         }
     }
 
+    /// Return the number of complete rows, stopping before a potential fault if requested.
     #[inline]
-    fn gather_rows_prefetched(
+    fn gather_rows_prefetched<const READY_ONLY: bool>(
         &self,
         weight_bytes: &[u8],
         scale_bytes: &[u8],
         rows: &[u64],
         out_bf16: &mut [bf16],
-    ) {
+    ) -> usize {
         const HEAD_DIM: usize = ds41::ENGRAM_HEAD_DIM;
-        const PF_DIST: usize = 4;
+        const PF_DIST: usize = 8;
         for &row in rows.iter().take(PF_DIST) {
             prefetch_engram_row(weight_bytes, scale_bytes, row);
         }
         for (i, &row) in rows.iter().enumerate() {
+            #[cfg(target_arch = "aarch64")]
+            if READY_ONLY && !row_ready(weight_bytes, scale_bytes, row) {
+                return i;
+            }
             if let Some(&ahead) = rows.get(i + PF_DIST) {
                 prefetch_engram_row(weight_bytes, scale_bytes, ahead);
             }
             let dst = &mut out_bf16[i * HEAD_DIM..(i + 1) * HEAD_DIM];
             self.dequant_row_fast(weight_bytes, scale_bytes, dst, row);
         }
+        rows.len()
     }
 
     /// Parallel Grace-CPU gather + FP8/UE8M0 -> BF16 dequant directly from the mmap'd
     /// `layers.{1,14}.engram.embed.{weight,scale}` tables.
     ///
-    /// Uses `AArch64` software prefetching (`prfm pldl1keep`, 4-row lookahead) + bit-exact NEON
+    /// Uses `AArch64` software prefetching (`prfm pldl1keep`, 8-row lookahead) + bit-exact NEON
     /// integer-exponent BF16 dequantization, and scales dynamically across all 72 Grace
     /// Neoverse-V2 cores for multi-token batches.
     ///
@@ -576,11 +633,11 @@ impl EngramHasher {
             );
         }
 
-        // Avoid 72-core rayon wakeup overhead for M < 32 (< 768 rows): with NEON + 4-row prefetch,
+        // Avoid 72-core rayon wakeup overhead for M < 32 (< 768 rows): with NEON + 8-row prefetch,
         // single-core throughput is ~1.6us/token (~10us at B=6 DSpark verify, ~27us at B=16 prefill),
         // beating rayon by 1.7x-10x. For M >= 32 (>= 768 rows), parallelize across all 72 Grace cores.
         if n_rows < 768 {
-            self.gather_rows_prefetched(weight_bytes, scale_bytes, hash_ids, out_bf16);
+            self.gather_rows_prefetched::<false>(weight_bytes, scale_bytes, hash_ids, out_bf16);
         } else {
             let chunk_rows = (n_rows / 144).max(12);
             let chunk_elems = chunk_rows * HEAD_DIM;
@@ -588,7 +645,7 @@ impl EngramHasher {
                 .par_chunks_mut(chunk_elems)
                 .zip(hash_ids.par_chunks(chunk_rows))
                 .for_each(|(dst_chunk, row_chunk)| {
-                    self.gather_rows_prefetched(weight_bytes, scale_bytes, row_chunk, dst_chunk);
+                    self.gather_rows_prefetched::<false>(weight_bytes, scale_bytes, row_chunk, dst_chunk);
                 });
         }
 
@@ -598,11 +655,9 @@ impl EngramHasher {
     /// Fused parallel Grace-CPU Engram n-gram hashing + prefetched mmap gather + bit-exact NEON
     /// FP8/UE8M0 -> BF16 dequantization for arbitrary batch sizes (`M = 1..1M+`).
     ///
-    /// - Eliminates the fixed `MAX_RUNNER_TOKENS` stack hash buffer and single-threaded hash loop.
-    /// - `M < 32`: single-threaded fused hash + 4-row software prefetch + NEON dequant (~1.6us/tok,
-    ///   zero rayon wakeup overhead on B=1/6 decode and B=16 chunks).
-    /// - `M >= 32`: fully fused per-token parallel hashing + 4-row lookahead prefetch + NEON dequant
-    ///   across all 72 Grace Neoverse-V2 cores (~43-81us for M=64..512, zero intermediate hash buffer).
+    /// - One token: prefetch and gather inline without waking the worker pool.
+    /// - Up to 31 tokens: gather mapped rows inline and parallelize page faults.
+    /// - Larger batches: hash and gather in parallel by token, with row lookahead.
     ///
     /// # Errors
     /// Returns an error if `engram_histories.len()` or the BF16 output length disagrees with the
@@ -646,14 +701,12 @@ impl EngramHasher {
         if n_tokens == 1 {
             let mut h24 = [0u64; COLS];
             self.hash_single(layer_idx, &engram_histories[0], token_ids[0], &mut h24);
-            self.gather_rows_prefetched(weight_bytes, scale_bytes, &h24, out_bf16);
+            self.gather_rows_prefetched::<false>(weight_bytes, scale_bytes, &h24, out_bf16);
             return Ok(());
         }
 
         if n_tokens < 32 {
-            // Parallel per-row gather across Grace cores for B=2..31 (e.g. B=6 DSpark-5 verify = 144 rows):
-            // - Warm RAM hits finish in ~15us (10x faster than GPU Layer 0 -> 0us GPU stall!).
-            // - Cold NVMe mmap pages fault at parallel Queue Depth 36-72 instead of QD=1 serial 5.3ms stalls!
+            // Distribute page faults across workers, even for small DSpark verify batches.
             let mut all_hashes = [0u64; 31 * COLS];
             let n_rows = n_tokens * COLS;
             for i in 0..n_tokens {
@@ -663,6 +716,19 @@ impl EngramHasher {
                 self.hash_single(layer_idx, &engram_histories[i], token_ids[i], slot);
             }
             let hashes = &all_hashes[..n_rows];
+            #[cfg(target_arch = "aarch64")]
+            let (hashes, out_bf16) = {
+                // With mapped pages, a few hundred vectorized rows cost less
+                // than waking the full pool. On the first unavailable page,
+                // let the workers handle all outstanding rows in parallel.
+                let completed = self.gather_rows_prefetched::<true>(
+                    weight_bytes, scale_bytes, hashes, out_bf16,
+                );
+                if completed == n_rows {
+                    return Ok(());
+                }
+                (&hashes[completed..], &mut out_bf16[completed * HEAD_DIM..])
+            };
             out_bf16
                 .par_chunks_exact_mut(HEAD_DIM)
                 .with_min_len(1)
@@ -674,8 +740,11 @@ impl EngramHasher {
         }
 
         // Large-M prefill (M >= 32, e.g. 64..512..4096): fully fused per-token parallel hashing +
-        // 4-row lookahead software prefetch + NEON BF16 dequant across all 72 Grace cores!
-        let min_toks_per_task = (n_tokens / 144).max(1);
+        // 8-row lookahead software prefetch + NEON BF16 dequant across all 72 Grace cores!
+        // Aim for at least eight tokens of work (~96 KiB output) per
+        // task, but permit 64-way splitting for small prefill chunks and
+        // finer load balancing across cores for very large ones.
+        let min_toks_per_task = (n_tokens / 288).max((n_tokens / 64).clamp(1, 8));
         out_bf16
             .par_chunks_exact_mut(TOK_ELEMS)
             .with_min_len(min_toks_per_task)
@@ -683,7 +752,7 @@ impl EngramHasher {
             .for_each(|(i, dst_tok)| {
                 let mut h24 = [0u64; COLS];
                 self.hash_single(layer_idx, &engram_histories[i], token_ids[i], &mut h24);
-                self.gather_rows_prefetched(weight_bytes, scale_bytes, &h24, dst_tok);
+                self.gather_rows_prefetched::<false>(weight_bytes, scale_bytes, &h24, dst_tok);
             });
 
         Ok(())
@@ -801,6 +870,37 @@ mod tests {
         assert!(out.iter().any(|v| v.to_f32() != 0.0));
         drop(ids);
         arena.reset();
+    }
+
+    #[test]
+    fn small_batch_gather_handles_inline_prefix_and_missing_rows() {
+        // With token and history zero, the hashes equal the offsets. A short
+        // scale slice forces the early exit mid-token, followed by valid rows
+        // that must keep their original output offsets in the parallel tail.
+        let fp8_lut = fp8_e4m3_to_f32_lut();
+        let mut layout = EngramLayout::deepseek_v41();
+        for (i, offset) in layout.offsets[0].iter_mut().enumerate() {
+            *offset = [0, 1, 2][i % 3];
+        }
+        let hasher = EngramHasher {
+            layout,
+            token_map: vec![0],
+            compressed_vocab_size: 1,
+            pad_compressed_id: 0,
+            fp8_bf16_lut: fp8_e4m3_to_bf16_bits_lut(&fp8_lut),
+            fp8_lut,
+        };
+        let weights = [0x38; 3 * 256]; // E4M3 +1
+        let mut scales = [127; 23]; // one byte short of the third row
+        scales[8..16].fill(128);
+        let mut out = vec![bf16::NAN; 2 * 24 * 256];
+        hasher
+            .hash_and_gather_dequant_bf16(0, &[0; 2], &[[0; 3]; 2], &weights, &scales, &mut out)
+            .expect("valid gather shape");
+        for (i, row) in out.as_chunks::<256>().0.iter().enumerate() {
+            let expected = [bf16::ONE, bf16::from_f32(2.0), bf16::ZERO][i % 3];
+            assert!(row.iter().all(|v| v.to_bits() == expected.to_bits()), "row {i}");
+        }
     }
 
     #[test]
