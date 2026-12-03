@@ -3254,7 +3254,7 @@ mod tests {
         // (c) single-BF16-ULP gap around 1.0, (d) cutoff tie splitting (>512 ties), (e) all-equal 0.0 scores.
         let win = 128usize;
         let index_topk = 512usize;
-        let max_comp = 640usize;
+        let max_comp = 524_288usize; // full native context at 2:1 compression
         let n_heads = 32usize;
         let head_dim = 128usize;
         let q_host = vec![bf16::from_f32(1.0).to_bits(); n_heads * head_dim];
@@ -3283,7 +3283,8 @@ mod tests {
         let mut run_and_verify_indexer = |label: &str, k_vals: &[f32], pos: i32| {
             let comp_len = uz(pos + 1);
             assert!(k_vals.len() >= comp_len && comp_len <= max_comp);
-            let mut k_host = vec![0u16; max_comp * head_dim];
+            let capacity = comp_len.next_multiple_of(128);
+            let mut k_host = vec![0u16; capacity * head_dim];
             for t in 0..comp_len {
                 let b = bf16::from_f32(k_vals[t]).to_bits();
                 for j in 0..head_dim {
@@ -3312,7 +3313,7 @@ mod tests {
                             d32(win),
                             d32(index_topk),
                             1,
-                            d32(max_comp),
+                            d32(capacity),
                             d32(n_heads),
                             d32(head_dim),
                             stream.raw(),
@@ -3395,6 +3396,17 @@ mod tests {
         // Case (e): all 600 identical 0.0 scores -> exact 0..512
         let zero_k = vec![0.0f32; 600];
         run_and_verify_indexer("all_zero_600", &zero_k, 599);
+
+        // More cutoff ties than fit in shared scratch. Interleave better
+        // scores through the last tile; ties must not squeeze them out or
+        // overflow a packed intra-tile count at long context.
+        for len in [4_099, max_comp] {
+            let mut values = vec![1.0; len];
+            for i in (0..len).rev().step_by(len / 128) {
+                values[i] = 2.0;
+            }
+            run_and_verify_indexer("global_tie_overflow", &values, d32(len - 1));
+        }
     }
 
     #[test]

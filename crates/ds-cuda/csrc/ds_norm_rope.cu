@@ -3204,23 +3204,19 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_kernel(
     }
 }
 
-// Fast exact 2-pass 12-bit (4096-bucket) vectorized float4 Radix Top-K + 0-global-read SMEM finish.
-// Cuts global score reads 2.5x (5 passes -> 2 passes), cand_block loads 8x (1 per 8 floats),
-// and SMEM histogram atomic contention 16x (4096 buckets = sign + exp + top 3 mantissa bits).
+// Exact 12-bit radix histogram, shared-memory cutoff refinement and stable top-k compaction.
 static constexpr int IDX_RADIX12_BUCKETS = 4096;
 static constexpr int IDX_RADIX12_TIE_CAP = 2048;
 
 struct alignas(128) IdxRadix12Smem {
     uint32_t hist[IDX_RADIX12_BUCKETS]; // 16 KiB (also reused as 256-bucket hist during SMEM finish)
     uint32_t tie_k[IDX_RADIX12_TIE_CAP]; // 8 KiB
-    int32_t  tie_i[IDX_RADIX12_TIE_CAP]; // 8 KiB
     uint32_t warp_tot[8];
     uint32_t best_b;
     uint32_t gt_cnt;
     uint32_t tie_cnt;
     uint32_t tie_w;
-    uint32_t out_cnt;
-}; // 32.1 KiB static SMEM -> 4+ CTAs/SM, zero dynamic smem attribute needed (CUDA-Graph safe)
+};
 
 template <bool FULL_SCORE_STRIDE, bool HAS_CANDS>
 __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
@@ -3400,229 +3396,51 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
             acc += c;
         }
     }
-    if (tid == 0) {
-        sm.out_cnt = 0u;
-        sm.tie_w = 0u;
-    }
+    if (tid == 0) sm.tie_w = 0;
     __syncthreads();
 
-    const uint32_t best_b = sm.best_b;
-    const uint32_t total_ties = sm.tie_cnt;
-    const int rem_needed = index_topk - static_cast<int>(sm.gt_cnt);
-
-    // PASS 1: Single vectorized scan — direct emit for b12 > best_b, SMEM collect for b12 == best_b
-    auto process_elem = [&](float val, int orig_t) {
-        uint32_t k = indexer_score_to_key(val);
-        uint32_t b12 = k >> 20;
-        if (b12 > best_b) {
-            uint32_t p = atomicAdd(&sm.out_cnt, 1u);
-            if (p < static_cast<uint32_t>(index_topk)) {
-                out_row[window_size + p] = (orig_t < compress_len) ? (ring_cap + orig_t) : -1;
-            }
-        } else if (b12 == best_b && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
-            uint32_t tp = atomicAdd(&sm.tie_w, 1u);
-            if (tp < static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
-                sm.tie_k[tp] = k;
-                sm.tie_i[tp] = orig_t;
+    // Candidate blocks are themselves compacted in ascending index order.
+    // The score buffer can hold either packed candidates or the full row.
+    auto original = [&](int t) {
+        if constexpr (HAS_CANDS) {
+            if (use_cands) {
+                int blk = __ldg(c_row + (t >> 3));
+                return blk >= 0 ? blk * 8 + (t & 7) : compress_len;
             }
         }
+        return t;
+    };
+    auto key_at = [&](int t) {
+        if constexpr (FULL_SCORE_STRIDE && HAS_CANDS) {
+            int orig = original(t);
+            return indexer_score_to_key(orig < compress_len ? __ldg(scores + orig) : -INFINITY);
+        }
+        return indexer_score_to_key(__ldg(scores + t));
     };
 
-    if constexpr (HAS_CANDS) {
-        if (use_cands) {
-            for (int b = tid; b < cand_topk_blocks; b += 256) {
-                int blk = __ldg(c_row + b);
-                int orig_base = (blk >= 0) ? (blk * 8) : compress_len;
-                if constexpr (FULL_SCORE_STRIDE) {
-                    if (aligned4 && blk >= 0 && orig_base + 8 <= compress_len) {
-                        float4 v0 = __ldg(reinterpret_cast<const float4*>(scores + orig_base));
-                        float4 v1 = __ldg(reinterpret_cast<const float4*>(scores + orig_base + 4));
-                        process_elem(v0.x, orig_base + 0); process_elem(v0.y, orig_base + 1);
-                        process_elem(v0.z, orig_base + 2); process_elem(v0.w, orig_base + 3);
-                        process_elem(v1.x, orig_base + 4); process_elem(v1.y, orig_base + 5);
-                        process_elem(v1.z, orig_base + 6); process_elem(v1.w, orig_base + 7);
-                    } else {
-#pragma unroll
-                        for (int j = 0; j < 8; ++j) {
-                            int orig_t = orig_base + j;
-                            float v = (blk >= 0 && orig_t < compress_len) ? __ldg(scores + orig_t) : -INFINITY;
-                            process_elem(v, (blk >= 0) ? orig_t : compress_len);
-                        }
-                    }
-                } else {
-                    int s_base = b * 8;
-                    if (aligned4) {
-                        float4 v0 = __ldg(reinterpret_cast<const float4*>(scores + s_base));
-                        float4 v1 = __ldg(reinterpret_cast<const float4*>(scores + s_base + 4));
-                        process_elem(v0.x, orig_base + 0); process_elem(v0.y, orig_base + 1);
-                        process_elem(v0.z, orig_base + 2); process_elem(v0.w, orig_base + 3);
-                        process_elem(v1.x, orig_base + 4); process_elem(v1.y, orig_base + 5);
-                        process_elem(v1.z, orig_base + 6); process_elem(v1.w, orig_base + 7);
-                    } else {
-#pragma unroll
-                        for (int j = 0; j < 8; ++j) {
-                            process_elem(__ldg(scores + s_base + j), orig_base + j);
-                        }
-                    }
-                }
-            }
-        } else if (aligned4) {
-            int n4 = scan_len >> 2;
-            const float4* s4 = reinterpret_cast<const float4*>(scores);
-            for (int i = tid; i < n4; i += 256) {
-                float4 v = __ldg(s4 + i);
-                int base = i << 2;
-                process_elem(v.x, base + 0); process_elem(v.y, base + 1);
-                process_elem(v.z, base + 2); process_elem(v.w, base + 3);
-            }
-            for (int t = (n4 << 2) + tid; t < scan_len; t += 256) {
-                process_elem(__ldg(scores + t), t);
-            }
-        } else {
+    uint32_t prefix = sm.best_b << 20;
+    uint32_t pmask = 0xFFF00000u;
+    int rem = index_topk - static_cast<int>(sm.gt_cnt);
+    const int bucket_size = static_cast<int>(sm.tie_cnt);
+    if (bucket_size > rem) {
+        // Only the cutoff bucket needs finer discrimination. Arrival order
+        // does not matter for a histogram; it must NEVER decide output order
+        // or which positions win a cutoff tie.
+        const bool local = bucket_size <= IDX_RADIX12_TIE_CAP;
+        if (local) {
             for (int t = tid; t < scan_len; t += 256) {
-                process_elem(__ldg(scores + t), t);
+                uint32_t k = key_at(t);
+                if ((k & pmask) == prefix) sm.tie_k[atomicAdd(&sm.tie_w, 1u)] = k;
             }
         }
-    } else {
-        if (aligned4) {
-            int n4 = scan_len >> 2;
-            const float4* s4 = reinterpret_cast<const float4*>(scores);
-            for (int i = tid; i < n4; i += 256) {
-                float4 v = __ldg(s4 + i);
-                int base = i << 2;
-                process_elem(v.x, base + 0); process_elem(v.y, base + 1);
-                process_elem(v.z, base + 2); process_elem(v.w, base + 3);
-            }
-            for (int t = (n4 << 2) + tid; t < scan_len; t += 256) {
-                process_elem(__ldg(scores + t), t);
-            }
-        } else {
-            for (int t = tid; t < scan_len; t += 256) {
-                process_elem(__ldg(scores + t), t);
-            }
-        }
-    }
-    __syncthreads();
-
-    // Fast path: finish remaining 20 bits (8/8/4-bit) 100% IN SMEM (0 global reads!)
-    if (rem_needed > 0 && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
-        const int n_ties = static_cast<int>(min(sm.tie_w, static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)));
-        if (n_ties <= rem_needed) {
-            const int base_out = static_cast<int>(sm.out_cnt);
-            for (int i = tid; i < n_ties; i += 256) {
-                int p = base_out + i;
-                if (p < index_topk) {
-                    int orig_t = sm.tie_i[i];
-                    out_row[window_size + p] = (orig_t < compress_len) ? (ring_cap + orig_t) : -1;
-                }
-            }
-            if (tid == 0) {
-                sm.out_cnt = min(static_cast<uint32_t>(index_topk), static_cast<uint32_t>(base_out + n_ties));
-            }
-            __syncthreads();
-        } else {
-            uint32_t prefix = best_b << 20;
-            uint32_t pmask = 0xFFF00000u;
-            int rem = rem_needed;
-            const int shifts[3] = {12, 4, 0};
-            const uint32_t bmasks[3] = {0xFFu, 0xFFu, 0x0Fu};
-#pragma unroll
-            for (int pass = 0; pass < 3; ++pass) {
-                int sh = shifts[pass];
-                uint32_t bm = bmasks[pass];
-                sm.hist[tid] = 0u;
-                __syncthreads();
-                for (int i = tid; i < n_ties; i += 256) {
-                    uint32_t k = sm.tie_k[i];
-                    if ((k & pmask) == prefix) atomicAdd(&sm.hist[(k >> sh) & bm], 1u);
-                }
-                __syncthreads();
-                uint32_t cnt = sm.hist[255 - tid];
-                uint32_t wi = cnt;
-#pragma unroll
-                for (int off = 1; off < 32; off <<= 1) {
-                    uint32_t n = __shfl_up_sync(0xFFFFFFFFu, wi, off);
-                    if (lane >= off) wi += n;
-                }
-                if (lane == 31) sm.warp_tot[warp] = wi;
-                __syncthreads();
-                if (warp == 0) {
-                    uint32_t wt = (lane < 8) ? sm.warp_tot[lane] : 0u;
-#pragma unroll
-                    for (int off = 1; off < 8; off <<= 1) {
-                        uint32_t n = __shfl_up_sync(0xFFFFFFFFu, wt, off);
-                        if (lane >= off) wt += n;
-                    }
-                    if (lane < 8) sm.warp_tot[lane] = wt;
-                }
-                __syncthreads();
-                uint32_t bp = (warp > 0) ? sm.warp_tot[warp - 1] : 0u;
-                uint32_t inc = bp + wi;
-                uint32_t exc = inc - cnt;
-                if (exc < static_cast<uint32_t>(rem) && inc >= static_cast<uint32_t>(rem)) {
-                    sm.best_b = static_cast<uint32_t>(255 - tid);
-                    sm.gt_cnt = exc;
-                }
-                __syncthreads();
-                prefix |= (sm.best_b << sh);
-                pmask |= (bm << sh);
-                rem -= static_cast<int>(sm.gt_cnt);
-            }
-            const uint32_t thresh = prefix;
-            for (int i = tid; i < n_ties; i += 256) {
-                if (sm.tie_k[i] > thresh) {
-                    uint32_t p = atomicAdd(&sm.out_cnt, 1u);
-                    if (p < static_cast<uint32_t>(index_topk)) {
-                        int orig_t = sm.tie_i[i];
-                        out_row[window_size + p] = (orig_t < compress_len) ? (ring_cap + orig_t) : -1;
-                    }
-                }
-            }
-            __syncthreads();
-            for (int i = tid; i < n_ties; i += 256) {
-                if (sm.tie_k[i] == thresh) {
-                    uint32_t p = atomicAdd(&sm.out_cnt, 1u);
-                    if (p < static_cast<uint32_t>(index_topk)) {
-                        int orig_t = sm.tie_i[i];
-                        out_row[window_size + p] = (orig_t < compress_len) ? (ring_cap + orig_t) : -1;
-                    }
-                }
-            }
-            __syncthreads();
-        }
-    } else if (rem_needed > 0) {
-        // Rare exact global fallback when > 2048 elements share the exact same top 12 bits
-        uint32_t prefix = best_b << 20;
-        uint32_t pmask = 0xFFF00000u;
-        int rem = rem_needed;
         const int shifts[3] = {12, 4, 0};
-        const uint32_t bmasks[3] = {0xFFu, 0xFFu, 0x0Fu};
-        auto load_s = [&](int t) -> float {
-            if constexpr (FULL_SCORE_STRIDE && HAS_CANDS) {
-                if (use_cands) {
-                    int blk = __ldg(c_row + (t >> 3));
-                    int orig_t = blk * 8 + (t & 7);
-                    return (blk >= 0 && orig_t < compress_len) ? __ldg(scores + orig_t) : -INFINITY;
-                }
-            }
-            return __ldg(scores + t);
-        };
-        auto get_orig_t = [&](int t) -> int {
-            if constexpr (HAS_CANDS) {
-                if (use_cands) {
-                    int blk = __ldg(c_row + (t >> 3));
-                    return (blk >= 0) ? (blk * 8 + (t & 7)) : compress_len;
-                }
-            }
-            return t;
-        };
         for (int pass = 0; pass < 3; ++pass) {
             int sh = shifts[pass];
-            uint32_t bm = bmasks[pass];
+            uint32_t bm = pass == 2 ? 0xFu : 0xFFu;
             sm.hist[tid] = 0u;
             __syncthreads();
-            for (int t = tid; t < scan_len; t += 256) {
-                uint32_t k = indexer_score_to_key(load_s(t));
+            for (int t = tid; t < (local ? bucket_size : scan_len); t += 256) {
+                uint32_t k = local ? sm.tie_k[t] : key_at(t);
                 if ((k & pmask) == prefix) atomicAdd(&sm.hist[(k >> sh) & bm], 1u);
             }
             __syncthreads();
@@ -3657,34 +3475,49 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
             pmask |= (bm << sh);
             rem -= static_cast<int>(sm.gt_cnt);
         }
-        const uint32_t thresh = prefix;
-        for (int t = tid; t < scan_len; t += 256) {
-            uint32_t k = indexer_score_to_key(load_s(t));
-            if ((k >> 20) == best_b && k > thresh) {
-                uint32_t p = atomicAdd(&sm.out_cnt, 1u);
-                if (p < static_cast<uint32_t>(index_topk)) {
-                    int orig_t = get_orig_t(t);
-                    out_row[window_size + p] = (orig_t < compress_len) ? (ring_cap + orig_t) : -1;
-                }
-            }
-        }
-        __syncthreads();
-        for (int t = tid; t < scan_len; t += 256) {
-            uint32_t k = indexer_score_to_key(load_s(t));
-            if (k == thresh) {
-                uint32_t p = atomicAdd(&sm.out_cnt, 1u);
-                if (p < static_cast<uint32_t>(index_topk)) {
-                    int orig_t = get_orig_t(t);
-                    out_row[window_size + p] = (orig_t < compress_len) ? (ring_cap + orig_t) : -1;
-                }
-            }
-        }
-        __syncthreads();
     }
 
-    const int out_w = static_cast<int>(min(sm.out_cnt, static_cast<uint32_t>(index_topk)));
-    for (int t = out_w + tid; t < index_topk; t += 256) {
-        out_row[window_size + t] = -1;
+    // Stable compact in ascending original-index order. A packed scan counts
+    // strictly better and equal scores independently (at most 1024 each per
+    // tile). Take all better scores and only the earliest 'rem' equal ones.
+    // Use separate full-width counters between tiles for long contexts.
+    int written = 0;
+    for (int base = 0; base < scan_len && written < index_topk; base += 1024) {
+        int t = base + tid * 4;
+        uint32_t gt = 0u, eq = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (t + j < scan_len) {
+                uint32_t k = key_at(t + j) & pmask;
+                gt |= static_cast<uint32_t>(k > prefix) << j;
+                eq |= static_cast<uint32_t>(k == prefix) << j;
+            }
+        }
+        uint32_t cnt = __popc(gt) | (__popc(eq) << 16);
+        uint32_t inc = cnt;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            uint32_t v = __shfl_up_sync(0xffffffffu, inc, off);
+            if (lane >= off) inc += v;
+        }
+        if (lane == 31) sm.warp_tot[warp] = inc;
+        __syncthreads();
+        uint32_t part = lane < 8 ? sm.warp_tot[lane] : 0u;
+        uint32_t before = inc - cnt + __reduce_add_sync(0xffffffffu, lane < warp ? part : 0u);
+        uint32_t all = __reduce_add_sync(0xffffffffu, part);
+        int tied_before = static_cast<int>(before >> 16);
+        int dest = written + static_cast<int>(before & 0xffffu) + min(rem, tied_before);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if ((gt & (1u << j)) || ((eq & (1u << j)) && tied_before++ < rem)) {
+                int orig = original(t + j);
+                out_row[window_size + dest++] = orig < compress_len ? ring_cap + orig : -1;
+            }
+        }
+        int taken = min(rem, static_cast<int>(all >> 16));
+        written += static_cast<int>(all & 0xffffu) + taken;
+        rem -= taken;
+        __syncthreads();
     }
 }
 
