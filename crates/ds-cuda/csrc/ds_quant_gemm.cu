@@ -18,11 +18,10 @@ __device__ __forceinline__ void fp4x8_to_h2x4(
     uint32_t r0, r1, r2, r3;
     asm(
         "{\n\t"
-        ".reg .b16 lo, hi;\n\t"
+        // Expose .B1/.B2/.B3 to F2FP instead of extracting two halves
+        // (which emits four additional integer instructions per word).
         ".reg .b8 b0, b1, b2, b3;\n\t"
-        "mov.b32 {lo, hi}, %4;\n\t"
-        "mov.b16 {b0, b1}, lo;\n\t"
-        "mov.b16 {b2, b3}, hi;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
         "cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
         "cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
         "cvt.rn.f16x2.e2m1x2 %2, b2;\n\t"
@@ -282,10 +281,10 @@ __global__ void __launch_bounds__(128, 6) mxfp4_gemv_bf_4row_m1_kernel(
 }
 
 template <int WIDTH>
-__device__ __forceinline__ float subwarp_reduce_sum(float v) {
+__device__ __forceinline__ float subwarp_reduce_sum(float v, unsigned lanes = 0xFFFFFFFFu) {
 #pragma unroll
     for (int off = WIDTH >> 1; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        v += __shfl_xor_sync(lanes, v, off);
     }
     return v;
 }
@@ -404,8 +403,9 @@ __global__ void __launch_bounds__(128, 8) moe_routed_w13_swiglu_bf_m1_kernel(
 }
 
 // Direct M=1 zero-spill 2-row 8-lane sub-warp (32 rows/block = 960 blocks, LDS.128 + ld128_na!) w2 -> partial!
-// Shares every LDS.128 s_a load across 2 rows and doubles HBM3e/UVA MLP with 0 spills at (128, 8)!
-__global__ void __launch_bounds__(128, 8) moe_routed_w2_bf_m1_kernel(
+// Byte-selected F2FP keeps packed weight words live across four converts.
+// Leave room for these operands rather than spilling the M=1 loop state.
+__global__ void __launch_bounds__(128, 7) moe_routed_w2_bf_m1_kernel(
     const __half* __restrict__ act_f16, // [topk, inter_dim]
     const DsMxfp4ExpertPtrs* __restrict__ experts,
     const int32_t* __restrict__ moe_indices,
@@ -497,8 +497,8 @@ __global__ void moe_w2_m1_reduce_kernel(
     sub_out_f32[row] = sum;
 }
 
-// Zero-spill M_PASS=2 2x-software-pipelined 16-lane sub-warp (20.5KB SMEM -> 4 CTAs/SM = 2x occupancy!) w13+SwiGLU!
-// Preserves full 2x ld128_na prefetch pipeline while eliminating 28B/96B local spills & doubling SM occupancy!
+// Grouped W13: 16 lanes per row, 20 KiB of activation tiles and 5 KiB of scales.
+template <bool NATIVE_SHAPE>
 __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kernel(
     const __half* __restrict__ a_f16,           // [M, 5120]
     const DsMxfp4ExpertPtrs* __restrict__ experts,
@@ -509,12 +509,18 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
     int inter_dim,
     int k,
     float swiglu_limit) {
+    if constexpr (NATIVE_SHAPE) {
+        k = 5120;
+        inter_dim = 2304;
+    }
     int g_idx = blockIdx.y;
     int num_u = group_ws[0];
     if (g_idx >= num_u) return;
     int count = group_ws[1 + MAX_MOE_GROUPS + g_idx];
     if (count <= 0) return;
 
+    // On a partial tile, another subwarp can skip its row entirely.
+    const unsigned row_lanes = NATIVE_SHAPE ? 0xffffffffu : 0xffffu << (threadIdx.x & 16);
     int sub = threadIdx.x >> 4;   // 0..15 (16 rows/block)
     int slane = threadIdx.x & 15; // 0..15 (16 lanes = 256B coalesced, 160/16 = 10 exact iters!)
     int row = blockIdx.x * 16 + sub;
@@ -526,7 +532,8 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
 
     int k_blks = k >> 5;  // 160
     int k_half = k >> 1;  // 2560
-    int r_clamped = min(row, inter_dim - 1);
+    const bool valid = NATIVE_SHAPE || row < inter_dim;
+    const int r_clamped = valid ? row : inter_dim - 1;
 
     const uint4* w1r = reinterpret_cast<const uint4*>(ep.w1 + static_cast<size_t>(r_clamped) * k_half);
     const uint8_t* s1r = ep.w1_scale + static_cast<size_t>(r_clamped) * k_blks;
@@ -540,6 +547,33 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
     __shared__ int32_t s_tok[4];
     __shared__ int32_t s_sk[4];
     __shared__ float s_rw[4];
+
+    // One 160-byte scale row per 16-lane subwarp. Read the whole CTA's
+    // scale tile in contiguous 16-byte segments while filling s_a. Both
+    // halves of K and every subsequent token pass reuse these same bytes.
+    __shared__ __align__(16) uint8_t scales[2][16 * 160];
+    if (k_blks == 160) {
+        const int first = blockIdx.x * 16;
+        const int segments = NATIVE_SHAPE ? 160 : min(16, inter_dim - first) * 10;
+        if (threadIdx.x < segments) {
+            const int off = threadIdx.x * 16;
+            const int src = first * 160 + off;
+            const auto* gate = ep.w1_scale + src;
+            const auto* up = ep.w3_scale + src;
+            if (((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up)) & 15u) == 0) {
+                cp_async_16(scales[0] + off, gate);
+                cp_async_16(scales[1] + off, up);
+            } else {
+                // External descriptors need not align their byte scales.
+#pragma unroll 1
+                for (int j = 0; j < 16; ++j) {
+                    scales[0][off + j] = gate[j];
+                    scales[1][off + j] = up[j];
+                }
+            }
+        }
+        cp_async_commit();
+    }
 
     int k8 = k >> 3;
     int swz = (slane >> 1) & 3;
@@ -571,18 +605,19 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
                         s_a.m4[m][blk][q ^ ((blk >> 1) & 3)] = __ldg(am + i);
                     }
                 }
+                if (base_m == 0 && kh == 0) cp_async_wait<0>();
                 __syncthreads();
 
-                if (row < inter_dim) {
+                if (valid) {
                     int kb_base = kh * 80;
                     const uint4* w1h = w1r + kb_base;
                     const uint4* w3h = w3r + kb_base;
-                    const uint8_t* s1h = s1r + kb_base;
-                    const uint8_t* s3h = s3r + kb_base;
+                    const uint8_t* s1h = scales[0] + sub * 160 + kb_base;
+                    const uint8_t* s3h = scales[1] + sub * 160 + kb_base;
 #pragma unroll 1
                     for (int kb_loc = slane; kb_loc < 80; kb_loc += 16) {
                         uint4 v1 = ld128_na(w1h + kb_loc);
-                        float sc1 = ue8m0_to_f32(__ldcs(s1h + kb_loc));
+                        float sc1 = ue8m0_to_f32(s1h[kb_loc]);
                         __half2 h0 = __float2half2_rn(0.0f), h1 = __float2half2_rn(0.0f);
                         __half2 h2 = __float2half2_rn(0.0f), h3 = __float2half2_rn(0.0f);
                         uint32_t u[4] = {v1.x, v1.y, v1.z, v1.w};
@@ -615,7 +650,7 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
                         f = __half22float2(h3); ag3 = fmaf(f.x + f.y, sc1, ag3);
 
                         uint4 v3 = ld128_na(w3h + kb_loc);
-                        float sc3 = ue8m0_to_f32(__ldcs(s3h + kb_loc));
+                        float sc3 = ue8m0_to_f32(s3h[kb_loc]);
                         h0 = __float2half2_rn(0.0f); h1 = __float2half2_rn(0.0f);
                         h2 = __float2half2_rn(0.0f); h3 = __float2half2_rn(0.0f);
                         u[0] = v3.x; u[1] = v3.y; u[2] = v3.z; u[3] = v3.w;
@@ -650,10 +685,10 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
                 if (kh == 0) __syncthreads();
             }
 
-            if (row < inter_dim) {
+            if (valid) {
                 auto emit4 = [&](int m, float gv, float uv) {
-                    gv = subwarp_reduce_sum<16>(gv);
-                    uv = subwarp_reduce_sum<16>(uv);
+                    gv = subwarp_reduce_sum<16>(gv, row_lanes);
+                    uv = subwarp_reduce_sum<16>(uv, row_lanes);
                     if (slane == 0) {
                         if (swiglu_limit > 0.0f) {
                             gv = fminf(gv, swiglu_limit);
@@ -689,9 +724,10 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
                 s_a.m2[m][blk][q ^ ((blk >> 1) & 3)] = __ldg(am + i);
             }
         }
+        if (k_blks == 160 && base_m == 0) cp_async_wait<0>();
         __syncthreads();
 
-        if (row < inter_dim) {
+        if (valid) {
             if (m_cnt == 1) {
                 float ag = 0.0f, au = 0.0f;
                 auto accum_kb1 = [&](int kb, uint4 v1, uint4 v3, uint8_t sb1, uint8_t sb3) {
@@ -721,21 +757,16 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
                 if (k_blks == 160) {
                     int kb = slane;
                     uint4 v1_cur = ld128_na(w1r + kb), v3_cur = ld128_na(w3r + kb);
-                    uint8_t s1_cur = __ldcs(s1r + kb), s3_cur = __ldcs(s3r + kb);
 #pragma unroll 2
                     for (int it = 0; it < 10; ++it) {
                         uint4 v1_nxt = v1_cur, v3_nxt = v3_cur;
-                        uint8_t s1_nxt = s1_cur, s3_nxt = s3_cur;
                         int kb_nxt = kb + 16;
                         if (it + 1 < 10) {
                             v1_nxt = ld128_na(w1r + kb_nxt);
                             v3_nxt = ld128_na(w3r + kb_nxt);
-                            s1_nxt = __ldcs(s1r + kb_nxt);
-                            s3_nxt = __ldcs(s3r + kb_nxt);
                         }
-                        accum_kb1(kb, v1_cur, v3_cur, s1_cur, s3_cur);
+                        accum_kb1(kb, v1_cur, v3_cur, scales[0][sub * 160 + kb], scales[1][sub * 160 + kb]);
                         v1_cur = v1_nxt; v3_cur = v3_nxt;
-                        s1_cur = s1_nxt; s3_cur = s3_nxt;
                         kb = kb_nxt;
                     }
                 } else {
@@ -743,8 +774,8 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
                         accum_kb1(kb, ld128_na(w1r + kb), ld128_na(w3r + kb), __ldcs(s1r + kb), __ldcs(s3r + kb));
                     }
                 }
-                ag = subwarp_reduce_sum<16>(ag);
-                au = subwarp_reduce_sum<16>(au);
+                ag = subwarp_reduce_sum<16>(ag, row_lanes);
+                au = subwarp_reduce_sum<16>(au, row_lanes);
                 if (slane == 0) {
                     float rw = s_rw[0];
                     if (swiglu_limit > 0.0f) {
@@ -789,21 +820,16 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
                 if (k_blks == 160) {
                     int kb = slane;
                     uint4 v1_cur = ld128_na(w1r + kb), v3_cur = ld128_na(w3r + kb);
-                    uint8_t s1_cur = __ldcs(s1r + kb), s3_cur = __ldcs(s3r + kb);
 #pragma unroll 1
                     for (int it = 0; it < 10; ++it) {
                         uint4 v1_nxt = v1_cur, v3_nxt = v3_cur;
-                        uint8_t s1_nxt = s1_cur, s3_nxt = s3_cur;
                         int kb_nxt = kb + 16;
                         if (it + 1 < 10) {
                             v1_nxt = ld128_na(w1r + kb_nxt);
                             v3_nxt = ld128_na(w3r + kb_nxt);
-                            s1_nxt = __ldcs(s1r + kb_nxt);
-                            s3_nxt = __ldcs(s3r + kb_nxt);
                         }
-                        accum_kb2(kb, v1_cur, v3_cur, s1_cur, s3_cur);
+                        accum_kb2(kb, v1_cur, v3_cur, scales[0][sub * 160 + kb], scales[1][sub * 160 + kb]);
                         v1_cur = v1_nxt; v3_cur = v3_nxt;
-                        s1_cur = s1_nxt; s3_cur = s3_nxt;
                         kb = kb_nxt;
                     }
                 } else {
@@ -811,8 +837,8 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
                         accum_kb2(kb, ld128_na(w1r + kb), ld128_na(w3r + kb), __ldcs(s1r + kb), __ldcs(s3r + kb));
                     }
                 }
-                ag0 = subwarp_reduce_sum<16>(ag0); au0 = subwarp_reduce_sum<16>(au0);
-                ag1 = subwarp_reduce_sum<16>(ag1); au1 = subwarp_reduce_sum<16>(au1);
+                ag0 = subwarp_reduce_sum<16>(ag0, row_lanes); au0 = subwarp_reduce_sum<16>(au0, row_lanes);
+                ag1 = subwarp_reduce_sum<16>(ag1, row_lanes); au1 = subwarp_reduce_sum<16>(au1, row_lanes);
                 if (slane == 0) {
                     auto emit = [&](int m, float g, float u) {
                         if (swiglu_limit > 0.0f) {
@@ -835,7 +861,7 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
 // Zero-spill M_PASS=2 2x-pipelined 2-row 8-lane sub-warp LDS.128 + L1::no_allocate + SM103a fp4x8 w2!
 // DIRECT_PARTIALS=true writes directly to moe_w2_partial_f32[(tok*topk + sk)*hidden_dim + r]:
 // ZERO atomicAdd contention, ZERO cudaMemsetAsync, 100% bit-exact deterministic across B=1..16!
-template <bool DIRECT_PARTIALS>
+template <bool DIRECT_PARTIALS, bool NATIVE_SHAPE = false>
 __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
     const __half* __restrict__ act_f16,         // [M, topk, inter_dim]
     const DsMxfp4ExpertPtrs* __restrict__ experts,
@@ -844,12 +870,18 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
     int topk,
     int hidden_dim,
     int inter_dim) {
+    if constexpr (NATIVE_SHAPE) {
+        hidden_dim = 5120;
+        inter_dim = 2304;
+    }
     int g_idx = blockIdx.y;
     int num_u = group_ws[0];
     if (g_idx >= num_u) return;
     int count = group_ws[1 + MAX_MOE_GROUPS + g_idx];
     if (count <= 0) return;
 
+    // A partial last tile may end between the two rows of a subwarp.
+    const unsigned row_lanes = NATIVE_SHAPE ? 0xffffffffu : 0xffu << (threadIdx.x & 24);
     int sub = threadIdx.x >> 3;   // 0..31 (32 subwarps x 2 rows = 64 rows/block!)
     int slane = threadIdx.x & 7;  // 0..7 (8 lanes = 128B full cache line, 72/8 = 9 exact iters!)
     int r0 = blockIdx.x * 64 + sub * 2;
@@ -862,16 +894,36 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
 
     int k_blks = inter_dim >> 5; // 72
     int k_half = inter_dim >> 1; // 1152
-    int r0c = min(r0, hidden_dim - 1);
-    int r1c = min(r1, hidden_dim - 1);
+    const bool valid0 = NATIVE_SHAPE || r0 < hidden_dim;
+    const bool valid1 = NATIVE_SHAPE || r1 < hidden_dim;
+    const int r0c = valid0 ? r0 : hidden_dim - 1;
 
     const uint4* wr0 = reinterpret_cast<const uint4*>(ep.w2 + static_cast<size_t>(r0c) * k_half);
     const uint8_t* sr0 = ep.w2_scale + static_cast<size_t>(r0c) * k_blks;
-    const int w_step = (r1 < hidden_dim) ? (k_half >> 4) : 0;
-    const int s_step = (r1 < hidden_dim) ? k_blks : 0;
+    const int w_step = valid1 ? (k_half >> 4) : 0;
+    const int s_step = valid1 ? k_blks : 0;
 
     __shared__ uint4 s_a[4][72][4]; // 18,432 B -> 4 CTAs/SM & 100% 0-bank-conflict XOR LDS.128!
     __shared__ int32_t s_dst_row[4];
+
+    // A native tile has 64 rows of 72 UE8M0 scales. Neighbouring
+    // 8-lane groups consume small, disjoint pieces of each sector.
+    // Stage the tile once, in 288 contiguous 16-byte segments.
+    __shared__ __align__(16) uint8_t scales[64 * 72];
+    if (k_blks == 72) {
+        const int first = blockIdx.x * 64;
+        const auto* src = ep.w2_scale + static_cast<size_t>(first) * 72;
+        if ((NATIVE_SHAPE || first + 64 <= hidden_dim) && (reinterpret_cast<uintptr_t>(src) & 15u) == 0) {
+            const int off = threadIdx.x * 16;
+            cp_async_16(scales + off, src + off);
+            if (threadIdx.x < 32) cp_async_16(scales + 4096 + off, src + 4096 + off);
+        } else {
+            // Partial rows and unaligned descriptors need byte-safe access.
+            const int bytes = min(64, hidden_dim - first) * 72;
+            for (int j = threadIdx.x; j < bytes; j += blockDim.x) scales[j] = src[j];
+        }
+        cp_async_commit();
+    }
 
     int k8 = inter_dim >> 3;
     int swz = (slane >> 1) & 3;
@@ -895,21 +947,22 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
                 s_a[m][blk][q ^ ((blk >> 1) & 3)] = __ldg(am + i);
             }
         }
+        if (k_blks == 72 && base_m == 0) cp_async_wait<0>();
         __syncthreads();
 
-        if (r0 < hidden_dim) {
+        if (valid0) {
             if (m_cnt >= 3) {
-                int n_rows = (r1 < hidden_dim) ? 2 : 1;
+                int n_rows = (valid1) ? 2 : 1;
 #pragma unroll 1
                 for (int ri = 0; ri < n_rows; ++ri) {
                     const uint4* wr = wr0 + ri * w_step;
-                    const uint8_t* sr = sr0 + ri * s_step;
+                    const uint8_t* sr = scales + (sub * 2 + ri) * 72;
                     int r_out = r0 + ri;
                     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 #pragma unroll 1
                     for (int kb = slane; kb < 72; kb += 8) {
                         uint4 wv = ld128_na(wr + kb);
-                        float sc = ue8m0_to_f32(__ldcs(sr + kb));
+                        float sc = ue8m0_to_f32(sr[kb]);
                         __half2 h0 = __float2half2_rn(0.0f), h1 = __float2half2_rn(0.0f);
                         __half2 h2 = __float2half2_rn(0.0f), h3 = __float2half2_rn(0.0f);
                         uint32_t u[4] = {wv.x, wv.y, wv.z, wv.w};
@@ -942,7 +995,7 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
                         d = __half22float2(h3); a3 = fmaf(d.x + d.y, sc, a3);
                     }
                     auto store_m = [&](int m, float v) {
-                        v = subwarp_reduce_sum<8>(v);
+                        v = subwarp_reduce_sum<8>(v, row_lanes);
                         if (slane == 0) {
                             size_t base = static_cast<size_t>(s_dst_row[m]) * hidden_dim;
                             if constexpr (DIRECT_PARTIALS) out_f32[base + r_out] = v;
@@ -983,21 +1036,17 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
                 if (k_blks == 72) {
                     int kb = slane;
                     uint4 wv0_cur = ld128_na(wr0 + kb), wv1_cur = ld128_na(wr0 + w_step + kb);
-                    uint8_t s0_cur = __ldcs(sr0 + kb), s1_cur = __ldcs(sr0 + s_step + kb);
 #pragma unroll 1
                     for (int it = 0; it < 9; ++it) {
                         uint4 wv0_nxt = wv0_cur, wv1_nxt = wv1_cur;
-                        uint8_t s0_nxt = s0_cur, s1_nxt = s1_cur;
                         int kb_nxt = kb + 8;
                         if (it + 1 < 9) {
                             wv0_nxt = ld128_na(wr0 + kb_nxt);
                             wv1_nxt = ld128_na(wr0 + w_step + kb_nxt);
-                            s0_nxt = __ldcs(sr0 + kb_nxt);
-                            s1_nxt = __ldcs(sr0 + s_step + kb_nxt);
                         }
-                        accum_kb1(kb, wv0_cur, wv1_cur, s0_cur, s1_cur);
+                        accum_kb1(kb, wv0_cur, wv1_cur, scales[sub * 144 + kb],
+                                  scales[sub * 144 + s_step + kb]);
                         wv0_cur = wv0_nxt; wv1_cur = wv1_nxt;
-                        s0_cur = s0_nxt; s1_cur = s1_nxt;
                         kb = kb_nxt;
                     }
                 } else {
@@ -1005,16 +1054,16 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
                         accum_kb1(kb, ld128_na(wr0 + kb), ld128_na(wr0 + w_step + kb), __ldcs(sr0 + kb), __ldcs(sr0 + s_step + kb));
                     }
                 }
-                a0 = subwarp_reduce_sum<8>(a0);
-                a1 = subwarp_reduce_sum<8>(a1);
+                a0 = subwarp_reduce_sum<8>(a0, row_lanes);
+                a1 = subwarp_reduce_sum<8>(a1, row_lanes);
                 if (slane == 0) {
                     size_t base = static_cast<size_t>(s_dst_row[0]) * hidden_dim;
                     if constexpr (DIRECT_PARTIALS) {
                         out_f32[base + r0] = a0;
-                        if (r1 < hidden_dim) out_f32[base + r1] = a1;
+                        if (valid1) out_f32[base + r1] = a1;
                     } else {
                         atomicAdd(out_f32 + base + r0, a0);
-                        if (r1 < hidden_dim) atomicAdd(out_f32 + base + r1, a1);
+                        if (valid1) atomicAdd(out_f32 + base + r1, a1);
                     }
                 }
             } else {
@@ -1053,21 +1102,17 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
                 if (k_blks == 72) {
                     int kb = slane;
                     uint4 wv0_cur = ld128_na(wr0 + kb), wv1_cur = ld128_na(wr0 + w_step + kb);
-                    uint8_t s0_cur = __ldcs(sr0 + kb), s1_cur = __ldcs(sr0 + s_step + kb);
 #pragma unroll 1
                     for (int it = 0; it < 9; ++it) {
                         uint4 wv0_nxt = wv0_cur, wv1_nxt = wv1_cur;
-                        uint8_t s0_nxt = s0_cur, s1_nxt = s1_cur;
                         int kb_nxt = kb + 8;
                         if (it + 1 < 9) {
                             wv0_nxt = ld128_na(wr0 + kb_nxt);
                             wv1_nxt = ld128_na(wr0 + w_step + kb_nxt);
-                            s0_nxt = __ldcs(sr0 + kb_nxt);
-                            s1_nxt = __ldcs(sr0 + s_step + kb_nxt);
                         }
-                        accum_kb2(kb, wv0_cur, wv1_cur, s0_cur, s1_cur);
+                        accum_kb2(kb, wv0_cur, wv1_cur, scales[sub * 144 + kb],
+                                  scales[sub * 144 + s_step + kb]);
                         wv0_cur = wv0_nxt; wv1_cur = wv1_nxt;
-                        s0_cur = s0_nxt; s1_cur = s1_nxt;
                         kb = kb_nxt;
                     }
                 } else {
@@ -1075,22 +1120,22 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
                         accum_kb2(kb, ld128_na(wr0 + kb), ld128_na(wr0 + w_step + kb), __ldcs(sr0 + kb), __ldcs(sr0 + s_step + kb));
                     }
                 }
-                a00 = subwarp_reduce_sum<8>(a00); a01 = subwarp_reduce_sum<8>(a01);
-                a10 = subwarp_reduce_sum<8>(a10); a11 = subwarp_reduce_sum<8>(a11);
+                a00 = subwarp_reduce_sum<8>(a00, row_lanes); a01 = subwarp_reduce_sum<8>(a01, row_lanes);
+                a10 = subwarp_reduce_sum<8>(a10, row_lanes); a11 = subwarp_reduce_sum<8>(a11, row_lanes);
                 if (slane == 0) {
                     size_t b0 = static_cast<size_t>(s_dst_row[0]) * hidden_dim;
                     size_t b1 = static_cast<size_t>(s_dst_row[1]) * hidden_dim;
                     if constexpr (DIRECT_PARTIALS) {
                         out_f32[b0 + r0] = a00;
                         out_f32[b1 + r0] = a01;
-                        if (r1 < hidden_dim) {
+                        if (valid1) {
                             out_f32[b0 + r1] = a10;
                             out_f32[b1 + r1] = a11;
                         }
                     } else {
                         atomicAdd(out_f32 + b0 + r0, a00);
                         atomicAdd(out_f32 + b1 + r0, a01);
-                        if (r1 < hidden_dim) {
+                        if (valid1) {
                             atomicAdd(out_f32 + b0 + r1, a10);
                             atomicAdd(out_f32 + b1 + r1, a11);
                         }
@@ -5078,12 +5123,19 @@ int ds_moe_grouped_mxfp4_forward(
         // launches ALL CTAs of cold UVA experts in Wave 0 alongside HBM experts so Grace-C2C latency
         // finishes completely hidden behind HBM work (zero exposed UVA tail + 100% L2 s_a locality!).
         dim3 g1((inter_dim + 15) / 16, max_groups);
-        moe_grouped_w13_swiglu_bf_stream_kernel<<<g1, 256, 0, st>>>(
+        // Native rows fill every CTA, so the compiler can fold strides and
+        // omit tail branches. All other shapes keep their guarded row masks.
+        const bool native = hidden_dim == 5120 && inter_dim == 2304;
+        auto w13 = native ? moe_grouped_w13_swiglu_bf_stream_kernel<true>
+                          : moe_grouped_w13_swiglu_bf_stream_kernel<false>;
+        w13<<<g1, 256, 0, st>>>(
             a_f16, experts, moe_weights, group_ws, moe_act_f16, topk, inter_dim, hidden_dim, swiglu_limit);
         dim3 g2((hidden_dim + 63) / 64, max_groups);
         if (sub_out_f32 == nullptr && moe_w2_partial_f32 != nullptr && dst_add_bf16 == nullptr) {
             // Zero-atomic, zero-memset, 100% deterministic direct partial writes [M*topk, hidden_dim]!
-            moe_grouped_w2_bf_stream_kernel<true><<<g2, 256, 0, st>>>(
+            auto w2 = native ? moe_grouped_w2_bf_stream_kernel<true, true>
+                             : moe_grouped_w2_bf_stream_kernel<true, false>;
+            w2<<<g2, 256, 0, st>>>(
                 moe_act_f16, experts, group_ws, moe_w2_partial_f32, topk, hidden_dim, inter_dim);
         } else {
             if (dst_add_bf16 != nullptr) {
