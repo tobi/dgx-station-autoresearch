@@ -577,7 +577,6 @@ pub(crate) struct ServeStatsPanel {
     metrics: Arc<EngineMetrics>,
     started_at: Instant,
     is_tty: bool,
-    rust_log_set: bool,
     // Timestamped events retained up to 15 minutes for exact sliding windows
     events: VecDeque<ReqEvent>,
     // 60 one-second buckets for live sparkline histograms
@@ -599,8 +598,7 @@ impl ServeStatsPanel {
     const PANEL_HEIGHT: u16 = 14;
 
     pub(crate) fn new(metrics: Arc<EngineMetrics>) -> Self {
-        let rust_log_set = std::env::var_os("RUST_LOG").is_some();
-        let is_tty = io::stderr().is_terminal() && !rust_log_set;
+        let is_tty = io::stderr().is_terminal() && std::env::var_os("RUST_LOG").is_none();
         let terminal = if is_tty {
             let backend = CrosstermBackend::new(io::stderr());
             Terminal::with_options(
@@ -622,7 +620,6 @@ impl ServeStatsPanel {
             metrics,
             started_at: Instant::now(),
             is_tty,
-            rust_log_set,
             events: VecDeque::with_capacity(256),
             sec_buckets,
             all_reqs: 0,
@@ -737,9 +734,7 @@ impl ServeStatsPanel {
         }
 
         if !self.is_tty {
-            if !self.rust_log_set {
-                write_request_line(stats);
-            }
+            log_request_completed(stats);
             return;
         }
         self.redraw();
@@ -1317,8 +1312,8 @@ fn session_key(stats: &RequestStats) -> u64 {
     }
 }
 
-/// One completed-request line for the non-TTY (piped or logged) stderr path.
-fn write_request_line(stats: &RequestStats) {
+/// Structured completed-request log for the non-TTY / `RUST_LOG` path.
+fn log_request_completed(stats: &RequestStats) {
     let hit_pct = if stats.prompt_tokens > 0 {
         100.0 * count_f64(stats.cached_tokens) / count_f64(stats.prompt_tokens)
     } else {
@@ -1329,29 +1324,18 @@ fn write_request_line(stats: &RequestStats) {
     } else {
         0.0
     };
-    let _ = writeln!(
-        io::stderr(),
-        "  ✓ {} in={} cached={} ({:.0}%) out={} tps={:.1} lat={:.0}ms",
-        short_req_id(&stats.request_id),
-        stats.prompt_tokens,
-        stats.cached_tokens,
-        hit_pct,
-        stats.output_tokens,
-        tps,
-        stats.elapsed_ms,
+    tracing::info!(
+        request_id = %stats.request_id,
+        prompt_tokens = stats.prompt_tokens,
+        cached_tokens = stats.cached_tokens,
+        cache_hit_pct = format_args!("{hit_pct:.1}"),
+        output_tokens = stats.output_tokens,
+        tps = format_args!("{tps:.1}"),
+        elapsed_ms = format_args!("{:.1}", stats.elapsed_ms),
+        dspark_steps = stats.dspark_steps,
+        dspark_accepted = stats.dspark_accepted,
+        "request completed"
     );
-}
-
-fn short_req_id(id: &str) -> String {
-    let trimmed = id
-        .strip_prefix("resp_")
-        .or_else(|| id.strip_prefix("chatcmpl-"))
-        .unwrap_or(id);
-    if trimmed.len() <= 12 {
-        trimmed.to_string()
-    } else {
-        format!("{}…", &trimmed[..11])
-    }
 }
 
 /// Pure `State`/`Event`/`Effect`/`step` machine for `StreamPrinter`, formally verified
@@ -1853,7 +1837,6 @@ mod stats_panel_tests {
             metrics: Arc::new(EngineMetrics::default()),
             started_at: Instant::now(),
             is_tty: false,
-            rust_log_set: true,
             events: VecDeque::new(),
             sec_buckets: VecDeque::from([SecBucket::default()]),
             all_reqs: 0, all_in_tokens: 0, all_out_tokens: 0,

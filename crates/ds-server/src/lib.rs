@@ -139,11 +139,17 @@ pub(crate) fn error_response(
     param: Option<&'static str>,
     code: &'static str,
 ) -> HttpResponse {
+    let msg = message.into();
+    if status >= 500 {
+        tracing::error!(status, err_type, code, param = param.unwrap_or(""), message = %msg, "HTTP server error");
+    } else if status >= 400 {
+        tracing::warn!(status, err_type, code, param = param.unwrap_or(""), message = %msg, "HTTP client error");
+    }
     HttpResponse::json(
         status,
         &json!({
             "error": {
-                "message": message.into(),
+                "message": msg,
                 "type": err_type,
                 "param": param,
                 "code": code,
@@ -340,15 +346,19 @@ fn sub_generation(
         )
     })?;
     let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
+    let has_tools = tools_allowed && !req.tools.is_empty();
+    let n_images = admitted.images.len();
+    let req_id_log = admitted.request_id.clone();
+    let max_output_tokens = admitted.max_output_tokens;
     let gen_req = GenerationRequest {
         request_id: admitted.request_id,
         prompt_tokens: admitted.prompt_tokens,
-        max_output_tokens: admitted.max_output_tokens,
+        max_output_tokens,
         temperature: admitted.temperature,
         top_p: admitted.top_p,
         seed: req.seed,
         ignore_eos: req.ignore_eos.unwrap_or(false),
-        has_tools: tools_allowed && !req.tools.is_empty(),
+        has_tools,
         thinking_enabled: admitted.thinking_enabled,
         images: admitted.images,
         structured_output,
@@ -362,6 +372,17 @@ fn sub_generation(
             "engine_unavailable",
         )
     })?;
+    tracing::info!(
+        request_id = %req_id_log,
+        model = req.model.as_deref().unwrap_or("default"),
+        stream = req.stream.unwrap_or(false),
+        prompt_tokens = prompt_len,
+        max_output_tokens,
+        thinking = admitted.thinking_enabled,
+        has_tools,
+        n_images,
+        "request admitted"
+    );
     Ok((rx, prompt_len, admitted.thinking_enabled))
 }
 
@@ -1118,11 +1139,14 @@ pub(crate) async fn run_responses_sse_stream(mut writer: SseWriter, job: Respons
         rx,
     } = job;
 
+    let req_id_log = response_id.clone();
     let mut fsm = SseMachine::new(response_id, created_at, model, reasoning_cfg);
     if !perform_sse_effects(&mut writer, fsm.step(SseInput::EmitCreated)).await {
+        tracing::warn!(request_id = %req_id_log, "responses SSE client disconnected before response.created");
         return;
     }
     if !perform_sse_effects(&mut writer, fsm.step(SseInput::EmitInProgress)).await {
+        tracing::warn!(request_id = %req_id_log, "responses SSE client disconnected before response.in_progress");
         return;
     }
 
@@ -1143,7 +1167,20 @@ pub(crate) async fn run_responses_sse_stream(mut writer: SseWriter, job: Respons
     let drain_finished = drian_sse_events(&mut d, &mut fsm, &mut writer, &rx).await;
     drop(rx);
     if !drain_finished {
+        tracing::warn!(
+            request_id = %req_id_log,
+            output_tokens = d.output_tokens_seen,
+            "responses SSE client disconnected mid-stream; cancelling request"
+        );
         return;
+    }
+    if let Some(ref err) = d.final_error {
+        tracing::error!(
+            request_id = %req_id_log,
+            output_tokens = d.output_tokens_seen,
+            error = %err,
+            "responses SSE stream failed"
+        );
     }
 
     let _ = perform_sse_effects(

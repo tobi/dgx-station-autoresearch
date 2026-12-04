@@ -363,11 +363,14 @@ impl MonoioServerHandle {
     /// Gracefully stop accepting new connections, close idle keep-alive sockets, drain all
     /// active streaming requests, and join every Monoio worker thread.
     pub fn shutdown_and_join(mut self) {
+        let in_flight = self.in_flight.load(Ordering::Relaxed);
+        tracing::info!(in_flight, workers = self.workers, "HTTP server draining active connections");
         self.shutdown.store(true, Ordering::SeqCst);
         self.shutdown_tx.take(); // dropping sender wakes every worker's shutdown_rx.recv_async()!
         for j in self.joins.drain(..) {
             let _ = j.join();
         }
+        tracing::info!("HTTP server workers joined");
     }
 }
 

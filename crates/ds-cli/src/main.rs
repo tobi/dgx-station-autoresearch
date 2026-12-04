@@ -11,7 +11,7 @@ mod cache;
 mod nums;
 mod ui;
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -295,15 +295,28 @@ fn main() -> Result<()> {
     }
 }
 
-/// Install the `tracing` subscriber when `RUST_LOG` asks for logs.
+/// Install the `tracing` subscriber when `RUST_LOG` is set or when stderr is not a TTY
+/// (e.g. systemd/journald or redirected logs, where the interactive TUI panels are disabled).
 ///
-/// The startup UI and the live stats panel own stderr otherwise, so logging stays off by default.
+/// Writes to stderr with ANSI disabled on non-TTY so journald/log files stay clean and stdout
+/// stays reserved for CLI output.
 fn init_tracing() {
-    if std::env::var("RUST_LOG").is_ok() {
-        tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .init();
+    let rust_log_set = std::env::var_os("RUST_LOG").is_some();
+    let is_tty = io::stderr().is_terminal();
+    if !rust_log_set && is_tty {
+        return;
     }
+    let filter = if rust_log_set {
+        tracing_subscriber::EnvFilter::from_default_env()
+    } else {
+        tracing_subscriber::EnvFilter::new("info")
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .with_ansi(is_tty)
+        .with_target(true)
+        .try_init();
 }
 
 /// `ds serve`: destructure the parsedy payload and hand it to the server entry point.
@@ -1089,12 +1102,33 @@ fn cmd_serve(
     )?;
     let pid_guard = PidFileGuard::write(host, server.bound.port());
     print_serve_banner(&server, mode, max_num_seqs);
+    tracing::info!(
+        pid = std::process::id(),
+        addr = %server.bound,
+        engine = engine_arg_str(engine_arg),
+        max_num_seqs,
+        "ds serve ready"
+    );
 
     #[cfg(unix)]
     unix_signals::install_serve_handlers();
 
     let mut stats_panel = ServeStatsPanel::new(Arc::clone(&server.metrics));
     serve_stats_loop(&server.stats_rx, &mut stats_panel);
+    #[cfg(unix)]
+    if unix_signals::RELOAD.load(Ordering::SeqCst) {
+        tracing::info!(
+            pid = std::process::id(),
+            port = server.bound.port(),
+            "SIGHUP received; draining active streams for in-place reload"
+        );
+    } else {
+        tracing::info!(
+            pid = std::process::id(),
+            port = server.bound.port(),
+            "shutdown signal received; draining active streams"
+        );
+    }
     server.server.shutdown_and_join();
     drop(stats_panel);
     drop(pid_guard);
@@ -1103,6 +1137,7 @@ fn cmd_serve(
     if unix_signals::RELOAD.load(Ordering::SeqCst) {
         return re_exec_serve(host, server.bound.port(), engine_arg, max_num_seqs);
     }
+    tracing::info!(pid = std::process::id(), "ds serve stopped cleanly");
     Ok(())
 }
 
@@ -1293,15 +1328,25 @@ fn re_exec_serve(host: &str, port: u16, engine_arg: EngineArg, max_num_seqs: usi
     if unix_signals::RELOAD.load(Ordering::SeqCst) {
         use std::os::unix::process::CommandExt;
         let exe = resolve_fresh_exe_path();
-        let _ = writeln!(
-            io::stderr(),
-            "\nReloading ds serve in-place ({} serve --host {} --port {} --engine {} --max-num-seqs {})...",
-            exe.display(),
+        tracing::info!(
+            exe = %exe.display(),
             host,
             port,
-            engine_arg_str(engine_arg),
-            max_num_seqs
+            engine = engine_arg_str(engine_arg),
+            max_num_seqs,
+            "re-execing ds serve in place"
         );
+        if io::stderr().is_terminal() {
+            let _ = writeln!(
+                io::stderr(),
+                "\nReloading ds serve in-place ({} serve --host {} --port {} --engine {} --max-num-seqs {})...",
+                exe.display(),
+                host,
+                port,
+                engine_arg_str(engine_arg),
+                max_num_seqs
+            );
+        }
         let mut cmd = std::process::Command::new(&exe);
         cmd.args([
             "serve",

@@ -836,11 +836,23 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
     match outcome {
         ChatDrainOutcome::Finished => {}
         ChatDrainOutcome::Failed => {
+            tracing::error!(
+                request_id = %target.completion_id,
+                output_tokens = d.completion_tokens,
+                "chat SSE stream failed"
+            );
             // The `error` frame and `[DONE]` are already written; only the socket closes here.
             writer.finish().await;
             return;
         }
-        ChatDrainOutcome::ClientDisconnected => return,
+        ChatDrainOutcome::ClientDisconnected => {
+            tracing::warn!(
+                request_id = %target.completion_id,
+                output_tokens = d.completion_tokens,
+                "chat SSE client disconnected mid-stream; cancelling request"
+            );
+            return;
+        }
     }
 
     if !write_chat_chunk(
