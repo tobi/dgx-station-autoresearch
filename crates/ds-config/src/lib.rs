@@ -483,6 +483,25 @@ fn validate_model_symlink(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn checkpoint_tree_stays_out_of_git() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !root.join(".git").exists() {
+            return; // Source archives have no index.
+        }
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .expect("git required in checkout");
+            assert!(out.status.success(), "git {args:?} failed");
+            out.stdout
+        };
+        git(&["check-ignore", "--no-index", "models/"]);
+        assert!(git(&["ls-files", "--", "models"]).is_empty());
+    }
+
     /// Removes a temporary model-directory tree on scope exit, even when an assertion panics.
     struct Cleanup(PathBuf);
 
