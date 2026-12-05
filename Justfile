@@ -10,6 +10,10 @@ install:
 verify-specs:
     ./scripts/verify_specs.sh
 
+# Run GB300 SM103 compute-sanitizer (memcheck, synccheck, racecheck, initcheck) over ds-cuda tests (<=300s).
+verify-cuda:
+    ./scripts/run_test_cycle.sh --command scripts/verify_cuda_sanitizer.sh
+
 # Run Rust trace-conformance tests (`everystate conform`) across all 15 TLA+ modules.
 test-conform:
     cargo test --release -p ds-frontend everystate_conform_ -- --nocapture

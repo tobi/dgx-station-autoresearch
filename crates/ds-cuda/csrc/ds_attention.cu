@@ -852,7 +852,8 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2));
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4));
 
-            float old_m = s_max[sh];
+            float old_m = ((tid & 7) == 0) ? s_max[sh] : 0.0f;
+            old_m = __shfl_sync(0xFFFFFFFFu, old_m, lane & ~7);
             float new_m = fmaxf(old_m, tmax);
             float sp_prev = (old_m > -1e29f) ? expf(old_m - new_m) : 0.0f;
             float p0 = (idx0 >= 0) ? expf(sc0 - new_m) : 0.0f;
@@ -1494,7 +1495,8 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2));
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4));
 
-            float old_m = s_max[sh];
+            float old_m = ((tid & 7) == 0) ? s_max[sh] : 0.0f;
+            old_m = __shfl_sync(0xFFFFFFFFu, old_m, lane & ~7);
             float new_m = fmaxf(old_m, tmax);
             float sp_prev = (old_m > -1e29f) ? expf(old_m - new_m) : 0.0f;
             float p0_v = v0 ? expf(sc0 - new_m) : 0.0f;
@@ -1979,7 +1981,8 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2));
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4));
 
-            float old_m = sm.s_max[wg][sh];
+            float old_m = ((tid & 7) == 0) ? sm.s_max[wg][sh] : 0.0f;
+            old_m = __shfl_sync(0xFFFFFFFFu, old_m, lane & ~7);
             float new_m = fmaxf(old_m, tmax);
             float sp_prev = (old_m > -1e29f) ? expf(old_m - new_m) : 0.0f;
             float p0 = (idx0 >= 0) ? expf(sc0 - new_m) : 0.0f;
@@ -2269,7 +2272,8 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_causal_window_4h_kernel(
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2));
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4));
 
-            float old_m = sm.s_max[wg][sh];
+            float old_m = ((tid & 7) == 0) ? sm.s_max[wg][sh] : 0.0f;
+            old_m = __shfl_sync(0xFFFFFFFFu, old_m, lane & ~7);
             float new_m = fmaxf(old_m, tmax);
             float sp_prev = (old_m > -1e29f) ? expf(old_m - new_m) : 0.0f;
             float p0_v = v0 ? expf(sc0 - new_m) : 0.0f;
@@ -2761,7 +2765,8 @@ sparse_mla_tc_fused_kernel(
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2));
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4));
 
-            float old_m = sm.s_max[wg][sh];
+            float old_m = ((tid & 7) == 0) ? sm.s_max[wg][sh] : 0.0f;
+            old_m = __shfl_sync(0xFFFFFFFFu, old_m, lane & ~7);
             float new_m = fmaxf(old_m, tmax);
             float sp_prev = (old_m > -1e29f) ? __expf(old_m - new_m) : 0.0f;
             float p0 = (idx0 >= 0) ? __expf(sc0 - new_m) : 0.0f;
@@ -3101,7 +3106,8 @@ sparse_mla_tc_fused_kv32_kernel(
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2));
             tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4));
 
-            float old_m = sm.s_max[wg][sh];
+            float old_m = (c2 == 0) ? sm.s_max[wg][sh] : 0.0f;
+            old_m = __shfl_sync(0xFFFFFFFFu, old_m, lane & ~7);
             float new_m = fmaxf(old_m, tmax);
             float sp_prev = (old_m > -1e29f) ? __expf(old_m - new_m) : 0.0f;
             float p0 = (sc0 > -1e29f) ? __expf(sc0 - new_m) : 0.0f;
