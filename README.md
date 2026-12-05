@@ -67,8 +67,8 @@ Its crates and binaries retain the `ds-*` / `ds` names; the repository rename
 does not imply other model providers have been implemented.
 
 The workspace includes checkpoint loading, CPU Engram lookup, SM103 kernels,
-an inference engine, a CLI, and an OpenAI Responses API server. Production serving
-and performance targets are documented in [AGENTS.md](AGENTS.md); targets are not
+an inference engine, a CLI, and an OpenAI Responses API server. Optimization goals
+and safety constraints are in [AGENTS.md](AGENTS.md); goals are not
 a claim that every path has been validated. See [results/](results/) for recorded
 experiments, including their mode and limitations.
 
