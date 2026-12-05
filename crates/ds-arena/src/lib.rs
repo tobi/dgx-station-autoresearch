@@ -16,6 +16,55 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Types for which the all-zero byte pattern is a valid value.
+///
+/// Sealed: implemented only for the primitive integer and float types and arrays of
+/// those. References and `NonZero*` types are intentionally not implemented.
+///
+/// # Safety
+///
+/// Implementors must be valid when every byte is zero.
+///
+/// ```
+/// let arena = ds_arena::BumpArena::new(4096);
+/// let s = arena.alloc_slice_zeroed::<[u32; 2]>(3).unwrap();
+/// assert!(s.iter().all(|a| *a == [0, 0]));
+/// ```
+///
+/// ```compile_fail
+/// let arena = ds_arena::BumpArena::new(4096);
+/// let _ = arena.alloc_slice_zeroed::<&u8>(1);
+/// ```
+///
+/// ```compile_fail
+/// let arena = ds_arena::BumpArena::new(4096);
+/// let _ = arena.alloc_slice_zeroed::<std::num::NonZeroU32>(1);
+/// ```
+///
+/// ```compile_fail
+/// let arena = ds_arena::BumpArena::new(4096);
+/// let _ = arena.alloc_slice_zeroed::<[&u8; 2]>(1);
+/// ```
+pub unsafe trait Zeroable: Copy + sealed::Sealed {}
+
+macro_rules! impl_zeroable {
+    ($($t:ty),* $(,)?) => {$(
+        impl sealed::Sealed for $t {}
+        // SAFETY: all-zero bytes are a valid value of this primitive numeric type.
+        unsafe impl Zeroable for $t {}
+    )*};
+}
+
+impl_zeroable!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
+
+impl<T: Zeroable, const N: usize> sealed::Sealed for [T; N] {}
+// SAFETY: an array of values each valid when zeroed is valid when zeroed.
+unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
+
 /// Minimum alignment for slab backing storage (Grace Neoverse-V2 cache line / 64 KiB page friendly).
 pub const SLAB_ALIGN: usize = 64 * 1024;
 
@@ -187,7 +236,7 @@ impl BumpArena {
         reason = "a bump arena hand out disjoint arena-backed `&mut [T]` from `&self`; the arena is \
             single-owner and never aliases those regions"
     )]
-    pub fn alloc_slice_zeroed<T: Copy>(&self, len: usize) -> Result<&mut [T], AllocError> {
+    pub fn alloc_slice_zeroed<T: Zeroable>(&self, len: usize) -> Result<&mut [T], AllocError> {
         let layout = Layout::array::<T>(len).map_err(|_| AllocError)?;
         let raw = self.allocate_zeroed(layout)?;
         let ptr = raw.as_ptr().cast::<T>();
@@ -512,6 +561,23 @@ mod tests {
         }
         arena.reset();
         assert_eq!(arena.used_bytes(), 0);
+    }
+
+    #[test]
+    fn alloc_slice_zeroed_primitives_and_arrays() {
+        let mut arena = BumpArena::new(64 * 1024);
+        // Dirty the memory first so zeroing is observable.
+        let dirty = arena.alloc_slice_copy(&[0xFFu8; 256]).unwrap();
+        assert_eq!(dirty.len(), 256);
+        arena.reset();
+        let f = arena.alloc_slice_zeroed::<f64>(8).unwrap();
+        assert!(f.iter().all(|x| x.to_bits() == 0));
+        let a = arena.alloc_slice_zeroed::<[i16; 4]>(5).unwrap();
+        assert!(a.iter().all(|x| *x == [0; 4]));
+        let n = arena.alloc_slice_zeroed::<[[u64; 2]; 2]>(3).unwrap();
+        assert!(n.iter().all(|x| *x == [[0; 2]; 2]));
+        assert!(arena.alloc_slice_zeroed::<u32>(0).unwrap().is_empty());
+        assert!(arena.alloc_slice_zeroed::<u64>(usize::MAX).is_err());
     }
 
     #[test]
