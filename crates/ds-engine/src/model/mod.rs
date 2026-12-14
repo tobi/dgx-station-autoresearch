@@ -100,11 +100,11 @@ use ds_weights::SafetensorsStore;
 use half::bf16;
 use tracing::info;
 
-/// Global water-filling `HBM3e` routed-expert budget across all 40 hidden layers (`40 * 323 = 12,920`).
-/// Sized for GB300 (`249.5 GiB` `HBM3e`) with `DeepInfer` FP4/MXFP8 KV and Node-0 pinned CPU allocations,
-/// while preserving `128/128` HBM `DSpark-5` experts, `M=8192` prefill scratch (3x16 banks), and ~2 GiB headroom.
+/// Global water-filling `HBM3e` routed-expert budget across all 40 hidden layers (`40 * 318 = 12,720`).
+/// Sized for GB300 (`249.5 GiB` `HBM3e`) so `128/128` HBM `DSpark-5` experts, `M=8192` prefill
+/// scratch, and all post-boot CUDA Graphs fit with comfortable headroom even under Node-1 page cache.
 pub(crate) const HBM_HOT_EXPERTS_TARGET: usize =
-    ds41::NUM_HIDDEN_LAYERS * ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(7);
+    ds41::NUM_HIDDEN_LAYERS * ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(12);
 
 /// Hard SM103 kernel batch bound (`ARGMAX_MAX_M = 64` in `ds_moe.cu` and 64-entry
 /// shared-memory grouping tables in `ds_moe.cu` / `ds_megakernel.cu` / `ds_cublaslt.cu`).
@@ -3116,11 +3116,11 @@ impl Gb300ModelRunner {
         store.advise_engram_random();
         // Global-optimal water-filling per-layer HBM expert budget from `hot-experts-v1.bin`:
         // ranks all 40*384 experts globally by observed hit count and pins the top `HBM_HOT_EXPERTS_TARGET`
-        // (12,920 = 40x323, clamped to [256, 384] per layer -> mathematically minimizes total cold
+        // (12,720 = 40x318, clamped to [256, 384] per layer -> mathematically minimizes total cold
         // Grace-C2C expert misses across all 40 layers, 100% lossless!).
         let total_hbm_budget: usize = HBM_HOT_EXPERTS_TARGET;
         let seed_cache = load_hot_expert_cache(ds41::NUM_HIDDEN_LAYERS, ds41::N_ROUTED_EXPERTS);
-        let mut per_layer_hot = [ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(7);
+        let mut per_layer_hot = [ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(12);
             ds41::NUM_HIDDEN_LAYERS];
         if let Some(ref counts) = seed_cache {
             const MIN_HOT: usize = 256;
