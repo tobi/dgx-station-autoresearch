@@ -4507,16 +4507,32 @@ impl Gb300ModelRunner {
             }
             after_hists.push(seq_after);
         }
+        let any_stochastic_reject = items
+            .iter()
+            .enumerate()
+            .any(|(s_idx, it)| it.temperature > 1e-4 && verify_lens[s_idx] > 1);
         let mut step_rng = items.first().map_or(0u64, |it| it.rng_state);
-        let target_preds = self.forward_real_step(
-            &verify_tids,
-            &verify_pos,
-            &verify_slots,
-            &hists,
-            &row_temps,
-            &row_top_ps,
-            &mut step_rng,
-        )?;
+        let target_preds = if any_stochastic_reject {
+            self.forward_real_step_full_logits(
+                &verify_tids,
+                &verify_pos,
+                &verify_slots,
+                &hists,
+                &row_temps,
+                &row_top_ps,
+                &mut step_rng,
+            )?
+        } else {
+            self.forward_real_step(
+                &verify_tids,
+                &verify_pos,
+                &verify_slots,
+                &hists,
+                &row_temps,
+                &row_top_ps,
+                &mut step_rng,
+            )?
+        };
         let any_vlen1_stochastic = verify_lens
             .iter()
             .enumerate()
@@ -4528,10 +4544,6 @@ impl Gb300ModelRunner {
         }
 
         // Batch all stochastic rejection-sampling launches (for sequences with k_s >= 1) in ONE sync.
-        let any_stochastic_reject = items
-            .iter()
-            .enumerate()
-            .any(|(s_idx, it)| it.temperature > 1e-4 && verify_lens[s_idx] > 1);
         if any_stochastic_reject {
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let p = dsp.d_reject_params.as_mut_slice();

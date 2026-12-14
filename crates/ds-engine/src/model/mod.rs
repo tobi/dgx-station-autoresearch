@@ -3906,48 +3906,11 @@ impl Gb300ModelRunner {
             * WIN_KV_BYTES
             + 6 * COMP_STATE_RING * ds41::HEAD_DIM * 4;
         let prefix_bounce_u8 = Some(UvaPinnedBuf::<u8>::alloc(prefix_bounce_bytes)?);
-        let progressive_lm_head = if let Some(ref head) = head_weight {
-            let needed = ProgressiveLmHeadMxfp8::hbm_bytes(ds41::VOCAB_SIZE, ds41::HIDDEN_SIZE);
-            match device.mem_info() {
-                Ok((free_b, _)) if should_alloc_progressive_lm_head(free_b, needed) => {
-                    match ProgressiveLmHeadMxfp8::pack_from_bf16(
-                        head,
-                        ds41::VOCAB_SIZE,
-                        ds41::HIDDEN_SIZE,
-                        &stream,
-                    ) {
-                        Ok(prog) => {
-                            info!(
-                                mib = size_f64(needed) / (1024.0 * 1024.0),
-                                free_before_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0),
-                                max_m = PROGRESSIVE_LM_HEAD_MAX_M,
-                                "PROGRESSIVE_LM_HEAD_MXFP8_ENABLED"
-                            );
-                            Some(prog)
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                "PROGRESSIVE_LM_HEAD_MXFP8_SKIPPED (pack failed); falling back to full BF16 lm_head"
-                            );
-                            None
-                        }
-                    }
-                }
-                Ok((free_b, _)) => {
-                    info!(
-                        free_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0),
-                        needed_mib = size_f64(needed) / (1024.0 * 1024.0),
-                        reserve_gib = PROGRESSIVE_LM_HEAD_HBM_RESERVE_BYTES / (1024 * 1024 * 1024),
-                        "PROGRESSIVE_LM_HEAD_MXFP8_SKIPPED (preserving HBM safety reserve)"
-                    );
-                    None
-                }
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
+        // MXFP8 progressive lm_head stays disabled by default: on real DeepSeek-V4.1 weights,
+        // MXFP8's 3-bit mantissa Cauchy-Schwarz radius overflows `max_cands = 1024`, triggering
+        // Pass 3's single-CTA full-vocab scalar fallback (~790 ms vs ~215 us for cuBLASLt BF16).
+        // Keeping it off also preserves ~656 MiB of HBM3e headroom on GB300 Node 1.
+        let progressive_lm_head: Option<ProgressiveLmHeadMxfp8> = None;
         stream.sync()?;
 
         if let Ok((free_b, total_b)) = device.mem_info() {

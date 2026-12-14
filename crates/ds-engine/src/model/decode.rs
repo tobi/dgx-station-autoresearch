@@ -4,6 +4,15 @@ use super::{ensure, Gb300ModelRunner, Result, ds41, save_hot_expert_cache, idx_u
 use crate::nums::{addr_ptr, count_i32, dim_usize, dim_i16, id_usize};
 
 
+/// Controls whether a decode step must populate full-vocab `scratch.logits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogitRequirement {
+    /// Allow progressive `lm_head` when otherwise eligible (greedy, unmasked, `b <= 16`).
+    Auto,
+    /// Always materialize full-vocab `scratch.logits` (e.g. batched `DSpark` rejection sampling).
+    RequireFull,
+}
+
 impl Gb300ModelRunner {
     /// Zero-stall 2-phase async DMA hot-swap promotion (hardware Copy Engine, ZERO D2H, ZERO CPU memcpy,
     /// ZERO CUDA Graph recapture, ZERO H2D Copy-Engine head-of-line blocking, 100% bit-exact!).
@@ -545,6 +554,40 @@ impl Gb300ModelRunner {
         )
     }
 
+    /// Variant of [`Self::forward_real_step`] that guarantees full-vocab `scratch.logits` are
+    /// written (disabling progressive `lm_head` even when `temperatures` are all `0.0`), required
+    /// by batched `DSpark` stochastic rejection sampling.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors `forward_real_step` for callers that need full-vocab logits in `scratch.logits`"
+    )]
+    pub(super) fn forward_real_step_full_logits(
+        &mut self,
+        token_ids: &[u32],
+        pos_ids: &[i32],
+        seq_slots: &[i32],
+        engram_histories: &[[i64; 3]],
+        temperatures: &[f32],
+        top_ps: &[f32],
+        rng_state: &mut u64,
+    ) -> Result<Vec<u32>> {
+        let mut per_row = vec![0u64; token_ids.len()];
+        for r in &mut per_row {
+            *r = init_rng_state(None, rng_state);
+        }
+        self.forward_real_step_with_overlap_inner(
+            token_ids,
+            pos_ids,
+            seq_slots,
+            engram_histories,
+            temperatures,
+            top_ps,
+            &mut per_row,
+            LogitRequirement::RequireFull,
+            || {},
+        )
+    }
+
     /// Stages optional per-row `llguidance` allowed-token bitmasks for the upcoming decode batch.
     pub fn set_batch_logit_masks(&mut self, masks: &[Option<&[u32]>]) {
         let any = masks.iter().any(Option::is_some);
@@ -613,10 +656,6 @@ impl Gb300ModelRunner {
         clippy::too_many_arguments,
         reason = "the per-row decode step needs the row shape, positions, KV table, overlap hook and stream in one call site"
     )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
-    )]
     pub fn forward_real_step_with_overlap<F: FnOnce()>(
         &mut self,
         token_ids: &[u32],
@@ -626,6 +665,39 @@ impl Gb300ModelRunner {
         temperatures: &[f32],
         top_ps: &[f32],
         rng_states: &mut [u64],
+        post_step_hook: F,
+    ) -> Result<Vec<u32>> {
+        self.forward_real_step_with_overlap_inner(
+            token_ids,
+            pos_ids,
+            seq_slots,
+            engram_histories,
+            temperatures,
+            top_ps,
+            rng_states,
+            LogitRequirement::Auto,
+            post_step_hook,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the per-row decode step needs the row shape, positions, KV table, overlap hook and stream in one call site"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
+    fn forward_real_step_with_overlap_inner<F: FnOnce()>(
+        &mut self,
+        token_ids: &[u32],
+        pos_ids: &[i32],
+        seq_slots: &[i32],
+        engram_histories: &[[i64; 3]],
+        temperatures: &[f32],
+        top_ps: &[f32],
+        rng_states: &mut [u64],
+        logit_req: LogitRequirement,
         post_step_hook: F,
     ) -> Result<Vec<u32>> {
         ensure!(
@@ -699,7 +771,8 @@ impl Gb300ModelRunner {
         let mask_rows = self.logit_mask_rows;
         self.logit_mask_rows = 0;
         let is_greedy = temperatures.iter().all(|&t| t <= 1e-4);
-        let use_prog = self.progressive_lm_head.is_some()
+        let use_prog = logit_req == LogitRequirement::Auto
+            && self.progressive_lm_head.is_some()
             && is_progressive_lm_head_eligible(b, is_greedy, mask_rows > 0);
         let lm_head_mode = if use_prog {
             LmHeadMode::ProgressiveMxfp8Greedy
