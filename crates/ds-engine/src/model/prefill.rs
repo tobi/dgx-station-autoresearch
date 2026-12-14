@@ -4239,38 +4239,34 @@ impl Gb300ModelRunner {
     /// Returns `(emitted_tokens (1..=6), updated_engram_hist, n_accepted_drafts, [draft_us, verify_us, 0])`.    /// # Errors
     ///
     /// Propagates the devic, allocator, or shape error of the operation described above.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the B=1 decode needs the slot, the position, the current token, the Engram history and the sampling knobs in one call site"
-    )]    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
-    )]
     /// Exact `B = 1` `DSpark-5` decode step with non-greedy probabilistic draft and FP64-guarded
-    /// rejection sampling.
+    /// rejection sampling, or zero-GPU-cost CPU Prompt-Lookup / Suffix Drafting (PLD) on greedy
+    /// streams when `DsparkController` predicts higher `E[tokens] / step_us`.
     ///
     /// # Errors
     ///
-    /// Fails when `DSpark` is not loaded or the row exceeds the runner's token bounds, and
-    /// propagates the devic error of the decode launchers.
+    /// Fails when `DSpark` is not loaded (for a `DSpark` choice) or the row exceeds the runner's
+    /// token bounds, and propagates the devic error of the decode launchers.
     #[expect(
         clippy::too_many_lines,
-        reason = "one linear adaptive DSpark B=1 step (plain fallback, draft, verify, and controller feedback on one stream)"
+        reason = "one linear adaptive B=1 step (plain fallback, CPU PLD, GPU DSpark draft/verify, and controller feedback on one stream)"
     )]
     pub fn forward_real_dspark_decode_b1(
         &mut self,
-        seq_slot: i32,
-        pos: usize,
-        tok_cur: u32,
-        init_hist: [i64; 3],
-        max_emit: usize,
-        ignore_eos: bool,
-        temperature: f32,
-        top_p: f32,
-        rng_state: &mut u64,
+        item: &mut DsparkBatchItem,
+        dspark_sync: crate::dspark_control::DsparkAvailability,
     ) -> DsparkDecodeReturn {
+        let seq_slot = item.seq_slot;
+        let pos = item.pos;
+        let tok_cur = item.tok_cur;
+        let init_hist = item.init_hist;
+        let max_emit = item.max_emit;
+        let ignore_eos = item.ignore_eos;
+        let temperature = item.temperature;
+        let top_p = item.top_p;
         ensure!(pos > 0 && pos + 6 < self.scratch.max_seq_len);
         self.flush_async_prefill()?;
+        self.last_decode_drafter = super::LastDecodeDrafter::PlainOrDspark;
         let stochastic = temperature > 1e-4;
         let sampling_mode = if stochastic {
             crate::dspark_control::DsparkSamplingMode::Stochastic
@@ -4278,50 +4274,90 @@ impl Gb300ModelRunner {
             crate::dspark_control::DsparkSamplingMode::Greedy
         };
         let max_extra = max_emit.saturating_sub(1).min(5);
-        let chosen_k = self.dspark_controller.choose_b1_width(sampling_mode, max_extra);
+        let dspark_avail = if self.has_dspark()
+            && dspark_sync == crate::dspark_control::DsparkAvailability::Ready
+        {
+            crate::dspark_control::DsparkAvailability::Ready
+        } else {
+            crate::dspark_control::DsparkAvailability::Unavailable
+        };
+        let pld_hint = if stochastic {
+            None
+        } else {
+            item.pld_match.map(crate::suffix_draft::SuffixMatch::hint)
+        };
+        let choice = self.dspark_controller.choose_b1_strategy(
+            sampling_mode,
+            max_extra,
+            pld_hint,
+            dspark_avail,
+        );
         let pad_cid = self
             .engram_hasher
             .as_ref()
             .map_or(2, |h| h.pad_compressed_id());
 
-        // Adaptive plain-decode fallback (`k == 0`) when a low-acceptance stretch makes
+        // Adaptive plain-decode fallback (`Plain`) when a low-acceptance stretch makes
         // `B = 1` faster per committed token than drafting + verifying; Layer 39 still seeds
-        // DSpark KV on `aux_stream` (`overlap_dspark_seed` includes `b == 1`) so sync is kept!
-        if chosen_k == 0 {
-            let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, 1);
-            let t_plain = Instant::now();
-            let cid = self
-                .engram_hasher
-                .as_deref()
-                .map_or(pad_cid, |h| h.compress_id(tok_cur));
-            let after_hist = [init_hist[1], init_hist[2], cid];
-            let preds = self.forward_real_step(
-                &[tok_cur],
-                &[count_i32(pos)],
-                &[seq_slot],
-                &[init_hist],
-                &[temperature],
-                &[top_p],
-                rng_state,
-            )?;
-            let plain_us = total_u64(t_plain.elapsed().as_micros());
-            drop(flight);
-            self.dspark_controller.observe_plain_step(plain_us);
-            return Ok((vec![preds[0]], after_hist, 0, [0, plain_us, 0]));
-        }
+        // DSpark KV on `aux_stream` (`batch_size_overlaps_dspark_seed(1)`) so sync is kept!
+        let (chosen_k, pld_match_chosen) = match choice {
+            crate::dspark_control::B1DraftChoice::Plain => {
+                let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, 1);
+                let t_plain = Instant::now();
+                let cid = self
+                    .engram_hasher
+                    .as_deref()
+                    .map_or(pad_cid, |h| h.compress_id(tok_cur));
+                let after_hist = [init_hist[1], init_hist[2], cid];
+                let preds = self.forward_real_step(
+                    &[tok_cur],
+                    &[count_i32(pos)],
+                    &[seq_slot],
+                    &[init_hist],
+                    &[temperature],
+                    &[top_p],
+                    &mut item.rng_state,
+                )?;
+                let plain_us = total_u64(t_plain.elapsed().as_micros());
+                drop(flight);
+                self.dspark_controller.observe_plain_step(plain_us);
+                return Ok((vec![preds[0]], after_hist, 0, [0, plain_us, 0]));
+            }
+            crate::dspark_control::B1DraftChoice::Pld { k } => {
+                let m = item
+                    .pld_match
+                    .context("PLD strategy selected without suffix match")?;
+                self.last_decode_drafter = super::LastDecodeDrafter::CpuPld;
+                (k, Some(m))
+            }
+            crate::dspark_control::B1DraftChoice::Dspark { k } => (k, None),
+        };
 
         let vlen = chosen_k + 1;
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, vlen);
-        flight.set_subop(FlightSubop::DsparkDraft);
-        let t0 = Instant::now();
-        let draft = if stochastic {
-            self.dspark_draft_5_prob(seq_slot, count_i32(pos - 1), tok_cur, temperature, top_p, rng_state)?
+        let (draft, raw_confs, draft_us) = if let Some(m) = pld_match_chosen {
+            // Zero-GPU-cost CPU suffix draft (`draft_us = 0`)!
+            flight.set_subop(FlightSubop::DsparkVerify);
+            (m.draft, [0.0f32; 5], 0u64)
         } else {
-            self.dspark_draft_5(seq_slot, count_i32(pos - 1), tok_cur)?
+            flight.set_subop(FlightSubop::DsparkDraft);
+            let t0 = Instant::now();
+            let d = if stochastic {
+                self.dspark_draft_5_prob(
+                    seq_slot,
+                    count_i32(pos - 1),
+                    tok_cur,
+                    temperature,
+                    top_p,
+                    &mut item.rng_state,
+                )?
+            } else {
+                self.dspark_draft_5(seq_slot, count_i32(pos - 1), tok_cur)?
+            };
+            let rc = self.dspark_last_confidences();
+            flight.set_subop(FlightSubop::DsparkVerify);
+            (d, rc, total_u64(t0.elapsed().as_micros()))
         };
-        let raw_confs = self.dspark_last_confidences();
-        flight.set_subop(FlightSubop::DsparkVerify);
-        let draft_us = total_u64(t0.elapsed().as_micros());
         let t1 = Instant::now();
         let verify_tids = [tok_cur, draft[0], draft[1], draft[2], draft[3], draft[4]];
         let verify_pos = [
@@ -4355,7 +4391,7 @@ impl Gb300ModelRunner {
                 &hists,
                 temperature,
                 top_p,
-                rng_state,
+                &mut item.rng_state,
             )?;
             for (k, &tok) in raw_tokens[..raw_count].iter().enumerate() {
                 emitted.push(tok);
@@ -4379,39 +4415,47 @@ impl Gb300ModelRunner {
                 &hists[..vlen],
                 &zeros_t[..vlen],
                 &ones_p[..vlen],
-                rng_state,
+                &mut item.rng_state,
             )?;
-            for k in 0..vlen {
-                let pred = target_preds[k];
-                emitted.push(pred);
-                let is_eos = !ignore_eos && pred == ds41::EOS_TOKEN_ID;
-                if is_eos || emitted.len() >= max_emit {
-                    break;
-                }
-                if k < chosen_k && pred == draft[k] {
-                    n_accepted += 1;
-                } else {
-                    break;
-                }
-            }
+            let eos_policy = if ignore_eos {
+                crate::scheduler::EosPolicy::IgnoreEos
+            } else {
+                crate::scheduler::EosPolicy::StopOnEos
+            };
+            let (greedy_emitted, greedy_acc) = crate::scheduler::verify_greedy_draft_tokens(
+                &target_preds,
+                &draft[..chosen_k],
+                max_emit,
+                eos_policy,
+            );
+            emitted = greedy_emitted;
+            n_accepted = greedy_acc;
         }
         let verify_us = total_u64(t1.elapsed().as_micros());
-        self.dspark_controller.observe_dspark_step(
-            chosen_k,
-            n_accepted,
-            raw_confs,
-            draft_us.saturating_add(verify_us),
-        );
+        if let Some(m) = pld_match_chosen {
+            self.dspark_controller
+                .observe_pld_step(m.ngram_len, chosen_k, n_accepted, verify_us);
+        } else {
+            self.dspark_controller.observe_dspark_step(
+                chosen_k,
+                n_accepted,
+                raw_confs,
+                draft_us.saturating_add(verify_us),
+            );
+        }
         let consumed = emitted.len();
         // DSpark KV for all accepted positions already seeded on aux_stream behind Layer 39 lm_head!
         Ok((emitted, after_hists[consumed - 1], n_accepted, [draft_us, verify_us, 0]))
     }
 
-    /// Batched multi-stream confidence-scheduled dynamic varlen `DSpark` speculative decode for `B in 2..=8`:
-    ///   - Drafts up to 5 tokens + 5 exact acceptance probabilities (`mtp.2.confidence_head.proj.weight`) per stream.
-    ///   - Distributes total verify token budget (`B=2 -> 12`, `B=3 -> 15`, `B=4..=8 -> 16`, hitting warm
-    ///     `real_graphs[&12/15/16]` CUDA Graphs!) to the globally highest cumulative-confidence draft prefixes
-    ///     (matching `DeepInfer`'s `schedule_mtp_varlen.py`), unlocking `B=7..=8` and higher acceptance per verify token!
+    /// Batched multi-stream speculative decode for `B in 2..=8` competing zero-GPU-cost CPU PLD
+    /// (greedy batches) against confidence-scheduled dynamic varlen `DSpark`-5:
+    ///   - When all streams are greedy and CPU suffix matches beat batched `DSpark` on
+    ///     `E[tokens] / step_us`, skips GPU drafting completely (`draft_us = 0`) and verifies all
+    ///     `<= 16` tokens in one `forward_real_step` (overlapping `DSpark` KV seeding on `aux_stream`).
+    ///   - Otherwise drafts up to 5 tokens + 5 exact acceptance probabilities per stream via
+    ///     `dspark_draft_batch` and distributes total verify budget (`B=2 -> 12`, `B=3 -> 15`,
+    ///     `B=4..=8 -> 16`) by calibrated confidence.
     ///   - Preserves exact greedy (`T <= 1e-4`) and exact probabilistic rejection (`T > 1e-4`) per stream!
     ///
     /// # Errors
@@ -4423,6 +4467,7 @@ impl Gb300ModelRunner {
     pub fn forward_real_dspark_decode_batch(
         &mut self,
         items: &mut [DsparkBatchItem],
+        dspark_sync: crate::dspark_control::DsparkAvailability,
     ) -> DsparkBatchDecodeReturn {
         let nb = items.len();
         ensure!((2..=8).contains(&nb), "dspark batch size {nb} must be in 2..=8");
@@ -4433,10 +4478,9 @@ impl Gb300ModelRunner {
         };
         ensure!(total_budget <= self.scratch.max_batch);
         self.flush_async_prefill()?;
+        self.last_decode_drafter = super::LastDecodeDrafter::PlainOrDspark;
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, total_budget);
-        flight.set_subop(FlightSubop::DsparkDraft);
 
-        let t0 = Instant::now();
         let mut max_extra: Vec<usize> = Vec::with_capacity(nb);
         let vocab = ds41::VOCAB_SIZE;
         let k_prob_draft = ds41::DSPARK_BLOCK_SIZE; // 5 (fixed stride in 8x5 draft_logits_batch)
@@ -4446,14 +4490,62 @@ impl Gb300ModelRunner {
             let cap = room.min(it.max_emit.saturating_sub(1)).min(5);
             max_extra.push(cap);
         }
-        let (all_drafts, raw_confs) = self.dspark_draft_batch(items, &max_extra)?;
-        let cal_confs: Vec<[f32; 5]> = raw_confs
-            .iter()
-            .map(|&rc| self.dspark_controller.calibrate_confidences(rc))
-            .collect();
-        let draft_us = total_u64(t0.elapsed().as_micros());
 
-        let verify_lens = schedule_dspark_varlen_by_confidence(total_budget, &cal_confs, &max_extra);
+        let all_greedy = items.iter().all(|it| it.temperature <= 1e-4);
+        let batch_mode = if all_greedy {
+            crate::dspark_control::DsparkSamplingMode::Greedy
+        } else {
+            crate::dspark_control::DsparkSamplingMode::Stochastic
+        };
+        let dspark_avail = if self.has_dspark()
+            && dspark_sync == crate::dspark_control::DsparkAvailability::Ready
+        {
+            crate::dspark_control::DsparkAvailability::Ready
+        } else {
+            crate::dspark_control::DsparkAvailability::Unavailable
+        };
+        let pld_hints: Vec<Option<crate::dspark_control::PldMatchHint>> = if all_greedy {
+            items
+                .iter()
+                .map(|it| it.pld_match.map(crate::suffix_draft::SuffixMatch::hint))
+                .collect()
+        } else {
+            vec![None; nb]
+        };
+        let batch_choice = self.dspark_controller.choose_batch_strategy(
+            batch_mode,
+            dspark_avail,
+            &max_extra,
+            &pld_hints,
+            total_budget,
+        );
+
+        let (all_drafts, raw_confs, verify_lens, draft_us, used_pld) = match batch_choice {
+            crate::dspark_control::BatchDraftChoice::Pld { verify_lens } => {
+                self.last_decode_drafter = super::LastDecodeDrafter::CpuPld;
+                let drafts: Vec<[u32; 5]> = items
+                    .iter()
+                    .map(|it| it.pld_match.map_or([0u32; 5], |m| m.draft))
+                    .collect();
+                (drafts, vec![[0.0f32; 5]; nb], verify_lens, 0u64, true)
+            }
+            crate::dspark_control::BatchDraftChoice::Plain => {
+                // Plain greedy/AR verify (`vlen = 1` per stream, `draft_us = 0`).
+                (vec![[0u32; 5]; nb], vec![[0.0f32; 5]; nb], vec![1usize; nb], 0u64, false)
+            }
+            crate::dspark_control::BatchDraftChoice::Dspark => {
+                flight.set_subop(FlightSubop::DsparkDraft);
+                let t0 = Instant::now();
+                let (d, rc) = self.dspark_draft_batch(items, &max_extra)?;
+                let cal_confs: Vec<[f32; 5]> = rc
+                    .iter()
+                    .map(|&c| self.dspark_controller.calibrate_confidences(c))
+                    .collect();
+                let d_us = total_u64(t0.elapsed().as_micros());
+                let vl = schedule_dspark_varlen_by_confidence(total_budget, &cal_confs, &max_extra);
+                (d, rc, vl, d_us, false)
+            }
+        };
         let total_toks: usize = verify_lens.iter().sum();
 
         flight.set_subop(FlightSubop::DsparkVerify);
@@ -4584,6 +4676,11 @@ impl Gb300ModelRunner {
         }
 
         let mut results = Vec::with_capacity(nb);
+        let mut pld_outcomes: Vec<(usize, usize, usize)> = if used_pld {
+            Vec::with_capacity(nb)
+        } else {
+            Vec::new()
+        };
         for (s_idx, it) in items.iter_mut().enumerate() {
             let vlen = verify_lens[s_idx];
             let k_s = vlen - 1;
@@ -4611,28 +4708,40 @@ impl Gb300ModelRunner {
                 }
             } else {
                 let pred_slice = &target_preds[row_off..row_off + vlen];
-                let draft = &all_drafts[s_idx];
-                for (k, &pred) in pred_slice.iter().enumerate() {
-                    emitted.push(pred);
-                    let is_eos = !it.ignore_eos && pred == ds41::EOS_TOKEN_ID;
-                    if is_eos || emitted.len() >= it.max_emit {
-                        break;
-                    }
-                    if k < k_s && pred == draft[k] {
-                        n_accepted += 1;
-                    } else {
-                        break;
-                    }
-                }
+                let eos_policy = if it.ignore_eos {
+                    crate::scheduler::EosPolicy::IgnoreEos
+                } else {
+                    crate::scheduler::EosPolicy::StopOnEos
+                };
+                let (greedy_emitted, greedy_acc) = crate::scheduler::verify_greedy_draft_tokens(
+                    pred_slice,
+                    &all_drafts[s_idx][..k_s],
+                    it.max_emit,
+                    eos_policy,
+                );
+                emitted = greedy_emitted;
+                n_accepted = greedy_acc;
             }
             if k_s >= 1 {
-                self.dspark_controller
-                    .observe_batch_stream(k_s, n_accepted, raw_confs[s_idx]);
+                if used_pld {
+                    let ng = it.pld_match.map_or(3, |m| m.ngram_len);
+                    pld_outcomes.push((ng, k_s, n_accepted));
+                } else {
+                    self.dspark_controller
+                        .observe_batch_stream(k_s, n_accepted, raw_confs[s_idx]);
+                }
             }
             let consumed = emitted.len();
             results.push((emitted, after_hists[s_idx][consumed - 1], n_accepted, [draft_us, 0, 0]));
         }
         let verify_us = total_u64(t1.elapsed().as_micros());
+        if used_pld {
+            self.dspark_controller
+                .observe_pld_batch_step(nb, &pld_outcomes, verify_us);
+        } else if draft_us > 0 {
+            self.dspark_controller
+                .observe_dspark_batch_cost(nb, draft_us.saturating_add(verify_us));
+        }
         for r in &mut results {
             r.3[1] = verify_us;
         }

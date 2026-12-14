@@ -12,6 +12,7 @@ pub mod nums;
 pub mod prefix_policy;
 pub mod scheduler;
 pub mod structured;
+pub mod suffix_draft;
 pub mod trace_dump;
 pub mod vision;
 

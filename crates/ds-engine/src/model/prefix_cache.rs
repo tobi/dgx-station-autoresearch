@@ -57,7 +57,15 @@ impl Gb300ModelRunner {
     }
 
     /// Returns whether the native `DSpark-5` MTP draft engine is loaded and enabled.
-    pub fn has_dspark(&self) -> bool {        self.dspark.is_some()
+    pub fn has_dspark(&self) -> bool {
+        self.dspark.is_some()
+    }
+
+    /// Returns whether the most recent speculative decode step used zero-GPU-cost CPU PLD.
+    #[inline]
+    #[must_use]
+    pub const fn last_step_used_pld(&self) -> bool {
+        matches!(self.last_decode_drafter, super::LastDecodeDrafter::CpuPld)
     }
 
     /// Returns the GPU runner's allocated decode/verify batch capacity (`>= 16` on `Gb300Full`).

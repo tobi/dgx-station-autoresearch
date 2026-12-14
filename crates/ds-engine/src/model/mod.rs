@@ -1897,7 +1897,40 @@ pub struct DsparkLayerWeights {
     pub expert_ptr_table: DeviceBuf<ffi::DsMxfp4ExpertPtrs>,
 }
 
-/// Input descriptor for one sequence participating in batched multi-stream `DSpark` decode (`B = 2..=4`).
+/// Drafter used by the most recent speculative decode step (for trace telemetry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastDecodeDrafter {
+    PlainOrDspark,
+    CpuPld,
+}
+
+/// Returns `true` when Layer 39 overlaps `DSpark`-5 sliding-window KV seeding on `aux_stream`
+/// behind `lm_head` for a decode/verify step of `b` total tokens (`1..=16`).
+#[inline]
+#[must_use]
+pub const fn batch_size_overlaps_dspark_seed(b: usize) -> bool {
+    b >= 1 && b <= 16
+}
+
+/// Computes the post-step `slot_dspark_synced` invariant after a decode or verify step of
+/// `step_batch_tokens` total tokens.
+///
+/// - A previously synced slot (`DsparkAvailability::Ready`) stays synced iff Layer 39 overlapped
+///   `dspark_seed_kv` for `step_batch_tokens` (`1..=16`), keeping `DSpark`'s 3-layer sliding-window
+///   KV exact across PLD -> `DSpark` and plain -> `DSpark` transitions.
+/// - An unsynced slot (`DsparkAvailability::Unavailable`) NEVER flips to `true` from a single
+///   decode/PLD step (the full 512-token sliding window must be seeded during prefill/restore).
+#[inline]
+#[must_use]
+pub const fn update_dspark_sync_after_step(
+    prev: crate::dspark_control::DsparkAvailability,
+    step_batch_tokens: usize,
+) -> bool {
+    matches!(prev, crate::dspark_control::DsparkAvailability::Ready)
+        && batch_size_overlaps_dspark_seed(step_batch_tokens)
+}
+
+/// Input descriptor for one sequence participating in `DSpark` or CPU PLD decode (`B = 1..=8`).
 #[derive(Debug)]
 pub struct DsparkBatchItem {
     /// Sequence slot the row decodes for.
@@ -1918,6 +1951,8 @@ pub struct DsparkBatchItem {
     pub top_p: f32,
     /// Per-row random state of the draft sampling.
     pub rng_state: u64,
+    /// Optional zero-GPU-cost CPU suffix / prompt-lookup match (greedy streams only).
+    pub pld_match: Option<crate::suffix_draft::SuffixMatch>,
 }
 
 /// Confidence-scheduled variable-length verification allocator matching `DeepInfer`'s
@@ -2594,8 +2629,10 @@ pub struct Gb300ModelRunner {
     engram_epoch: u32,
     /// Native DeepSeek-V4.1 `DSpark`-5 (3-layer MTP) speculative draft state.
     pub dspark: Option<DsparkState>,
-    /// Online monotonic confidence calibrator and cost-aware adaptive `DSpark` width controller.
+    /// Online monotonic confidence calibrator and cost-aware adaptive `DSpark` / PLD controller.
     dspark_controller: crate::dspark_control::DsparkController,
+    /// Drafter used by the most recent `forward_real_dspark_decode_{b1,batch}` step.
+    last_decode_drafter: LastDecodeDrafter,
     /// `ViT` + Aligner encoder weights, absent for a text-only checkpoint.
     pub vision: Option<crate::vision::VisionState>,
     /// Bounded LRU Grace-UVA shared-prefix KV cache (0 HBM, ~35us NVLink-C2C restore!).
@@ -3631,6 +3668,7 @@ impl Gb300ModelRunner {
             engram_epoch: 0,
             dspark: None,
             dspark_controller: crate::dspark_control::DsparkController::new(),
+            last_decode_drafter: LastDecodeDrafter::PlainOrDspark,
             vision: None,
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
@@ -4011,6 +4049,7 @@ impl Gb300ModelRunner {
                 }
             },
             dspark_controller: crate::dspark_control::DsparkController::new(),
+            last_decode_drafter: LastDecodeDrafter::PlainOrDspark,
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],

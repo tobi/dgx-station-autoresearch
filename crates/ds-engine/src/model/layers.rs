@@ -1345,10 +1345,10 @@ impl Gb300ModelRunner {
 
         if is_last {
             // Overlap DSpark-5 KV seeding on aux_stream completely behind Layer 39 lm_head (~207us)!
-            // Gated to b in {1, 2, 3, 4, 6, 12, 15, 16} (B=1..4 decode + B=1..4 DSpark verify) so
-            // B=1..4 transitions NEVER lose DSpark sync (`not_synced=0`)!
+            // Enabled for all decode/verify batch sizes `b in 1..=16` so B=1..8 plain, DSpark, and
+            // CPU PLD verify steps NEVER lose DSpark sliding-window KV sync (`not_synced=0`)!
             let overlap_dspark_seed =
-                real_kv && self.dspark.is_some() && matches!(b, 1 | 2 | 3 | 4 | 6 | 12 | 15 | 16);
+                real_kv && self.dspark.is_some() && super::batch_size_overlaps_dspark_seed(b);
             if overlap_dspark_seed {
                 let dsp = self.dspark.as_ref().expect("dspark checked loaded above");                let aux = self.aux_stream.raw();
                 self.ev_fork_shared.record(stream)?;

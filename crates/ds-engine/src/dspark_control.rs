@@ -56,6 +56,112 @@ pub enum DsparkSamplingMode {
     Stochastic,
 }
 
+/// Whether `DSpark`-5 GPU drafting is loaded and KV-synced for the current stream(s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "DSpark GPU draft availability is a binary hardware/KV-sync state"
+)]
+pub enum DsparkAvailability {
+    /// `DSpark`-5 is loaded and its sliding-window KV is synced.
+    Ready,
+    /// `DSpark`-5 is absent or its sliding-window KV is not synced.
+    Unavailable,
+}
+
+/// Summary of an available CPU suffix / prompt-lookup match for controller competition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PldMatchHint {
+    /// Matched suffix n-gram length (`3` or `4`).
+    pub ngram_len: usize,
+    /// Number of continuation draft tokens available (`1..=DSPARK_MAX_K`).
+    pub draft_len: usize,
+}
+
+/// Single-stream decode strategy chosen by [`DsparkController::choose_b1_strategy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "single-stream decode has exactly three execution paths: plain AR, DSpark GPU draft, or CPU PLD"
+)]
+pub enum B1DraftChoice {
+    /// Plain `B = 1` autoregressive decode (`k = 0`).
+    Plain,
+    /// `DSpark`-5 GPU speculative draft + verify with width `k in {1, 2, 3, 5}`.
+    Dspark {
+        /// Number of GPU draft tokens to verify.
+        k: usize,
+    },
+    /// Zero-GPU-cost CPU Prompt-Lookup / Suffix draft + verify with width `k in {1, 2, 3, 5}`.
+    Pld {
+        /// Number of CPU suffix draft tokens to verify.
+        k: usize,
+    },
+}
+
+/// Batched `B in 2..=8` decode strategy chosen by [`DsparkController::choose_batch_strategy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "batched B=2..=8 decode has exactly three execution paths: plain AR, DSpark GPU draft, or CPU PLD"
+)]
+pub enum BatchDraftChoice {
+    /// Plain batched autoregressive decode (`1` token per stream).
+    Plain,
+    /// Batched `DSpark`-5 GPU draft + confidence-scheduled varlen verify.
+    Dspark,
+    /// Zero-GPU-cost CPU PLD varlen verify (`verify_lens[s] = 1 + k_s`, `draft_us = 0`).
+    Pld {
+        /// Per-stream verify lengths (`1..=6`), summing to `<= total_budget`.
+        verify_lens: Vec<usize>,
+    },
+}
+
+/// Per-n-gram-length conditional acceptance tracker for CPU PLD (`3`-gram vs `4`-gram).
+#[derive(Debug, Clone, Copy)]
+struct PldBucket {
+    fast_mean: [f64; DSPARK_MAX_K],
+    fast_weight: [f64; DSPARK_MAX_K],
+}
+
+impl PldBucket {
+    const fn new(priors: [f64; DSPARK_MAX_K]) -> Self {
+        Self {
+            fast_mean: priors,
+            fast_weight: [0.0; DSPARK_MAX_K],
+        }
+    }
+
+    fn observe(&mut self, verified_k: usize, n_accepted: usize) {
+        let k = verified_k.min(DSPARK_MAX_K);
+        let acc = n_accepted.min(k);
+        let reached = (acc + 1).min(k);
+        for d in 0..reached {
+            let hit = if d < acc { 1.0 } else { 0.0 };
+            let alpha = if self.fast_weight[d] < 4.0 {
+                self.fast_weight[d] += 1.0;
+                1.0 / self.fast_weight[d]
+            } else {
+                FAST_ALPHA
+            };
+            self.fast_mean[d] += alpha * (hit - self.fast_mean[d]);
+        }
+    }
+
+    fn expected_committed_tokens(&self, k: usize) -> f64 {
+        let mut expected = 1.0f64;
+        let mut cum = 1.0f64;
+        for &p in self.fast_mean.iter().take(k.min(DSPARK_MAX_K)) {
+            cum *= p.clamp(0.0, 1.0);
+            expected += cum;
+        }
+        expected
+    }
+}
+
+/// Maximum batch size tracked by `DsparkController` for batched `B = 2..=8` competition.
+const MAX_TRACKED_BATCH: usize = 8;
+
 /// Whether a reached draft token at depth `d` was accepted or rejected by the target model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DraftOutcome {
@@ -329,12 +435,20 @@ impl DepthCalibrator {
     }
 }
 
-/// Adaptive `DSpark`-5 width controller & online confidence calibrator.
+/// Adaptive `DSpark`-5 width controller, CPU PLD competitor & online confidence calibrator.
 #[derive(Debug, Clone)]
 pub struct DsparkController {
     depths: [DepthCalibrator; DSPARK_MAX_K],
-    /// Cost windows indexed by width `k in 0..=5` (`0` = plain B=1 decode).
+    /// Cost windows indexed by width `k in 0..=5` (`0` = plain B=1 decode, `1..=5` = `DSpark` total).
     costs_us: [CostWindow; DSPARK_MAX_K + 1],
+    /// CPU PLD per-n-gram conditional acceptance buckets (`[0]` = 3-gram, `[1]` = 4-gram).
+    pld_buckets: [PldBucket; 2],
+    /// CPU PLD B=1 verify-only step costs (`draft_us = 0`), indexed by `k in 0..=5`.
+    pld_costs_us: [CostWindow; DSPARK_MAX_K + 1],
+    /// Batched `DSpark` total step costs (`draft_us + verify_us`), indexed by `nb in 0..=8`.
+    batch_dspark_costs_us: [CostWindow; MAX_TRACKED_BATCH + 1],
+    /// Batched CPU PLD verify-only step costs (`draft_us = 0`), indexed by `nb in 0..=8`.
+    batch_pld_costs_us: [CostWindow; MAX_TRACKED_BATCH + 1],
     /// Accumulated look budget (microseconds) funded by `LOOK_SHARE` of decode time.
     look_budget_us: f64,
     /// Rounds elapsed since the last plain `k = 0` reference observation.
@@ -343,6 +457,10 @@ pub struct DsparkController {
     total_rounds: u64,
     /// Total rounds where controller selected narrower than max width (`k < 5`).
     adapted_narrow_rounds: u64,
+    /// Total B=1 rounds served by zero-GPU-cost CPU PLD.
+    pld_rounds: u64,
+    /// Total batched `B=2..=8` rounds served by zero-GPU-cost CPU PLD.
+    pld_batch_rounds: u64,
 }
 
 impl Default for DsparkController {
@@ -352,8 +470,22 @@ impl Default for DsparkController {
 }
 
 impl DsparkController {
-    /// Create a fresh controller with optimistic GB300 `DSpark`-5 priors (so cold-start begins
-    /// at full `k = 5` and only narrows once real measured acceptance + cost justify it).
+    const EMPTY_COST: CostWindow = CostWindow {
+        samples: [0.0; COST_SAMPLES],
+        len: 0,
+        cursor: 0,
+        drift: DriftDetector {
+            count: 0,
+            mean: 0.0,
+            m2: 0.0,
+            ph_pos: 0.0,
+            ph_neg: 0.0,
+        },
+    };
+
+    /// Create a fresh controller with optimistic GB300 `DSpark`-5 & PLD priors (so cold-start
+    /// begins at full `k = 5`, lets 4-gram PLD compete immediately on repeated spans, and adapts
+    /// rapidly once real measured acceptance + cost arrive).
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -364,23 +496,103 @@ impl DsparkController {
                 DepthCalibrator::new(0.70),
                 DepthCalibrator::new(0.65),
             ],
-            costs_us: [CostWindow {
-                samples: [0.0; COST_SAMPLES],
-                len: 0,
-                cursor: 0,
-                drift: DriftDetector {
-                    count: 0,
-                    mean: 0.0,
-                    m2: 0.0,
-                    ph_pos: 0.0,
-                    ph_neg: 0.0,
-                },
-            }; DSPARK_MAX_K + 1],
+            costs_us: [Self::EMPTY_COST; DSPARK_MAX_K + 1],
+            pld_buckets: [
+                // 3-gram fallback prior (conservative until proven)
+                PldBucket::new([0.65, 0.60, 0.55, 0.50, 0.45]),
+                // 4-gram match prior (strong signal on repeated code/JSON/edit spans)
+                PldBucket::new([0.82, 0.78, 0.74, 0.70, 0.65]),
+            ],
+            pld_costs_us: [Self::EMPTY_COST; DSPARK_MAX_K + 1],
+            batch_dspark_costs_us: [Self::EMPTY_COST; MAX_TRACKED_BATCH + 1],
+            batch_pld_costs_us: [Self::EMPTY_COST; MAX_TRACKED_BATCH + 1],
             look_budget_us: 0.0,
             rounds_since_plain: 0,
             total_rounds: 0,
             adapted_narrow_rounds: 0,
+            pld_rounds: 0,
+            pld_batch_rounds: 0,
         }
+    }
+
+    #[inline]
+    const fn pld_bucket_idx(ngram_len: usize) -> usize {
+        if ngram_len >= 4 { 1 } else { 0 }
+    }
+
+    /// Expected committed tokens (`1 + sum_{j=0..k-1} prod_{m=0..j} p_m`) for a CPU PLD match
+    /// of n-gram length `ngram_len` (`3` or `4`) and verified draft width `k`.
+    #[must_use]
+    pub fn expected_pld_committed_tokens(&self, ngram_len: usize, k: usize) -> f64 {
+        self.pld_buckets[Self::pld_bucket_idx(ngram_len)].expected_committed_tokens(k)
+    }
+
+    /// Estimated B=1 CPU PLD step duration in microseconds (`draft_us = 0`, verify-only).
+    #[must_use]
+    pub fn estimated_pld_cost_us(&self, k: usize) -> f64 {
+        let k_clamped = k.min(DSPARK_MAX_K);
+        if k_clamped == 0 {
+            return self.estimated_cost_us(0);
+        }
+        if let Some(med) = self.pld_costs_us[k_clamped].median() {
+            return med;
+        }
+        // Anchor relative to measured plain B=1 (verify B=2..6 is memory-BW bound, close to B=1).
+        if let Some(c0) = self.costs_us[0].median() {
+            let mult = match k_clamped {
+                1 => 1.02,
+                2 => 1.04,
+                3 => 1.06,
+                4 => 1.08,
+                _ => 1.10,
+            };
+            return (c0 * mult).max(1.0);
+        }
+        // Or anchor relative to measured DSpark k=5 (subtracting ~1.8 ms GPU draft overhead).
+        if let Some(c5) = self.costs_us[5].median() {
+            let mult = match k_clamped {
+                1 => 0.80,
+                2 => 0.81,
+                3 => 0.82,
+                4 => 0.83,
+                _ => 0.84,
+            };
+            return (c5 * mult).max(1.0);
+        }
+        match k_clamped {
+            1 => 8_350.0,
+            2 => 8_500.0,
+            3 => 8_650.0,
+            4 => 8_800.0,
+            _ => 8_950.0,
+        }
+    }
+
+    /// Estimated batched `B = 2..=8` `DSpark` step cost (`draft_us + verify_us`) in microseconds.
+    #[must_use]
+    pub fn estimated_batch_dspark_cost_us(&self, nb: usize) -> f64 {
+        let b = nb.clamp(2, MAX_TRACKED_BATCH);
+        if let Some(med) = self.batch_dspark_costs_us[b].median() {
+            return med;
+        }
+        if let Some(pld_med) = self.batch_pld_costs_us[b].median() {
+            return pld_med + 1_850.0;
+        }
+        // Conservative GB300 baseline: verify ~9.2 ms + 250 us/stream + ~1.85 ms batched draft.
+        11_050.0 + 250.0 * size_f64(b)
+    }
+
+    /// Estimated batched `B = 2..=8` CPU PLD step cost (`draft_us = 0`, verify-only) in microseconds.
+    #[must_use]
+    pub fn estimated_batch_pld_cost_us(&self, nb: usize) -> f64 {
+        let b = nb.clamp(2, MAX_TRACKED_BATCH);
+        if let Some(med) = self.batch_pld_costs_us[b].median() {
+            return med;
+        }
+        if let Some(dsp_med) = self.batch_dspark_costs_us[b].median() {
+            return (dsp_med - 1_850.0).max(dsp_med * 0.78).max(1.0);
+        }
+        9_200.0 + 250.0 * size_f64(b)
     }
 
     /// Expected committed tokens (`1 + sum_{j=0..k-1} prod_{m=0..j} p_m`) at width `k`
@@ -490,6 +702,240 @@ impl DsparkController {
         }
 
         best_k
+    }
+
+    /// Choose the single-stream decode strategy (`Plain`, `Dspark { k }`, or zero-GPU-cost `Pld { k }`)
+    /// maximizing `E[committed_tokens] / step_us`.
+    ///
+    /// **Exactness invariant**: `Pld` is strictly greedy-only (`mode == DsparkSamplingMode::Greedy`),
+    /// so stochastic streams never distort their target sampling distribution.
+    #[must_use]
+    pub fn choose_b1_strategy(
+        &mut self,
+        mode: DsparkSamplingMode,
+        max_extra: usize,
+        pld_match: Option<PldMatchHint>,
+        dspark: DsparkAvailability,
+    ) -> B1DraftChoice {
+        let dspark_available = dspark == DsparkAvailability::Ready;
+        if max_extra == 0 {
+            return B1DraftChoice::Plain;
+        }
+        // Compute best non-PLD throughput baseline (DSpark + Plain when available, else Plain).
+        let mut best_non_pld_tps = 1.0 / self.estimated_cost_us(0).max(1.0);
+        if dspark_available {
+            let candidates: &[usize] = match mode {
+                DsparkSamplingMode::Greedy => &GREEDY_WIDTHS,
+                DsparkSamplingMode::Stochastic => &STOCHASTIC_WIDTHS,
+            };
+            for &k in candidates {
+                if k > max_extra {
+                    continue;
+                }
+                let tps = self.expected_committed_tokens(k) / self.estimated_cost_us(k).max(1.0);
+                if tps > best_non_pld_tps {
+                    best_non_pld_tps = tps;
+                }
+            }
+        }
+
+        // Compete CPU PLD on greedy streams when a suffix match is available.
+        if mode == DsparkSamplingMode::Greedy
+            && let Some(hint) = pld_match
+            && hint.draft_len > 0
+        {
+            let pld_cap = max_extra.min(hint.draft_len);
+            let mut best_pld_k = 0usize;
+            let mut best_pld_tps = -1.0f64;
+            for &k in &GREEDY_WIDTHS {
+                if k == 0 || k > pld_cap {
+                    continue;
+                }
+                let tps = self.expected_pld_committed_tokens(hint.ngram_len, k)
+                    / self.estimated_pld_cost_us(k).max(1.0);
+                if tps > best_pld_tps || ((tps - best_pld_tps).abs() <= 1e-12 && k > best_pld_k) {
+                    best_pld_tps = tps;
+                    best_pld_k = k;
+                }
+            }
+            if best_pld_k > 0 {
+                if best_pld_tps > best_non_pld_tps {
+                    return B1DraftChoice::Pld { k: best_pld_k };
+                }
+                // Periodic 1% look-budget re-probe so PLD recovers after a transient bad match.
+                if self.look_budget_us >= 2_000.0 {
+                    self.look_budget_us -= 2_000.0;
+                    return B1DraftChoice::Pld { k: best_pld_k };
+                }
+            }
+        }
+
+        if dspark_available {
+            let k = self.choose_b1_width(mode, max_extra);
+            if k == 0 {
+                B1DraftChoice::Plain
+            } else {
+                B1DraftChoice::Dspark { k }
+            }
+        } else {
+            B1DraftChoice::Plain
+        }
+    }
+
+    /// Choose the batched `B = 2..=8` decode strategy (`Pld`, `Dspark`, or `Plain`) maximizing
+    /// aggregate `E[batch_committed_tokens] / step_us`.
+    ///
+    /// **Exactness invariant**: `Pld` is selected only when `all_greedy` is `true`.
+    #[must_use]
+    pub fn choose_batch_strategy(
+        &self,
+        batch_mode: DsparkSamplingMode,
+        dspark: DsparkAvailability,
+        max_extra: &[usize],
+        pld_matches: &[Option<PldMatchHint>],
+        total_budget: usize,
+    ) -> BatchDraftChoice {
+        let all_greedy = batch_mode == DsparkSamplingMode::Greedy;
+        let dspark_available = dspark == DsparkAvailability::Ready;
+        let nb = max_extra.len();
+        if nb < 2 || pld_matches.len() != nb || total_budget < nb {
+            return if dspark_available {
+                BatchDraftChoice::Dspark
+            } else {
+                BatchDraftChoice::Plain
+            };
+        }
+
+        let any_pld = all_greedy
+            && pld_matches
+                .iter()
+                .enumerate()
+                .any(|(i, m)| max_extra[i] > 0 && m.is_some_and(|h| h.draft_len > 0));
+        if !any_pld {
+            return if dspark_available {
+                BatchDraftChoice::Dspark
+            } else {
+                BatchDraftChoice::Plain
+            };
+        }
+
+        // 1. Allocate verify_lens for PLD by marginal expected accepted tokens.
+        let extra_budget = total_budget.saturating_sub(nb);
+        let mut pld_lens = vec![1usize; nb];
+        let mut pld_cands: Vec<(f64, usize)> = Vec::with_capacity(nb * DSPARK_MAX_K);
+        for (s_idx, m_opt) in pld_matches.iter().enumerate() {
+            if let Some(hint) = *m_opt {
+                let cap = max_extra[s_idx].min(hint.draft_len).min(DSPARK_MAX_K);
+                let bucket = &self.pld_buckets[Self::pld_bucket_idx(hint.ngram_len)];
+                let mut cum = 1.0f64;
+                for &p in bucket.fast_mean.iter().take(cap) {
+                    cum *= p.clamp(0.0, 1.0);
+                    pld_cands.push((cum, s_idx));
+                }
+            }
+        }
+        pld_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut pld_expected = size_f64(nb);
+        for (gain, s_idx) in pld_cands.into_iter().take(extra_budget) {
+            pld_lens[s_idx] += 1;
+            pld_expected += gain;
+        }
+        let pld_tps = pld_expected / self.estimated_batch_pld_cost_us(nb).max(1.0);
+
+        // 2. Compare against plain AR (`nb` tokens at ~verify cost).
+        let plain_cost = self.estimated_batch_pld_cost_us(nb).max(1.0);
+        let plain_tps = size_f64(nb) / plain_cost;
+
+        // 3. Compare against batched DSpark (when available).
+        let dspark_tps = if dspark_available {
+            let mut dsp_cands: Vec<f64> = Vec::with_capacity(nb * DSPARK_MAX_K);
+            for &cap_raw in max_extra {
+                let cap = cap_raw.min(DSPARK_MAX_K);
+                let mut cum = 1.0f64;
+                for depth in self.depths.iter().take(cap) {
+                    cum *= depth.fast_mean.clamp(0.0, 1.0);
+                    dsp_cands.push(cum);
+                }
+            }
+            dsp_cands.sort_by(|a, b| b.total_cmp(a));
+            let dsp_expected = size_f64(nb) + dsp_cands.into_iter().take(extra_budget).sum::<f64>();
+            dsp_expected / self.estimated_batch_dspark_cost_us(nb).max(1.0)
+        } else {
+            -1.0
+        };
+
+        if pld_tps > dspark_tps && pld_tps > plain_tps {
+            BatchDraftChoice::Pld {
+                verify_lens: pld_lens,
+            }
+        } else if dspark_available && dspark_tps >= plain_tps {
+            BatchDraftChoice::Dspark
+        } else {
+            BatchDraftChoice::Plain
+        }
+    }
+
+    /// Record a completed B=1 CPU PLD step (`draft_us = 0`, verify-only `verify_us`).
+    pub fn observe_pld_step(
+        &mut self,
+        ngram_len: usize,
+        verified_k: usize,
+        n_accepted: usize,
+        verify_us: u64,
+    ) {
+        let k = verified_k.min(DSPARK_MAX_K);
+        if verify_us > 0 {
+            let us = wide_f64(verify_us);
+            self.pld_costs_us[k].record(us);
+            self.look_budget_us = (self.look_budget_us + us * LOOK_SHARE).min(50_000.0);
+        }
+        self.total_rounds = self.total_rounds.saturating_add(1);
+        self.rounds_since_plain = self.rounds_since_plain.saturating_add(1);
+        self.pld_rounds = self.pld_rounds.saturating_add(1);
+        if k > 0 {
+            self.pld_buckets[Self::pld_bucket_idx(ngram_len)].observe(k, n_accepted);
+        }
+    }
+
+    /// Record a completed batched `B = 2..=8` CPU PLD step (`draft_us = 0`, verify-only `verify_us`).
+    ///
+    /// Each entry in `outcomes` is `(ngram_len, verified_k, n_accepted)`.
+    pub fn observe_pld_batch_step(
+        &mut self,
+        nb: usize,
+        outcomes: &[(usize, usize, usize)],
+        verify_us: u64,
+    ) {
+        if (2..=MAX_TRACKED_BATCH).contains(&nb) && verify_us > 0 {
+            self.batch_pld_costs_us[nb].record(wide_f64(verify_us));
+        }
+        self.pld_batch_rounds = self.pld_batch_rounds.saturating_add(1);
+        for &(ngram_len, verified_k, n_accepted) in outcomes {
+            if verified_k > 0 {
+                self.pld_buckets[Self::pld_bucket_idx(ngram_len)].observe(verified_k, n_accepted);
+            }
+        }
+    }
+
+    /// Record a completed batched `B = 2..=8` `DSpark` step total duration (`draft_us + verify_us`).
+    pub fn observe_dspark_batch_cost(&mut self, nb: usize, total_us: u64) {
+        if (2..=MAX_TRACKED_BATCH).contains(&nb) && total_us > 0 {
+            self.batch_dspark_costs_us[nb].record(wide_f64(total_us));
+        }
+    }
+
+    /// Total B=1 rounds served by CPU PLD.
+    #[inline]
+    #[must_use]
+    pub const fn pld_rounds(&self) -> u64 {
+        self.pld_rounds
+    }
+
+    /// Total batched `B = 2..=8` rounds served by CPU PLD.
+    #[inline]
+    #[must_use]
+    pub const fn pld_batch_rounds(&self) -> u64 {
+        self.pld_batch_rounds
     }
 
     /// Record a completed plain `k = 0` decode step duration (microseconds).
@@ -688,5 +1134,140 @@ mod tests {
         ctrl.look_budget_us = 0.0;
         let chosen = ctrl.choose_b1_width(DsparkSamplingMode::Greedy, 5);
         assert_eq!(chosen, 1);
+    }
+
+    #[test]
+    fn pld_wins_b1_when_high_acceptance_and_falls_back_to_dspark_on_miss_or_drop() {
+        let mut ctrl = DsparkController::new();
+        for _ in 0..3 {
+            ctrl.observe_plain_step(8_200);
+            // DSpark k=5: ~3.5 tokens in 10.5 ms (~333 tok/s)
+            ctrl.observe_dspark_step(5, 2, [0.8, 0.7, 0.6, 0.5, 0.4], 10_500);
+            // PLD k=5 (4-gram): 5 accepted -> 6 tokens in 8.8 ms (~682 tok/s, draft_us = 0!)
+            ctrl.observe_pld_step(4, 5, 5, 8_800);
+        }
+        ctrl.look_budget_us = 0.0;
+        let hint4 = PldMatchHint {
+            ngram_len: 4,
+            draft_len: 5,
+        };
+        assert_eq!(
+            ctrl.choose_b1_strategy(
+                DsparkSamplingMode::Greedy,
+                5,
+                Some(hint4),
+                DsparkAvailability::Ready,
+            ),
+            B1DraftChoice::Pld { k: 5 },
+            "high-acceptance 4-gram PLD must beat DSpark and Plain AR on E[tokens]/step_us"
+        );
+
+        // On a stochastic stream, PLD MUST NEVER be chosen (preserves exact target distribution!).
+        assert_eq!(
+            ctrl.choose_b1_strategy(
+                DsparkSamplingMode::Stochastic,
+                5,
+                Some(hint4),
+                DsparkAvailability::Ready,
+            ),
+            B1DraftChoice::Dspark { k: 5 },
+            "stochastic streams must never use PLD"
+        );
+
+        // When no suffix match exists, fall back cleanly to DSpark (choosing optimal k=2 for the
+        // 2-accepted DSpark stretch above).
+        assert_eq!(
+            ctrl.choose_b1_strategy(
+                DsparkSamplingMode::Greedy,
+                5,
+                None,
+                DsparkAvailability::Ready,
+            ),
+            B1DraftChoice::Dspark { k: 2 },
+            "missing suffix match must fall back to optimal DSpark width"
+        );
+
+        // When PLD acceptance collapses to 0 across several rounds, fall back to DSpark!
+        for _ in 0..10 {
+            ctrl.observe_pld_step(4, 5, 0, 8_800);
+        }
+        ctrl.look_budget_us = 0.0;
+        assert_eq!(
+            ctrl.choose_b1_strategy(
+                DsparkSamplingMode::Greedy,
+                5,
+                Some(hint4),
+                DsparkAvailability::Ready,
+            ),
+            B1DraftChoice::Dspark { k: 2 },
+            "collapsed PLD acceptance must lose to DSpark"
+        );
+    }
+
+    #[test]
+    fn pld_competes_and_wins_in_batched_c4_and_c6_greedy_streams() {
+        let mut ctrl = DsparkController::new();
+        // Seed measured C=4 and C=6 batch costs: PLD skips ~1.85 ms GPU draft!
+        for _ in 0..3 {
+            ctrl.observe_dspark_batch_cost(4, 11_350);
+            ctrl.observe_pld_batch_step(4, &[(4, 3, 3), (4, 3, 3), (4, 3, 3), (4, 3, 3)], 9_500);
+            ctrl.observe_dspark_batch_cost(6, 12_200);
+            ctrl.observe_pld_batch_step(6, &[(4, 2, 2), (4, 2, 2), (4, 2, 2)], 10_200);
+        }
+        let hint = Some(PldMatchHint {
+            ngram_len: 4,
+            draft_len: 5,
+        });
+        let c4 = ctrl.choose_batch_strategy(
+            DsparkSamplingMode::Greedy,
+            DsparkAvailability::Ready,
+            &[5, 5, 5, 5],
+            &[hint; 4],
+            16,
+        );
+        match c4 {
+            BatchDraftChoice::Pld { verify_lens } => {
+                assert_eq!(verify_lens.len(), 4, "C=4 PLD must emit 4 verify lengths");
+                assert_eq!(
+                    verify_lens.iter().sum::<usize>(),
+                    16,
+                    "C=4 PLD should utilize full 16-token verify budget"
+                );
+            }
+            other => panic!("expected C=4 greedy batch to choose PLD, got {other:?}"),
+        }
+
+        // C=6 (C=5..8 range) also skips GPU drafting cleanly!
+        let c6 = ctrl.choose_batch_strategy(
+            DsparkSamplingMode::Greedy,
+            DsparkAvailability::Ready,
+            &[5; 6],
+            &[hint; 6],
+            16,
+        );
+        match c6 {
+            BatchDraftChoice::Pld { verify_lens } => {
+                assert_eq!(verify_lens.len(), 6, "C=6 PLD must emit 6 verify lengths");
+                assert_eq!(
+                    verify_lens.iter().sum::<usize>(),
+                    16,
+                    "C=6 PLD should utilize full 16-token verify budget"
+                );
+            }
+            other => panic!("expected C=6 greedy batch to choose PLD, got {other:?}"),
+        }
+
+        // Mixed/stochastic batch MUST choose DSpark, never PLD.
+        assert_eq!(
+            ctrl.choose_batch_strategy(
+                DsparkSamplingMode::Stochastic,
+                DsparkAvailability::Ready,
+                &[5; 4],
+                &[hint; 4],
+                16,
+            ),
+            BatchDraftChoice::Dspark,
+            "stochastic batch must never use PLD"
+        );
     }
 }
