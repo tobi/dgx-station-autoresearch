@@ -193,14 +193,12 @@ impl ActiveTrace {
             wide_f64(self.max_decode_gap_us) / 1000.0
         );
         if self.total_dspark_emitted > 0 {
-            let steps_dspark = self
+            let steps_dspark: usize = self
                 .kind_stats
-                .get("decode_dspark_b1")
-                .map_or(0, |s| s.count)
-                + self
-                    .kind_stats
-                    .get("decode_dspark_b2")
-                    .map_or(0, |s| s.count);
+                .iter()
+                .filter(|(k, _)| k.starts_with("decode_dspark_b"))
+                .map(|(_, s)| s.count)
+                .sum();
             let _ = writeln!(
                 md,
                 "- **DSpark**: `{}` emitted tokens (`{}` accepted drafts across `{}` DSpark steps)",

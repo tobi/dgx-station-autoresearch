@@ -5153,9 +5153,11 @@ int ds_moe_grouped_mxfp4_forward(
         ensure_tc_smem_attr();
         uint16_t* w13_buf = get_moe_w13_buf();
         __half* a_f16 = get_moe_a_f16();
-        int a_elems = m * hidden_dim;
-        int n8 = a_elems >> 3;
-        moe_bf16_to_fp16_kernel<<<(n8 + 255) / 256, 256, 0, st>>>(a_bf16, a_f16, a_elems);
+        if (a_bf16 != nullptr) {
+            int a_elems = m * hidden_dim;
+            int n8 = a_elems >> 3;
+            moe_bf16_to_fp16_kernel<<<(n8 + 255) / 256, 256, 0, st>>>(a_bf16, a_f16, a_elems);
+        }
 
         int max_groups = min(m * topk, min(n_loaded_experts, MAX_MOE_GROUPS));
         moe_group_routes_kernel<<<1, 32, 0, st>>>(moe_indices, experts, group_ws, m, topk, n_loaded_experts);

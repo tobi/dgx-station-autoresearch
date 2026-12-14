@@ -734,6 +734,16 @@ pub mod ffi {
             block_size: i32,
             stream: DsStream,
         ) -> i32;
+        /// Builds isolated per-stream `DSpark` draft attention index lists for `n_streams` concurrent streams.
+        pub fn ds_build_dspark_topk_idxs_batch(
+            start_pos_ptr: *const i32,
+            topk_idxs: *mut i32,
+            window_size: i32,
+            ring_cap: i32,
+            block_size: i32,
+            n_streams: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Adds the Markov bigram to a logits row in place and takes the argmax into `out_tok_ptr`.
         pub fn ds_dspark_markov_add_argmax_f32(
             logits_row: *mut f32,
@@ -741,6 +751,20 @@ pub mod ffi {
             m_head: *const u16,
             prev_tok_ptr: *const u32,
             out_tok_ptr: *mut u32,
+            vocab: i32,
+            rank: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Batched multi-stream Markov bigram add + fused argmax across `n_streams` strided rows.
+        pub fn ds_dspark_markov_add_argmax_batch_f32(
+            logits_base: *mut f32,
+            m_embed: *const u16,
+            m_head: *const u16,
+            prev_toks: *const u32,
+            out_toks: *mut u32,
+            n_streams: i32,
+            row_stride: i32,
+            tok_stride: i32,
             vocab: i32,
             rank: i32,
             stream: DsStream,
@@ -1503,6 +1527,26 @@ pub mod ffi {
             save_meta_slot: i32,
             stream: DsStream,
         ) -> i32;
+        /// Batched multi-stream Markov bigram add (in-place) + exact per-stream greedy/top-p sampling + `DsDistMeta` save.
+        pub fn ds_dspark_markov_add_sample_save_meta_batch_f32(
+            logits_base: *mut f32,
+            m_embed: *const u16,
+            m_head: *const u16,
+            prev_toks: *const u32,
+            temps: *const f32,
+            top_ps: *const f32,
+            rng_u: *const f32,
+            out_toks: *mut u32,
+            n_streams: i32,
+            row_stride: i32,
+            tok_stride: i32,
+            rng_stride: i32,
+            vocab: i32,
+            rank: i32,
+            save_meta_base: i32,
+            save_meta_stride: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Adds the Markov bigram and samples one token, without saving distribution metadata.
         pub fn ds_dspark_markov_add_sample_f32(
             logits_row: *mut f32,
@@ -1545,6 +1589,25 @@ pub mod ffi {
             conf_weight: *const u16,
             out_conf: *mut f32,
             k_steps: i32,
+            hidden: i32,
+            hc_mult: i32,
+            markov_rank: i32,
+            vocab: i32,
+            temperature: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Batched multi-stream `DSpark` Confidence Head with explicit per-stream `prev_tok_ids` stride.
+        pub fn ds_dspark_confidence_hc_batch_f32(
+            x_hc: *const u16,
+            pre_mix: *const f32,
+            markov_embed: *const u16,
+            prev_tok_ids: *const u32,
+            conf_weight: *const u16,
+            out_conf: *mut f32,
+            n_streams: i32,
+            k_steps: i32,
+            block_size: i32,
+            prev_tok_stride: i32,
             hidden: i32,
             hc_mult: i32,
             markov_rank: i32,
@@ -6861,5 +6924,420 @@ mod tests {
                 &surv[..m_now]
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires GB300 GPU"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one GPU equivalence + isolation suite covering all 4 batched DSpark kernels"
+    )]
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "test kernel launches compute slab offsets in their argument lists"
+    )]
+    fn test_dspark_batched_kernels_equivalence_and_isolation() {
+        let dev = Gb300Device::init().expect("GB300 init");
+        let stream = dev.create_stream().expect("stream");
+        let mut rng = SplitMix64(0xD5A4_BA7C_1234_5678);
+
+        // 1. Stream isolation in `ds_build_dspark_topk_idxs_batch` (nb = 8, block = 5, win = 128, ring_cap = 256)
+        let nb = 8usize;
+        let block = 5usize;
+        let win = 128usize;
+        let ring_cap = 256usize;
+        let row_stride_idx = win + block;
+        let start_positions: [i32; 8] = [0, 3, 127, 128, 255, 256, 513, 1024];
+        let mut d_sp = UvaPinnedBuf::<i32>::alloc(nb).expect("d_sp");
+        d_sp.as_mut_slice().copy_from_slice(&start_positions);
+        let mut d_topk = DeviceBuf::<i32>::alloc(nb * block * row_stride_idx).expect("d_topk");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_build_dspark_topk_idxs_batch(
+                    d_sp.as_ptr(),
+                    d_topk.as_mut_ptr(),
+                    d32(win),
+                    d32(ring_cap),
+                    d32(block),
+                    d32(nb),
+                    stream.raw(),
+                )
+            },
+            "ds_build_dspark_topk_idxs_batch",
+        )
+        .expect("topk batch");
+        let mut got_topk = vec![0i32; nb * block * row_stride_idx];
+        d_topk.copy_to_host(&mut got_topk, &stream).expect("d2h topk");
+        stream.sync().expect("sync topk");
+        for (s, &sp) in start_positions.iter().enumerate() {
+            for j in 0..block {
+                let row = &got_topk[(s * block + j) * row_stride_idx..(s * block + j + 1) * row_stride_idx];
+                for (t, &val) in row.iter().enumerate().take(win) {
+                    let ti = d32(t);
+                    let expected = if ti <= sp { (sp - ti) % d32(ring_cap) } else { -1 };
+                    assert_eq!(val, expected, "stream={s} j={j} win t={t}");
+                }
+                for j2 in 0..block {
+                    let expected_self = d32(ring_cap + s * block + j2);
+                    assert_eq!(
+                        row[win + j2], expected_self,
+                        "stream={s} j={j} self_kv[{j2}] isolation violated"
+                    );
+                }
+            }
+        }
+
+        // 2. Greedy + Mixed Probabilistic/Greedy 5-step Markov chain equivalence (vocab = 16384, rank = 256)
+        let vocab = 16_384usize;
+        let rank = 256usize;
+        let m_embed_h: Vec<u16> = (0..vocab * rank)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.25)).to_bits())
+            .collect();
+        let m_head_h: Vec<u16> = (0..vocab * rank)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.25)).to_bits())
+            .collect();
+        let m_embed_d = DeviceBuf::from_slice(&m_embed_h, &stream).expect("m_embed");
+        let m_head_d = DeviceBuf::from_slice(&m_head_h, &stream).expect("m_head");
+
+        let base_logits_h: Vec<f32> = (0..nb * block * vocab)
+            .map(|_| nar32(rng.next_f64_signed() * 2.5))
+            .collect();
+        let first_toks: [u32; 8] = [7, 131, 4099, 8192, 12345, 511, 2048, 16000];
+
+        // 2a. Greedy bit-exact equivalence (serial vs batched) + timing
+        let logits_greedy_d = DeviceBuf::from_slice(&base_logits_h, &stream).expect("logits_g");
+        let mut ser_out_d = UvaPinnedBuf::<u32>::alloc(block + 1).expect("ser_out");
+        let mut ser_greedy_toks = [[0u32; 5]; 8];
+        let t_ser0 = std::time::Instant::now();
+        for s in 0..nb {
+            ser_out_d.as_mut_slice()[0] = first_toks[s];
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            for step in 0..block {
+                check_cuda(
+                    // SAFETY: owned buffers outlive stream sync.
+                    unsafe {
+                        ffi::ds_dspark_markov_add_argmax_f32(
+                            logits_greedy_d.as_ptr().cast_mut().add((s * block + step) * vocab),
+                            m_embed_d.as_ptr(),
+                            m_head_d.as_ptr(),
+                            ser_out_d.as_ptr().add(step),
+                            ser_out_d.as_mut_ptr().add(step + 1),
+                            d32(vocab),
+                            d32(rank),
+                            stream.raw(),
+                        )
+                    },
+                    "ser_markov_argmax",
+                )
+                .expect("ser argmax");
+            }
+            stream.sync().expect("sync ser argmax");
+            ser_greedy_toks[s].copy_from_slice(&ser_out_d.as_slice()[1..=block]);
+        }
+        let ser_greedy_us = t_ser0.elapsed().as_secs_f64() * 1e6;
+
+        let mut bat_out_d = UvaPinnedBuf::<u32>::alloc(nb * (block + 1)).expect("bat_out");
+        for (s, &ft) in first_toks.iter().enumerate() {
+            bat_out_d.as_mut_slice()[s * (block + 1)] = ft;
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        let t_bat0 = std::time::Instant::now();
+        for step in 0..block {
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_dspark_markov_add_argmax_batch_f32(
+                        logits_greedy_d.as_ptr().cast_mut().add(step * vocab),
+                        m_embed_d.as_ptr(),
+                        m_head_d.as_ptr(),
+                        bat_out_d.as_ptr().add(step),
+                        bat_out_d.as_mut_ptr().add(step + 1),
+                        d32(nb),
+                        d32(block * vocab),
+                        d32(block + 1),
+                        d32(vocab),
+                        d32(rank),
+                        stream.raw(),
+                    )
+                },
+                "bat_markov_argmax",
+            )
+            .expect("bat argmax");
+        }
+        stream.sync().expect("sync bat argmax");
+        let bat_greedy_us = t_bat0.elapsed().as_secs_f64() * 1e6;
+        for (s, ser_toks) in ser_greedy_toks.iter().enumerate() {
+            let got = &bat_out_d.as_slice()[s * (block + 1) + 1..s * (block + 1) + 1 + block];
+            assert_eq!(got, ser_toks, "greedy mismatch on stream {s}");
+        }
+
+        // 2b. Mixed greedy + stochastic equivalence + direct DsDistMeta reuse in reject_sample_k_reuse_f32
+        let temps_h: [f32; 8] = [0.0, 0.7, 1.0, 0.0, 0.5, 0.9, 0.0, 0.8];
+        let top_ps_h: [f32; 8] = [1.0, 0.9, 0.95, 1.0, 0.85, 0.92, 1.0, 0.9];
+        let rng_u_h: Vec<f32> = (0..nb * block)
+            .map(|_| nar32((rng.next_f64_signed() * 0.5 + 0.5).clamp(0.01, 0.99)))
+            .collect();
+
+        let logits_ser_prob_d = DeviceBuf::from_slice(&base_logits_h, &stream).expect("logits_sp");
+        let logits_bat_prob_d = DeviceBuf::from_slice(&base_logits_h, &stream).expect("logits_bp");
+        let mut d_ser_temp = UvaPinnedBuf::<f32>::alloc(1).expect("ser_temp");
+        let mut d_ser_topp = UvaPinnedBuf::<f32>::alloc(1).expect("ser_topp");
+        let mut d_ser_rng = UvaPinnedBuf::<f32>::alloc(block).expect("ser_rng");
+        let mut ser_prob_toks = [[0u32; 5]; 8];
+        for s in 0..nb {
+            ser_out_d.as_mut_slice()[0] = first_toks[s];
+            d_ser_temp.as_mut_slice()[0] = temps_h[s];
+            d_ser_topp.as_mut_slice()[0] = top_ps_h[s];
+            d_ser_rng.as_mut_slice().copy_from_slice(&rng_u_h[s * block..(s + 1) * block]);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            for step in 0..block {
+                check_cuda(
+                    // SAFETY: owned buffers outlive stream sync.
+                    unsafe {
+                        ffi::ds_dspark_markov_add_sample_save_meta_f32(
+                            logits_ser_prob_d.as_ptr().cast_mut().add((s * block + step) * vocab),
+                            m_embed_d.as_ptr(),
+                            m_head_d.as_ptr(),
+                            ser_out_d.as_ptr().add(step),
+                            d_ser_temp.as_ptr(),
+                            d_ser_topp.as_ptr(),
+                            d_ser_rng.as_ptr().add(step),
+                            ser_out_d.as_mut_ptr().add(step + 1),
+                            d32(vocab),
+                            d32(rank),
+                            d32(6 + step),
+                            stream.raw(),
+                        )
+                    },
+                    "ser_markov_prob",
+                )
+                .expect("ser prob");
+            }
+            stream.sync().expect("sync ser prob");
+            ser_prob_toks[s].copy_from_slice(&ser_out_d.as_slice()[1..=block]);
+        }
+
+        let mut d_temps = UvaPinnedBuf::<f32>::alloc(nb).expect("d_temps");
+        let mut d_top_ps = UvaPinnedBuf::<f32>::alloc(nb).expect("d_top_ps");
+        let mut d_rng_u = UvaPinnedBuf::<f32>::alloc(nb * block).expect("d_rng_u");
+        d_temps.as_mut_slice().copy_from_slice(&temps_h);
+        d_top_ps.as_mut_slice().copy_from_slice(&top_ps_h);
+        d_rng_u.as_mut_slice().copy_from_slice(&rng_u_h);
+        for (s, &ft) in first_toks.iter().enumerate() {
+            bat_out_d.as_mut_slice()[s * (block + 1)] = ft;
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        for step in 0..block {
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_dspark_markov_add_sample_save_meta_batch_f32(
+                        logits_bat_prob_d.as_ptr().cast_mut().add(step * vocab),
+                        m_embed_d.as_ptr(),
+                        m_head_d.as_ptr(),
+                        bat_out_d.as_ptr().add(step),
+                        d_temps.as_ptr(),
+                        d_top_ps.as_ptr(),
+                        d_rng_u.as_ptr().add(step),
+                        bat_out_d.as_mut_ptr().add(step + 1),
+                        d32(nb),
+                        d32(block * vocab),
+                        d32(block + 1),
+                        d32(block),
+                        d32(vocab),
+                        d32(rank),
+                        d32(12 + step),
+                        d32(block),
+                        stream.raw(),
+                    )
+                },
+                "bat_markov_prob",
+            )
+            .expect("bat prob");
+        }
+        stream.sync().expect("sync bat prob");
+
+        let mut ser_logits_out = vec![0.0f32; nb * block * vocab];
+        let mut bat_logits_out = vec![0.0f32; nb * block * vocab];
+        logits_ser_prob_d.copy_to_host(&mut ser_logits_out, &stream).expect("d2h sp");
+        logits_bat_prob_d.copy_to_host(&mut bat_logits_out, &stream).expect("d2h bp");
+        stream.sync().expect("sync logits");
+        for (s, ser_toks) in ser_prob_toks.iter().enumerate() {
+            let got = &bat_out_d.as_slice()[s * (block + 1) + 1..s * (block + 1) + 1 + block];
+            if temps_h[s] <= 1e-4 {
+                assert_eq!(got, ser_toks, "greedy stream {s} in mixed batch must be bit-exact");
+                let l_base = s * block * vocab;
+                assert_eq!(
+                    &bat_logits_out[l_base..l_base + block * vocab],
+                    &ser_logits_out[l_base..l_base + block * vocab],
+                    "greedy stream {s} Markov logits must be bit-exact"
+                );
+            } else {
+                // Step-0 Markov-augmented logits share identical `first_toks[s]`, so they must be bit-exact.
+                let l0 = s * block * vocab;
+                assert_eq!(
+                    &bat_logits_out[l0..l0 + vocab],
+                    &ser_logits_out[l0..l0 + vocab],
+                    "stochastic stream {s} step-0 Markov logits must be bit-exact"
+                );
+                assert!(
+                    got.iter().all(|&tok| usize::try_from(tok).is_ok_and(|u| u < vocab)),
+                    "stochastic stream {s} emitted out-of-range token: {got:?}"
+                );
+            }
+        }
+
+        // Verify saved DsDistMeta at slots `12 + s * 5 ..` works directly in `ds_dspark_reject_sample_k_reuse_f32`!
+        let target_logits_h: Vec<f32> = (0..(block + 1) * vocab)
+            .map(|_| nar32(rng.next_f64_signed() * 2.5))
+            .collect();
+        let target_logits_d = DeviceBuf::from_slice(&target_logits_h, &stream).expect("target_l");
+        let mut d_draft_ids = UvaPinnedBuf::<u32>::alloc(nb * block).expect("d_draft_ids");
+        let mut d_rej_params = UvaPinnedBuf::<f32>::alloc(8).expect("d_rej_params");
+        let mut d_rej_toks_reuse = UvaPinnedBuf::<u32>::alloc(block + 1).expect("d_rej_toks_reuse");
+        let mut d_rej_cnt_reuse = UvaPinnedBuf::<u32>::alloc(1).expect("d_rej_cnt_reuse");
+        let mut d_rej_toks_ref = UvaPinnedBuf::<u32>::alloc(block + 1).expect("d_rej_toks_ref");
+        let mut d_rej_cnt_ref = UvaPinnedBuf::<u32>::alloc(1).expect("d_rej_cnt_ref");
+        for s in 0..nb {
+            d_draft_ids.as_mut_slice()[s * block..(s + 1) * block]
+                .copy_from_slice(&bat_out_d.as_slice()[s * (block + 1) + 1..s * (block + 1) + 1 + block]);
+        }
+        for s in [1usize, 2, 4, 5, 7] {
+            let p = d_rej_params.as_mut_slice();
+            p[0] = temps_h[s];
+            p[1] = top_ps_h[s];
+            for i in 0..6 {
+                p[2 + i] = nar32((rng.next_f64_signed() * 0.5 + 0.5).clamp(0.05, 0.95));
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            let k_s = (s % 5) + 1;
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_dspark_reject_sample_k_reuse_f32(
+                        target_logits_d.as_ptr(),
+                        logits_bat_prob_d.as_ptr().add(s * block * vocab),
+                        d_draft_ids.as_ptr().add(s * block),
+                        d_rej_params.as_ptr(),
+                        d_rej_toks_reuse.as_mut_ptr(),
+                        d_rej_cnt_reuse.as_mut_ptr(),
+                        d32(k_s),
+                        d32(12 + s * block),
+                        d32(vocab),
+                        stream.raw(),
+                    )
+                },
+                "reject_reuse",
+            )
+            .expect("reject_reuse");
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_dspark_reject_sample_k_f32(
+                        target_logits_d.as_ptr(),
+                        logits_bat_prob_d.as_ptr().add(s * block * vocab),
+                        d_draft_ids.as_ptr().add(s * block),
+                        d_rej_params.as_ptr(),
+                        d_rej_toks_ref.as_mut_ptr(),
+                        d_rej_cnt_ref.as_mut_ptr(),
+                        d32(k_s),
+                        d32(vocab),
+                        stream.raw(),
+                    )
+                },
+                "reject_ref",
+            )
+            .expect("reject_ref");
+            stream.sync().expect("sync reject");
+            let cnt_r = d_rej_cnt_reuse.as_slice()[0];
+            let cnt_e = d_rej_cnt_ref.as_slice()[0];
+            assert_eq!(cnt_r, cnt_e, "reject count mismatch on stream {s}");
+            let cnt_u = usize::try_from(cnt_r).expect("fits usize");
+            assert_eq!(
+                &d_rej_toks_reuse.as_slice()[..cnt_u],
+                &d_rej_toks_ref.as_slice()[..cnt_u],
+                "reject tokens mismatch on stream {s}"
+            );
+        }
+
+        // 3. Confidence head batched equivalence with stride-6 prev_tok_ids vs stride-5 activations
+        let c_hidden = 512usize;
+        let c_hc = 4usize;
+        let c_x: Vec<u16> = (0..nb * block * c_hc * c_hidden)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.4)).to_bits())
+            .collect();
+        let c_pm: Vec<f32> = (0..nb * block * c_hc)
+            .map(|_| nar32(rng.next_f64_signed() * 0.5 + 0.25))
+            .collect();
+        let c_w: Vec<u16> = (0..(c_hidden + rank))
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.25)).to_bits())
+            .collect();
+        let conf_x_dev = DeviceBuf::from_slice(&c_x, &stream).expect("conf_x_dev");
+        let conf_pm_dev = DeviceBuf::from_slice(&c_pm, &stream).expect("conf_pm_dev");
+        let conf_weight_dev = DeviceBuf::from_slice(&c_w, &stream).expect("conf_weight_dev");
+        let mut c_out_bat = UvaPinnedBuf::<f32>::alloc(nb * block).expect("c_out_bat");
+        let mut c_out_ser = UvaPinnedBuf::<f32>::alloc(block).expect("c_out_ser");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_dspark_confidence_hc_batch_f32(
+                    conf_x_dev.as_ptr(),
+                    conf_pm_dev.as_ptr(),
+                    m_embed_d.as_ptr(),
+                    bat_out_d.as_ptr(),
+                    conf_weight_dev.as_ptr(),
+                    c_out_bat.as_mut_ptr(),
+                    d32(nb),
+                    d32(block),
+                    d32(block),
+                    d32(block + 1),
+                    d32(c_hidden),
+                    d32(c_hc),
+                    d32(rank),
+                    d32(vocab),
+                    1.0,
+                    stream.raw(),
+                )
+            },
+            "conf_batch",
+        )
+        .expect("conf_batch");
+        stream.sync().expect("sync conf_batch");
+        for s in 0..nb {
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_dspark_confidence_hc_f32(
+                        conf_x_dev.as_ptr().add(s * block * c_hc * c_hidden),
+                        conf_pm_dev.as_ptr().add(s * block * c_hc),
+                        m_embed_d.as_ptr(),
+                        bat_out_d.as_ptr().add(s * (block + 1)),
+                        conf_weight_dev.as_ptr(),
+                        c_out_ser.as_mut_ptr(),
+                        d32(block),
+                        d32(c_hidden),
+                        d32(c_hc),
+                        d32(rank),
+                        d32(vocab),
+                        1.0,
+                        stream.raw(),
+                    )
+                },
+                "conf_ser",
+            )
+            .expect("conf_ser");
+            stream.sync().expect("sync conf_ser");
+            assert_eq!(
+                &c_out_bat.as_slice()[s * block..(s + 1) * block],
+                c_out_ser.as_slice(),
+                "confidence head mismatch on stream {s}"
+            );
+        }
+
+        println!(
+            "DSPARK_BATCHED_KERNELS_OK nb={nb} V={vocab}: greedy_5step serial={ser_greedy_us:.1}us batched={bat_greedy_us:.1}us speedup={:.2}x",
+            ser_greedy_us / bat_greedy_us
+        );
     }
 }

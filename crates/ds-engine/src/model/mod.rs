@@ -1520,6 +1520,87 @@ pub(crate) fn schedule_dspark_varlen_by_confidence(
     lens
 }
 
+/// Maximum concurrent streams drafted together in one batched `DSpark`-5 CUDA graph.
+pub const DSPARK_MAX_BATCH_STREAMS: usize = 8;
+/// Maximum parallel draft tokens in one batched `DSpark`-5 graph (`8 * 5 = 40`).
+pub const DSPARK_MAX_BATCH_TOKENS: usize = DSPARK_MAX_BATCH_STREAMS * ds41::DSPARK_BLOCK_SIZE;
+
+/// Compact `HBM3e` activation scratch (~9.24 MiB) for batched multi-stream `DSpark`-5 drafting
+/// up to `DSPARK_MAX_BATCH_TOKENS` (`40 = 8 x 5`), independent of `ScratchBuffers::max_batch` (16).
+#[derive(Debug)]
+pub struct DsparkBatchScratch {
+    /// `[40, 4, 5120]` `BF16`
+    pub h_hc: DeviceBuf<u16>,
+    /// `[40, 4, 5120]` `BF16`
+    pub h_hc_alt: DeviceBuf<u16>,
+    /// `[40, 5120]` `BF16`
+    pub h_norm: DeviceBuf<u16>,
+    /// `[40, 4]` `F32`
+    pub pre_mix: DeviceBuf<f32>,
+    /// `[40, 4]` `F32`
+    pub post_mix: DeviceBuf<f32>,
+    /// `[40, 16]` `F32`
+    pub comb_mix: DeviceBuf<f32>,
+    /// `[40, 4]` `F32`
+    pub next_pre_mix: DeviceBuf<f32>,
+    /// `[40, 4]` `F32` initialized to `0.25`
+    pub d_init_pre: DeviceBuf<f32>,
+    /// `[40, 1280]` `BF16`
+    pub qr: DeviceBuf<u16>,
+    /// `[40, 64 * 512]` `BF16`
+    pub q: DeviceBuf<u16>,
+    /// `[40, 8192]` `BF16`
+    pub o_lora: DeviceBuf<u16>,
+    /// `[40, 5120]` `BF16`
+    pub sub_out: DeviceBuf<u16>,
+    /// `[40, 5120]` `F32` (for `b > 16` `MoE` Tensor-Core path)
+    pub sub_out_f32: DeviceBuf<f32>,
+    /// `[40, 128]` `F32`
+    pub gate_logits: DeviceBuf<f32>,
+    /// `[40, 3]` `F32`
+    pub moe_weights: DeviceBuf<f32>,
+    /// `[40, 3]` `I32`
+    pub moe_indices: DeviceBuf<i32>,
+    /// `[40, 4608]` `BF16`
+    pub ffn_gate: DeviceBuf<u16>,
+    /// `[40, 3, 2304]` `BF16`
+    pub moe_act: DeviceBuf<u16>,
+}
+
+impl DsparkBatchScratch {
+    fn alloc(stream: &CudaStream) -> Result<Self> {
+        let m = DSPARK_MAX_BATCH_TOKENS;
+        let d = ds41::HIDDEN_SIZE;
+        let hc = ds41::HC_MULT;
+        let q_dim = ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM;
+        let o_dim = ds41::O_GROUPS * ds41::O_LORA_RANK;
+        let inter = ds41::MOE_INTERMEDIATE_SIZE;
+        let topk = ds41::DSPARK_NUM_EXPERTS_PER_TOK;
+        let init_pre = vec![0.25f32; m * hc];
+        let d_init_pre = DeviceBuf::from_slice(&init_pre, stream)?;
+        Ok(Self {
+            h_hc: DeviceBuf::alloc(m * hc * d)?,
+            h_hc_alt: DeviceBuf::alloc(m * hc * d)?,
+            h_norm: DeviceBuf::alloc(m * d)?,
+            pre_mix: DeviceBuf::alloc(m * hc)?,
+            post_mix: DeviceBuf::alloc(m * hc)?,
+            comb_mix: DeviceBuf::alloc(m * hc * hc)?,
+            next_pre_mix: DeviceBuf::alloc(m * hc)?,
+            d_init_pre,
+            qr: DeviceBuf::alloc(m * (ds41::Q_LORA_RANK + ds41::HEAD_DIM))?,
+            q: DeviceBuf::alloc(m * q_dim)?,
+            o_lora: DeviceBuf::alloc(m * o_dim)?,
+            sub_out: DeviceBuf::alloc(m * d)?,
+            sub_out_f32: DeviceBuf::alloc(m * d)?,
+            gate_logits: DeviceBuf::alloc(m * ds41::DSPARK_N_ROUTED_EXPERTS)?,
+            moe_weights: DeviceBuf::alloc(m * topk)?,
+            moe_indices: DeviceBuf::alloc(m * topk)?,
+            ffn_gate: DeviceBuf::alloc(m * inter * 2)?,
+            moe_act: DeviceBuf::alloc(m * topk * inter)?,
+        })
+    }
+}
+
 /// Complete DeepSeek-V4.1 `DSpark`-5 (3-layer MTP) native draft engine on GB300 SM103.
 #[derive(Debug)]
 pub struct DsparkState {
@@ -1541,8 +1622,12 @@ pub struct DsparkState {
     pub total_experts_per_layer: usize,
     /// Per-draft-token acceptance probabilities `[5]` written inside the captured draft graph.
     pub d_confidence: UvaPinnedBuf<f32>,
+    /// Batched per-stream acceptance probabilities `[8 * 5]` written inside batched draft graphs.
+    pub d_batch_confidence: UvaPinnedBuf<f32>,
     /// 3 MTP layers
     pub layers: Vec<DsparkLayerWeights>,
+    /// Compact `HBM3e` activation scratch for batched multi-stream drafting (`nb in 2..=8`, `M <= 40`).
+    pub batch_scratch: DsparkBatchScratch,
     /// [`max_batch`, 3 * 5120] `BF16`
     pub main_hidden: DeviceBuf<u16>,
     /// [`max_batch`, 5120] `BF16`
@@ -1553,7 +1638,7 @@ pub struct DsparkState {
     pub main_kv_raw: DeviceBuf<u16>,
     /// [3, `max_batch`, 256, 528] `MXFP8`
     pub window_kv: DeviceBuf<u8>,
-    /// `[5, 288]` `FP4-E4M3`
+    /// `[40, 288]` `FP4-E4M3` (shared: B=1 uses `[0..5]`, batched uses `[0..nb*5]`)
     pub self_kv: DeviceBuf<u8>,
     /// [`max_batch`]
     pub d_seed_pos: UvaPinnedBuf<i32>,
@@ -1567,15 +1652,31 @@ pub struct DsparkState {
     pub d_draft_slots: UvaPinnedBuf<i32>,
     /// `[1]`
     pub d_start_pos: UvaPinnedBuf<i32>,
-    /// `[5, 128 + 5]`
+    /// `[40, 128 + 5]` (shared: B=1 uses `[0..5]`, batched uses `[0..nb*5]`)
     pub d_topk_idxs: DeviceBuf<i32>,
     /// `[6]`: `[0]`=`first_tok`, `[1..6]`=draft`[0..5]`
     pub d_out_ids: UvaPinnedBuf<u32>,
+    /// `[40]` batched draft input token IDs (Grace UVA, 0 HBM).
+    pub d_batch_draft_tids: UvaPinnedBuf<u32>,
+    /// `[40]` batched draft position IDs (Grace UVA, 0 HBM).
+    pub d_batch_draft_pos: UvaPinnedBuf<i32>,
+    /// `[40]` batched draft KV slot IDs (Grace UVA, 0 HBM).
+    pub d_batch_draft_slots: UvaPinnedBuf<i32>,
+    /// `[8]` per-stream `start_pos` for batched top-k index construction (Grace UVA, 0 HBM).
+    pub d_batch_start_pos: UvaPinnedBuf<i32>,
+    /// `[8 * 6]` per-stream Markov chain tokens (`[s*6 + 0]` = `first_tok`, `[s*6 + 1..6]` = drafts).
+    pub d_batch_out_ids: UvaPinnedBuf<u32>,
+    /// `[8]` per-stream temperature for batched probabilistic/mixed drafting (Grace UVA, 0 HBM).
+    pub d_batch_prob_temp: UvaPinnedBuf<f32>,
+    /// `[8]` per-stream `top_p` for batched probabilistic/mixed drafting (Grace UVA, 0 HBM).
+    pub d_batch_prob_top_p: UvaPinnedBuf<f32>,
+    /// `[8 * 5]` per-stream uniform RNG draws for batched probabilistic drafting (Grace UVA, 0 HBM).
+    pub d_batch_prob_rng_u: UvaPinnedBuf<f32>,
     /// Persistent Markov-augmented draft logits `[5, vocab]` (2.47 MiB HBM) for B=1 rejection sampling.
     pub draft_logits: DeviceBuf<f32>,
-    /// Multi-stream batched draft logits `[12, vocab]` (5.93 MiB HBM) for B=2..=4 (2x5=10, 3x4=12, 4x3=12).
+    /// Multi-stream batched draft logits `[8 * 5, vocab]` (20.68 MiB HBM) for `B=2..=8`.
     pub draft_logits_batch: DeviceBuf<f32>,
-    /// `[12]`
+    /// `[8 * 5]`
     pub d_batch_draft_ids: UvaPinnedBuf<u32>,
     /// `[1]`
     pub d_prob_temp: UvaPinnedBuf<f32>,
@@ -1583,11 +1684,11 @@ pub struct DsparkState {
     pub d_prob_top_p: UvaPinnedBuf<f32>,
     /// `[5]`
     pub d_prob_rng_u: UvaPinnedBuf<f32>,
-    /// `[8]`: temp, `top_p`, `u_acc[0..5]`, `u_tail`
+    /// `[8 * 8]`: per-stream temp, `top_p`, `u_acc[0..5]`, `u_tail`
     pub d_reject_params: UvaPinnedBuf<f32>,
-    /// `[6]`
+    /// `[8 * 6]`
     pub d_reject_tokens: UvaPinnedBuf<u32>,
-    /// `[1]`
+    /// `[8]`
     pub d_reject_count: UvaPinnedBuf<u32>,
     /// Greedy draft graph, lauched to propose the normal-path token.
     pub draft_graph: Option<CudaGraphExec>,
@@ -1599,6 +1700,10 @@ pub struct DsparkState {
     pub draft_prob_graph_k2: Option<CudaGraphExec>,
     /// Exact non-greedy draft graph for `k = 1` candidated token.
     pub draft_prob_graph_k1: Option<CudaGraphExec>,
+    /// Batched greedy multi-stream draft graphs keyed by `nb` (`2..=8`).
+    pub draft_batch_greedy_graphs: HashMap<usize, CudaGraphExec>,
+    /// Batched probabilistic/mixed multi-stream draft graphs keyed by `(nb, k_steps)`.
+    pub draft_batch_prob_graphs: HashMap<(usize, usize), CudaGraphExec>,
     /// Dedicated B=6 stochastic verify CUDA Graph: L0..L39 + `lm_head` + fused `ds_dspark_reject_sample_f32`
     /// overlapped with `aux_stream` `DSpark` KV seeding (skips dead `argmax` + eliminates 1 CPU sync + 9 ungraphed launches!).
     pub verify_prob_graph_b6: Option<CudaGraphExec>,
@@ -2685,6 +2790,8 @@ impl DsparkState {
         };
         let mut d_confidence = UvaPinnedBuf::<f32>::alloc(ds41::DSPARK_BLOCK_SIZE)?;
         d_confidence.as_mut_slice().fill(1.0);
+        let mut d_batch_confidence = UvaPinnedBuf::<f32>::alloc(DSPARK_MAX_BATCH_TOKENS)?;
+        d_batch_confidence.as_mut_slice().fill(1.0);
 
         let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS; // 128
         let mut free_b = 0usize;
@@ -2886,6 +2993,7 @@ impl DsparkState {
         )?;
         window_kv.zero_async(stream)?;
 
+        let batch_scratch = DsparkBatchScratch::alloc(stream)?;
         Ok(Self {
             main_proj,
             main_norm,
@@ -2896,13 +3004,15 @@ impl DsparkState {
             hbm_experts_per_layer: hbm_exp,
             total_experts_per_layer: n_exp,
             d_confidence,
+            d_batch_confidence,
             layers,
+            batch_scratch,
             main_hidden: DeviceBuf::alloc(max_batch * 3 * ds41::HIDDEN_SIZE)?,
             main_x_raw: DeviceBuf::alloc(max_batch * ds41::HIDDEN_SIZE)?,
             main_x: DeviceBuf::alloc(max_batch * ds41::HIDDEN_SIZE)?,
             main_kv_raw: DeviceBuf::alloc(max_batch * ds41::HEAD_DIM)?,
             window_kv,
-            self_kv: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * COMP_KV_BYTES)?,
+            self_kv: DeviceBuf::alloc(DSPARK_MAX_BATCH_TOKENS * COMP_KV_BYTES)?,
             d_seed_pos: UvaPinnedBuf::alloc(max_batch)?,
             d_seed_slots: UvaPinnedBuf::alloc(max_batch)?,
             d_draft_tids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
@@ -2910,23 +3020,39 @@ impl DsparkState {
             d_draft_slots: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
             d_start_pos: UvaPinnedBuf::alloc(1)?,
             d_topk_idxs: DeviceBuf::alloc(
-                ds41::DSPARK_BLOCK_SIZE * (ds41::SLIDING_WINDOW + ds41::DSPARK_BLOCK_SIZE),
+                DSPARK_MAX_BATCH_TOKENS * (ds41::SLIDING_WINDOW + ds41::DSPARK_BLOCK_SIZE),
             )?,
             d_out_ids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE + 1)?,
+            d_batch_draft_tids: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
+            d_batch_draft_pos: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
+            d_batch_draft_slots: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
+            d_batch_start_pos: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
+            d_batch_out_ids: UvaPinnedBuf::alloc(
+                DSPARK_MAX_BATCH_STREAMS * (ds41::DSPARK_BLOCK_SIZE + 1),
+            )?,
+            d_batch_prob_temp: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
+            d_batch_prob_top_p: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
+            d_batch_prob_rng_u: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
             draft_logits: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE)?,
-            draft_logits_batch: DeviceBuf::alloc(8 * ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE)?,
-            d_batch_draft_ids: UvaPinnedBuf::alloc(8 * ds41::DSPARK_BLOCK_SIZE)?,
+            draft_logits_batch: DeviceBuf::alloc(
+                DSPARK_MAX_BATCH_TOKENS * ds41::VOCAB_SIZE,
+            )?,
+            d_batch_draft_ids: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_TOKENS)?,
             d_prob_temp: UvaPinnedBuf::alloc(1)?,
             d_prob_top_p: UvaPinnedBuf::alloc(1)?,
             d_prob_rng_u: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_reject_params: UvaPinnedBuf::alloc(8 * 8)?,
-            d_reject_tokens: UvaPinnedBuf::alloc(8 * (ds41::DSPARK_BLOCK_SIZE + 1))?,
-            d_reject_count: UvaPinnedBuf::alloc(8)?,
+            d_reject_params: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS * 8)?,
+            d_reject_tokens: UvaPinnedBuf::alloc(
+                DSPARK_MAX_BATCH_STREAMS * (ds41::DSPARK_BLOCK_SIZE + 1),
+            )?,
+            d_reject_count: UvaPinnedBuf::alloc(DSPARK_MAX_BATCH_STREAMS)?,
             draft_graph: None,
             draft_prob_graph: None,
             draft_prob_graph_k3: None,
             draft_prob_graph_k2: None,
             draft_prob_graph_k1: None,
+            draft_batch_greedy_graphs: HashMap::new(),
+            draft_batch_prob_graphs: HashMap::new(),
             verify_prob_graph_b6: None,
             seed_graphs: HashMap::new(),
         })

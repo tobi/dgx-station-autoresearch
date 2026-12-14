@@ -1226,11 +1226,12 @@ impl EngineHandle {
                                 }
 
                                 // Batched multi-stream confidence-scheduled dynamic varlen DSpark decode
-                                // for `B in 2..=4` (budget: B=2 -> 12, B=3 -> 15, B=4 -> 16 verify tokens,
-                                // >= 4 tokens/stream). At B >= 5, serial drafting (~4.5ms) + B=16 verify
-                                // (~17.6ms) gives <2.7 tok/stream and loses to fast B=5/6 AR=1 (~9.7ms).
+                                // for `B in 2..=8` (budget: B=2 -> 12, B=3 -> 15, B=4..=8 -> 16 verify tokens).
+                                // All `B` streams draft together in ONE `B x 5` CUDA graph (reading the 6.7 GiB
+                                // 3-layer MTP weights + `lm_head` once per round), so batched DSpark stays faster
+                                // than AR=1 all the way up to `B = 8`.
                                 if !any_constrained
-                                    && (2..=4).contains(&decode_indices.len())
+                                    && (2..=8).contains(&decode_indices.len())
                                     && r.has_dspark()
                                     && r.scratch_max_batch() >= 16
                                 {
@@ -1298,7 +1299,11 @@ impl EngineHandle {
                                                             kind: match nb {
                                                                 2 => "decode_dspark_b2",
                                                                 3 => "decode_dspark_b3",
-                                                                _ => "decode_dspark_b4",
+                                                                4 => "decode_dspark_b4",
+                                                                5 => "decode_dspark_b5",
+                                                                6 => "decode_dspark_b6",
+                                                                7 => "decode_dspark_b7",
+                                                                _ => "decode_dspark_b8",
                                                             },
                                                             active: active.len(),
                                                             waiting: waiting.len(),
@@ -1384,8 +1389,8 @@ impl EngineHandle {
                                     None
                                 } else if !r.has_dspark() {
                                     Some("no_dspark")
-                                } else if nb > 3 {
-                                    Some("batch_gt_3")
+                                } else if nb > 8 {
+                                    Some("batch_gt_8")
                                 } else if trace_dspark_synced < nb {
                                     Some("not_synced")
                                 } else {

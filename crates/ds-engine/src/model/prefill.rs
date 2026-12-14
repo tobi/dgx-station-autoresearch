@@ -2272,42 +2272,20 @@ impl Gb300ModelRunner {
         flight.set_subop(FlightSubop::DsparkDraft);
 
         let t0 = Instant::now();
-        let mut all_drafts: Vec<[u32; 5]> = Vec::with_capacity(nb);
-        let mut raw_confs: Vec<[f32; 5]> = Vec::with_capacity(nb);
-        let mut cal_confs: Vec<[f32; 5]> = Vec::with_capacity(nb);
         let mut max_extra: Vec<usize> = Vec::with_capacity(nb);
         let vocab = ds41::VOCAB_SIZE;
         let k_prob_draft = ds41::DSPARK_BLOCK_SIZE; // 5 (fixed stride in 8x5 draft_logits_batch)
-        for (s_idx, it) in items.iter_mut().enumerate() {
+        for it in items.iter() {
             let room = self.scratch.max_seq_len.saturating_sub(it.pos + 1);
             ensure!(it.pos > 0 && room >= 1);
             let cap = room.min(it.max_emit.saturating_sub(1)).min(5);
             max_extra.push(cap);
-            let draft = if it.temperature > 1e-4 {
-                let k_stream = self.dspark_controller.choose_batch_draft_k(cap);
-                let d = self.dspark_draft_k_prob(
-                    it.seq_slot,
-                    count_i32(it.pos - 1),
-                    it.tok_cur,
-                    it.temperature,
-                    it.top_p,
-                    &mut it.rng_state,
-                    k_stream,
-                    Some(s_idx),
-                )?;
-                let dsp = self.dspark.as_mut().context("dspark not loaded")?;
-                let b_ids = dsp.d_batch_draft_ids.as_mut_slice();
-                b_ids[s_idx * k_prob_draft..s_idx * k_prob_draft + k_stream]
-                    .copy_from_slice(&d[..k_stream]);
-                d
-            } else {
-                self.dspark_draft_5(it.seq_slot, count_i32(it.pos - 1), it.tok_cur)?
-            };
-            let rc = self.dspark_last_confidences();
-            cal_confs.push(self.dspark_controller.calibrate_confidences(rc));
-            raw_confs.push(rc);
-            all_drafts.push(draft);
         }
+        let (all_drafts, raw_confs) = self.dspark_draft_batch(items, &max_extra)?;
+        let cal_confs: Vec<[f32; 5]> = raw_confs
+            .iter()
+            .map(|&rc| self.dspark_controller.calibrate_confidences(rc))
+            .collect();
         let draft_us = total_u64(t0.elapsed().as_micros());
 
         let verify_lens = schedule_dspark_varlen_by_confidence(total_budget, &cal_confs, &max_extra);
@@ -2368,9 +2346,12 @@ impl Gb300ModelRunner {
             &row_top_ps,
             &mut step_rng,
         )?;
-        if let Some(first) = items.first_mut()
-            && verify_lens[0] == 1
-            && first.temperature > 1e-4
+        let any_vlen1_stochastic = verify_lens
+            .iter()
+            .enumerate()
+            .any(|(i, &vl)| vl == 1 && items[i].temperature > 1e-4);
+        if any_vlen1_stochastic
+            && let Some(first) = items.first_mut()
         {
             first.rng_state = step_rng;
         }

@@ -545,12 +545,34 @@ int ds_build_dspark_topk_idxs(
     int block_size,
     ds_stream_t stream);
 
+int ds_build_dspark_topk_idxs_batch(
+    const int32_t* start_pos_ptr,
+    int32_t* topk_idxs,
+    int window_size,
+    int ring_cap,
+    int block_size,
+    int n_streams,
+    ds_stream_t stream);
+
 int ds_dspark_markov_add_argmax_f32(
     float* logits_row,
     const uint16_t* m_embed,
     const uint16_t* m_head,
     const uint32_t* prev_tok_ptr,
     uint32_t* out_tok_ptr,
+    int vocab,
+    int rank,
+    ds_stream_t stream);
+
+int ds_dspark_markov_add_argmax_batch_f32(
+    float* logits_base,
+    const uint16_t* m_embed,
+    const uint16_t* m_head,
+    const uint32_t* prev_toks,
+    uint32_t* out_toks,
+    int n_streams,
+    int row_stride,
+    int tok_stride,
     int vocab,
     int rank,
     ds_stream_t stream);
@@ -1284,6 +1306,25 @@ int ds_dspark_markov_add_sample_save_meta_f32(
     int save_meta_slot,          // >= 0 saves DsDistMeta to g_mb_ws->meta[save_meta_slot]
     ds_stream_t stream);
 
+int ds_dspark_markov_add_sample_save_meta_batch_f32(
+    float* logits_base,          // [n_streams, row_stride] updated in-place with Markov bigram
+    const uint16_t* m_embed,     // [vocab, rank] BF16
+    const uint16_t* m_head,      // [vocab, rank] BF16
+    const uint32_t* prev_toks,   // [n_streams * tok_stride]
+    const float* temps,          // [n_streams]
+    const float* top_ps,         // [n_streams]
+    const float* rng_u,          // [n_streams * rng_stride]
+    uint32_t* out_toks,          // [n_streams * tok_stride]
+    int n_streams,
+    int row_stride,
+    int tok_stride,
+    int rng_stride,
+    int vocab,
+    int rank,
+    int save_meta_base,          // >= 0 saves stream s to g_mb_ws->meta[save_meta_base + s * save_meta_stride]
+    int save_meta_stride,
+    ds_stream_t stream);
+
 int ds_dspark_markov_add_sample_f32(
     float* logits_row,           // [vocab] updated in-place with Markov bigram
     const uint16_t* m_embed,     // [vocab, rank] BF16
@@ -1386,6 +1427,24 @@ int ds_dspark_confidence_hc_f32(
     const uint16_t* conf_weight,
     float* out_conf,
     int k_steps,
+    int hidden,
+    int hc_mult,
+    int markov_rank,
+    int vocab,
+    float temperature,
+    ds_stream_t stream);
+
+int ds_dspark_confidence_hc_batch_f32(
+    const uint16_t* x_hc,
+    const float* pre_mix,
+    const uint16_t* markov_embed,
+    const uint32_t* prev_tok_ids,
+    const uint16_t* conf_weight,
+    float* out_conf,
+    int n_streams,
+    int k_steps,
+    int block_size,
+    int prev_tok_stride,
     int hidden,
     int hc_mult,
     int markov_rank,
