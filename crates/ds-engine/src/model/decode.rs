@@ -1,6 +1,6 @@
 
 use crate::alined::alined_slice_mut;
-use super::{ensure, Gb300ModelRunner, Result, ds41, save_hot_expert_cache, idx_usize, EXP_STRIDE, pack_expert_into_slot, ffi, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF, check_cuda, GB300_ACTUAL_MAX_CONTEXT_TOKENS, validate_forward_step_inputs, CudaGraphExec, init_rng_state, Context, validate_forward_real_step_inputs, FlightGuard, FlightPhase, FlightSubop, uva_store_release, EngramHasher, UvaPinnedBuf, bf16, EngramFlagGuard, next_uniform_f32, MAX_RUNNER_TOKENS, CudaStream, WINDOW_RING_CAP};
+use super::{ensure, Gb300ModelRunner, Result, ds41, save_hot_expert_cache, idx_usize, EXP_STRIDE, pack_expert_into_slot, ffi, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF, check_cuda, GB300_ACTUAL_MAX_CONTEXT_TOKENS, validate_forward_step_inputs, CudaGraphExec, init_rng_state, Context, validate_forward_real_step_inputs, FlightGuard, FlightPhase, FlightSubop, uva_store_release, EngramHasher, UvaPinnedBuf, bf16, EngramFlagGuard, next_uniform_f32, MAX_RUNNER_TOKENS, CudaStream, WINDOW_RING_CAP, LmHeadMode, PROGRESSIVE_LM_HEAD_MAX_M, is_progressive_lm_head_eligible};
 use crate::nums::{addr_ptr, count_i32, dim_usize, dim_i16, id_usize};
 
 
@@ -303,15 +303,22 @@ impl Gb300ModelRunner {
 
         if !self.graphs.contains_key(&b) {
             let n_layers = self.layers.len();
+            let lm_head_mode = if self.progressive_lm_head.is_some()
+                && b <= PROGRESSIVE_LM_HEAD_MAX_M
+            {
+                LmHeadMode::ProgressiveMxfp8Greedy
+            } else {
+                LmHeadMode::FullLogitsArgmax
+            };
             for lid in 0..n_layers {
                 self.record_layer_pre_moe(lid, b, false, &self.stream)?;
-                self.record_layer_post_moe(lid, b, false, &self.stream)?;
+                self.record_layer_post_moe_opts(lid, b, false, lm_head_mode, &self.stream)?;
             }
             self.stream.sync()?;
             let graph = CudaGraphExec::capture(&self.stream, |st| {
                 for lid in 0..n_layers {
                     self.record_layer_pre_moe(lid, b, false, st)?;
-                    self.record_layer_post_moe(lid, b, false, st)?;
+                    self.record_layer_post_moe_opts(lid, b, false, lm_head_mode, st)?;
                 }
                 Ok(())
             })?;
@@ -526,14 +533,30 @@ impl Gb300ModelRunner {
         let mask_rows = self.logit_mask_rows;
         self.logit_mask_rows = 0;
         let is_greedy = temperatures.iter().all(|&t| t <= 1e-4);
+        let use_prog = self.progressive_lm_head.is_some()
+            && is_progressive_lm_head_eligible(b, is_greedy, mask_rows > 0);
+        let lm_head_mode = if use_prog {
+            LmHeadMode::ProgressiveMxfp8Greedy
+        } else {
+            LmHeadMode::FullLogitsArgmax
+        };
+        let graph_hit = if use_prog {
+            self.real_graphs_prog.contains_key(&b)
+        } else {
+            self.real_graphs.contains_key(&b)
+        };
 
         // 2. Lazily capture whole-step real-KV CUDA Graph per batch size, OR launch warm graph FIRST
         //    and overlap Grace-CPU Engram gathers + previous-step post-processing behind GPU L0..L39!
-        if self.real_graphs.contains_key(&b) {
+        if graph_hit {
             if !self.pending_swaps.is_empty() {
                 self.commit_completed_hot_swaps()?;
             }
-            self.real_graphs[&b].launch(&self.stream)?;
+            if use_prog {
+                self.real_graphs_prog[&b].launch(&self.stream)?;
+            } else {
+                self.real_graphs[&b].launch(&self.stream)?;
+            }
             // Flush graph pushbuffer doorbell immediately so GPU starts Layer 0 before CPU gathers Engram!
             let _ = self.stream.is_idle();
             flight.set_subop(FlightSubop::EngramGather);
@@ -652,17 +675,21 @@ impl Gb300ModelRunner {
             let n_layers = self.layers.len();
             for lid in 0..n_layers {
                 self.record_layer_pre_moe(lid, b, true, &self.stream)?;
-                self.record_layer_post_moe(lid, b, true, &self.stream)?;
+                self.record_layer_post_moe_opts(lid, b, true, lm_head_mode, &self.stream)?;
             }
             self.stream.sync()?;
             let graph = CudaGraphExec::capture(&self.stream, |st| {
                 for lid in 0..n_layers {
                     self.record_layer_pre_moe(lid, b, true, st)?;
-                    self.record_layer_post_moe(lid, b, true, st)?;
+                    self.record_layer_post_moe_opts(lid, b, true, lm_head_mode, st)?;
                 }
                 Ok(())
             })?;
-            self.real_graphs.insert(b, graph);
+            if use_prog {
+                self.real_graphs_prog.insert(b, graph);
+            } else {
+                self.real_graphs.insert(b, graph);
+            }
             if self.head_weight.is_some() {
                 let s = self.stream.raw();
                 let vocab = ds41::VOCAB_SIZE;
@@ -886,13 +913,13 @@ impl Gb300ModelRunner {
             let n_layers = self.layers.len();
             for lid in 0..n_layers {
                 self.record_layer_pre_moe(lid, b, true, &self.stream)?;
-                self.record_layer_post_moe_opts(lid, b, true, true, &self.stream)?;
+                self.record_layer_post_moe_opts(lid, b, true, LmHeadMode::DsparkRejectB6, &self.stream)?;
             }
             self.stream.sync()?;
             let graph = CudaGraphExec::capture(&self.stream, |st| {
                 for lid in 0..n_layers {
                     self.record_layer_pre_moe(lid, b, true, st)?;
-                    self.record_layer_post_moe_opts(lid, b, true, true, st)?;
+                    self.record_layer_post_moe_opts(lid, b, true, LmHeadMode::DsparkRejectB6, st)?;
                 }
                 Ok(())
             })?;

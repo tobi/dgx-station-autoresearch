@@ -1,6 +1,6 @@
 use crate::nums::{count_i32, dim_i16, size_f32};
 
-use super::{Gb300ModelRunner, CudaStream, Result, ds41, check_cuda, ffi, WINDOW_RING_CAP, EXP_STRIDE, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF};
+use super::{Gb300ModelRunner, CudaStream, Result, ds41, check_cuda, ffi, WINDOW_RING_CAP, EXP_STRIDE, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF, LmHeadMode, PROGRESSIVE_LM_HEAD_MAX_M, PROGRESSIVE_LM_HEAD_MAX_CANDS};
 
 impl Gb300ModelRunner {
     /// Record the pre-MoE portion of layer `lid` (static pointers -> 100% CUDA Graph capturable!).
@@ -1233,15 +1233,15 @@ impl Gb300ModelRunner {
     /// Record the post-MoE portion of layer `lid` (cross-layer fused `hc_post` + `next_attn_norm` / `final_norm`!).
     #[expect(
         clippy::fn_params_excessive_bools,
-        reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
+        reason = "the flag selects real-KV vs probe path for the same stage"
     )]
     pub(super) fn record_layer_post_moe(&self, lid: usize, b: usize, real_kv: bool, stream: &CudaStream) -> Result<()> {
-        self.record_layer_post_moe_opts(lid, b, real_kv, false, stream)
+        self.record_layer_post_moe_opts(lid, b, real_kv, LmHeadMode::FullLogitsArgmax, stream)
     }
 
     #[expect(
         clippy::fn_params_excessive_bools,
-        reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
+        reason = "the flag selects real-KV vs probe path for the same stage"
     )]
     #[expect(
         clippy::too_many_lines,
@@ -1252,7 +1252,7 @@ impl Gb300ModelRunner {
         lid: usize,
         b: usize,
         real_kv: bool,
-        fuse_dspark_reject_b6: bool,
+        lm_head_mode: LmHeadMode,
         stream: &CudaStream,
     ) -> Result<()> {
         let d = count_i32(ds41::HIDDEN_SIZE);
@@ -1447,58 +1447,92 @@ impl Gb300ModelRunner {
                 self.ev_join_ffn.record(&self.aux_stream)?;
             }
             if let Some(ref head) = self.head_weight {
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_cublaslt_bf16_gemm_f32(
-                            self.scratch.h_norm.as_ptr(),
-                            head.as_ptr(),
-                            self.scratch.logits.as_ptr().cast_mut(),
-                            count_i32(b),
-                            count_i32(ds41::VOCAB_SIZE),
-                            d,
-                            s,
-                        )
-                    },
-                    "lm_head",
-                )?;
-                if fuse_dspark_reject_b6 {
-                    if let Some(ref dsp) = self.dspark {
-                        check_cuda(
-                            #[expect(
-                                clippy::multiple_unsafe_ops_per_block,
-                                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                            )]
-                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                            unsafe {
-                                ffi::ds_dspark_reject_sample_b6_reuse_f32(
-                                    self.scratch.logits.as_ptr(),
-                                    dsp.draft_logits.as_ptr(),
-                                    dsp.d_out_ids.as_ptr().add(1),
-                                    dsp.d_reject_params.as_ptr(),
-                                    dsp.d_reject_tokens.as_ptr().cast_mut(),
-                                    dsp.d_reject_count.as_ptr().cast_mut(),
-                                    count_i32(ds41::VOCAB_SIZE),
-                                    s,
-                                )
-                            },
-                            "ds_dspark_reject_sample_b6_reuse_fused",
-                        )?;
-                    }
+                if lm_head_mode == LmHeadMode::ProgressiveMxfp8Greedy
+                    && b <= PROGRESSIVE_LM_HEAD_MAX_M
+                    && let Some(ref prog) = self.progressive_lm_head
+                {
+                    check_cuda(
+                        // SAFETY: all device buffers are owned by `self` and sized for `b <= PROGRESSIVE_LM_HEAD_MAX_M` and `ds41::VOCAB_SIZE x ds41::HIDDEN_SIZE`.
+                        unsafe {
+                            ffi::ds_progressive_lm_head_select_mxfp8_bf16(
+                                self.scratch.h_norm.as_ptr(),
+                                head.as_ptr(),
+                                prog.w_mxfp8.as_ptr(),
+                                prog.w_scale_swizzled.as_ptr(),
+                                prog.w_row_meta.as_ptr(),
+                                prog.ws_x_norm.as_ptr().cast_mut(),
+                                prog.ws_x_err.as_ptr().cast_mut(),
+                                prog.ws_floor_key.as_ptr().cast_mut(),
+                                prog.ws_coarse_bf16.as_ptr().cast_mut(),
+                                prog.ws_cand_ids.as_ptr().cast_mut(),
+                                prog.ws_cand_count.as_ptr().cast_mut(),
+                                self.scratch.out_ids.as_ptr().cast_mut(),
+                                std::ptr::null_mut(),
+                                count_i32(b),
+                                count_i32(ds41::VOCAB_SIZE),
+                                d,
+                                count_i32(PROGRESSIVE_LM_HEAD_MAX_CANDS),
+                                0.0,
+                                0,
+                                s,
+                            )
+                        },
+                        "progressive_lm_head_mxfp8",
+                    )?;
                 } else {
                     check_cuda(
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
-                            ffi::ds_argmax_f32(
-                                self.scratch.logits.as_ptr(),
-                                self.scratch.out_ids.as_ptr().cast_mut(),
+                            ffi::ds_cublaslt_bf16_gemm_f32(
+                                self.scratch.h_norm.as_ptr(),
+                                head.as_ptr(),
+                                self.scratch.logits.as_ptr().cast_mut(),
                                 count_i32(b),
                                 count_i32(ds41::VOCAB_SIZE),
+                                d,
                                 s,
                             )
                         },
-                        "argmax",
+                        "lm_head",
                     )?;
+                    if lm_head_mode == LmHeadMode::DsparkRejectB6 {
+                        if let Some(ref dsp) = self.dspark {
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                                )]
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                unsafe {
+                                    ffi::ds_dspark_reject_sample_b6_reuse_f32(
+                                        self.scratch.logits.as_ptr(),
+                                        dsp.draft_logits.as_ptr(),
+                                        dsp.d_out_ids.as_ptr().add(1),
+                                        dsp.d_reject_params.as_ptr(),
+                                        dsp.d_reject_tokens.as_ptr().cast_mut(),
+                                        dsp.d_reject_count.as_ptr().cast_mut(),
+                                        count_i32(ds41::VOCAB_SIZE),
+                                        s,
+                                    )
+                                },
+                                "ds_dspark_reject_sample_b6_reuse_fused",
+                            )?;
+                        }
+                    } else {
+                        check_cuda(
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_argmax_f32(
+                                    self.scratch.logits.as_ptr(),
+                                    self.scratch.out_ids.as_ptr().cast_mut(),
+                                    count_i32(b),
+                                    count_i32(ds41::VOCAB_SIZE),
+                                    s,
+                                )
+                            },
+                            "argmax",
+                        )?;
+                    }
                 }
             }
             if overlap_dspark_seed {

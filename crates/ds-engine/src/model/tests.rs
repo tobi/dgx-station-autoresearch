@@ -746,3 +746,36 @@
         assert_eq!(batch_chunk_tile_range(b_only_40, 2), Some((302, 303)));
         assert_eq!(batch_chunk_tile_range(b_only_40, 3), None);
     }
+
+    #[test]
+    fn progressive_lm_head_mxfp8_hbm_gating_and_eligibility() {
+        let needed = ProgressiveLmHeadMxfp8::hbm_bytes(ds41::VOCAB_SIZE, ds41::HIDDEN_SIZE);
+        // DeepSeek-V4.1 129,280 x 5,120: 631.25 MiB FP8 + 19.73 MiB swizzled scales + 1 MiB meta + ~4 MiB workspace ~= 656 MiB.
+        assert!(needed > 650 * 1024 * 1024 && needed < 665 * 1024 * 1024);
+
+        // Must reject whenever free HBM would dip below the 2 GiB safety reserve.
+        assert!(!should_alloc_progressive_lm_head(0, needed));
+        assert!(!should_alloc_progressive_lm_head(
+            PROGRESSIVE_LM_HEAD_HBM_RESERVE_BYTES + needed - 1,
+            needed
+        ));
+        assert!(should_alloc_progressive_lm_head(
+            PROGRESSIVE_LM_HEAD_HBM_RESERVE_BYTES + needed,
+            needed
+        ));
+        assert!(!should_alloc_progressive_lm_head(usize::MAX, usize::MAX));
+
+        // Eligibility: greedy + unmasked + 1..=16 ONLY.
+        assert!(!is_progressive_lm_head_eligible(0, true, false));
+        for b in 1..=PROGRESSIVE_LM_HEAD_MAX_M {
+            assert!(is_progressive_lm_head_eligible(b, true, false));
+            assert!(!is_progressive_lm_head_eligible(b, false, false));
+            assert!(!is_progressive_lm_head_eligible(b, true, true));
+            assert!(!is_progressive_lm_head_eligible(b, false, true));
+        }
+        assert!(!is_progressive_lm_head_eligible(
+            PROGRESSIVE_LM_HEAD_MAX_M + 1,
+            true,
+            false
+        ));
+    }

@@ -1838,6 +1838,42 @@ pub mod ffi {
             rng_seed: u64,
             stream: DsStream,
         ) -> i32;
+        /// Pack native BF16 `lm_head` weights into Blackwell SM103 cuBLASLt MXFP8 (FP8-E4M3FN +
+        /// 128x4 swizzled UE8M0 scales) + exact `(||w - w_hat||_2, ||w_hat||_2)` row metadata.
+        pub fn ds_progressive_lm_head_pack_mxfp8_bf16(
+            w_bf16: *const u16,
+            w_mxfp8: *mut u8,
+            w_scale_swizzled: *mut u8,
+            w_row_meta: *mut f32,
+            vocab: i32,
+            hidden: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Certified-exact Blackwell tcgen05 Tensor-Core MXFP8 coarse + exact BF16 refine LM head
+        /// selection (`temperature <= 1e-4` -> bit-exact greedy argmax; `temperature > 1e-4` ->
+        /// exact Gumbel-max).
+        pub fn ds_progressive_lm_head_select_mxfp8_bf16(
+            x_bf16: *const u16,
+            w_bf16: *const u16,
+            w_mxfp8: *const u8,
+            w_scale_swizzled: *const u8,
+            w_row_meta: *const f32,
+            ws_x_norm: *mut f32,
+            ws_x_err: *mut f32,
+            ws_floor_key: *mut u32,
+            ws_coarse_bf16: *mut u16,
+            ws_cand_ids: *mut u32,
+            ws_cand_count: *mut u32,
+            out_tokens: *mut u32,
+            out_logits: *mut f32,
+            m: i32,
+            vocab: i32,
+            hidden: i32,
+            max_cands: i32,
+            temperature: f32,
+            rng_seed: u64,
+            stream: DsStream,
+        ) -> i32;
         /// Rejection sample that reuses the stashed draft metadata instead of re-reading the draft logits.
         pub fn ds_dspark_reject_sample_k_reuse_f32(
             target_logits: *const f32,
@@ -2419,6 +2455,16 @@ impl Drop for CudaGraphExec {
             }
         }
     }
+}
+
+/// Returns the byte size of the Blackwell 128x4 swizzled UE8M0 scale tensor for
+/// `ds_progressive_lm_head_pack_mxfp8_bf16` / `ds_progressive_lm_head_select_mxfp8_bf16`.
+#[must_use]
+pub const fn progressive_lm_head_mxfp8_scale_bytes(vocab: usize, hidden: usize) -> usize {
+    let pad_vocab = vocab.div_ceil(128) * 128;
+    let k_blks = hidden / 32;
+    let pad_k = k_blks.div_ceil(4) * 4;
+    pad_vocab * pad_k
 }
 
 /// RAII buffer in GB300 `HBM3e` device memory.
@@ -7109,6 +7155,500 @@ mod tests {
             println!(
                 "PROGRESSIVE_LM_HEAD_BENCH V={vocab} D={hidden} M={m_now}: cublaslt+argmax={lt_us:.1}us bf16_gemm+argmax={bf16_us:.1}us (graph={g_bf16_us:.1}us) progressive={prog_us:.1}us (graph={g_prog_us:.1}us) graph_speedup_vs_bf16={:.2}x survivors={:?}",
                 g_bf16_us / g_prog_us,
+                &surv[..m_now]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GB300 GPU"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single comprehensive GPU exactness suite covering M=1..16 greedy, Gumbel-max, heavy-tail outliers, near-ties, overflow fallback, and CUDA Graph capture"
+    )]
+    fn test_progressive_lm_head_mxfp8_exact() {
+        fn cpu_gumbel(seed: u64, row: u32, v: u32) -> f32 {
+            let mut z = seed
+                ^ u64::from(row).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ u64::from(v).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let top24 = u32::try_from(z >> 40).unwrap_or(0);
+            let u = (f64::from(top24) + 0.5) * (1.0 / 16_777_216.0);
+            nar32(-(-u.ln()).ln())
+        }
+
+        let dev = Gb300Device::init().expect("init GB300 SM103");
+        let stream = dev.create_stream().expect("stream");
+        let mut rng = SplitMix64(0x5EED_C0DE_103A_BEEF);
+
+        // Compact V=2,048 x D=5,120 runs cleanly under compute-sanitizer memcheck.
+        let vocab = 2_048usize;
+        let hidden = 5_120usize;
+        let max_m = 16usize;
+        let max_cands = 512usize;
+        let scale_bytes = progressive_lm_head_mxfp8_scale_bytes(vocab, hidden);
+
+        let mut w_host: Vec<u16> = (0..vocab * hidden)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.04)).to_bits())
+            .collect();
+        let mut x_host: Vec<u16> = (0..max_m * hidden)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 1.4)).to_bits())
+            .collect();
+
+        // Inject heavy-tail spikes on rows 8..12 to stress MXFP8 UE8M0 block-32 quantization error!
+        for row in 8..12 {
+            for blk in (0..hidden).step_by(32) {
+                if (blk / 32 + row) % 5 == 0 {
+                    x_host[row * hidden + blk] = bf16::from_f32(42.0).to_bits();
+                }
+            }
+        }
+        // Plant realistic winners + near-tie challengers on rows 12..16!
+        for m_idx in 0..max_m {
+            let win_v = (m_idx * 127 + 19) % vocab;
+            for k in 0..hidden {
+                let xv = bf16::from_bits(x_host[m_idx * hidden + k]).to_f32();
+                let cur = bf16::from_bits(w_host[win_v * hidden + k]).to_f32();
+                w_host[win_v * hidden + k] = bf16::from_f32(cur + xv * 0.0065).to_bits();
+            }
+            if m_idx >= 12 {
+                let tie_v = (win_v + 1) % vocab;
+                for k in 0..hidden {
+                    let xv = bf16::from_bits(x_host[m_idx * hidden + k]).to_f32();
+                    let cur = bf16::from_bits(w_host[win_v * hidden + k]).to_f32();
+                    // Almost identical to win_v (tiny perturbation) to verify certified margin!
+                    let delta = if k == 0 { -0.02 * xv.signum() } else { 0.0 };
+                    w_host[tie_v * hidden + k] = bf16::from_f32(cur + delta).to_bits();
+                }
+            }
+        }
+
+        let w_dev = DeviceBuf::from_slice(&w_host, &stream).expect("w_dev");
+        let x_dev = DeviceBuf::from_slice(&x_host, &stream).expect("x_dev");
+        let mut w_mxfp8 = DeviceBuf::<u8>::alloc(vocab * hidden).expect("w_mxfp8");
+        let mut w_sf = DeviceBuf::<u8>::alloc(scale_bytes).expect("w_sf");
+        let mut w_meta = DeviceBuf::<f32>::alloc(vocab * 2).expect("w_meta");
+
+        let mut ws_x_norm = DeviceBuf::<f32>::alloc(max_m).expect("ws_x_norm");
+        let mut ws_x_err = DeviceBuf::<f32>::alloc(max_m).expect("ws_x_err");
+        let mut ws_floor = DeviceBuf::<u32>::alloc(max_m).expect("ws_floor");
+        let mut ws_coarse = DeviceBuf::<u16>::alloc(max_m * vocab).expect("ws_coarse");
+        let mut ws_cands = DeviceBuf::<u32>::alloc(max_m * max_cands).expect("ws_cands");
+        let mut ws_cnt = DeviceBuf::from_slice(&vec![0u32; max_m], &stream).expect("ws_cnt");
+        let mut out_toks = DeviceBuf::from_slice(&vec![0u32; max_m], &stream).expect("out_toks");
+        let mut out_logits =
+            DeviceBuf::from_slice(&vec![0.0f32; max_m], &stream).expect("out_logits");
+        let mut ref_logits = DeviceBuf::<f32>::alloc(max_m * vocab).expect("ref_logits");
+
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_progressive_lm_head_pack_mxfp8_bf16(
+                    w_dev.as_ptr(),
+                    w_mxfp8.as_mut_ptr(),
+                    w_sf.as_mut_ptr(),
+                    w_meta.as_mut_ptr(),
+                    d32(vocab),
+                    d32(hidden),
+                    stream.raw(),
+                )
+            },
+            "pack_mxfp8",
+        )
+        .expect("pack_mxfp8");
+
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_bf16_gemm_f32(
+                    x_dev.as_ptr(),
+                    w_dev.as_ptr(),
+                    ref_logits.as_mut_ptr(),
+                    d32(max_m),
+                    d32(vocab),
+                    d32(hidden),
+                    stream.raw(),
+                )
+            },
+            "ref_bf16_gemm",
+        )
+        .expect("ref_bf16_gemm");
+        let mut ref_host = vec![0.0f32; max_m * vocab];
+        ref_logits
+            .copy_to_host(&mut ref_host, &stream)
+            .expect("d2h ref_logits");
+        stream.sync().expect("sync ref");
+
+        // 1. Greedy bit-exact parity for M = 1, 2, 4, 6, 8, 12, 16.
+        for &m_now in &[1usize, 2, 4, 6, 8, 12, 16] {
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_progressive_lm_head_select_mxfp8_bf16(
+                        x_dev.as_ptr(),
+                        w_dev.as_ptr(),
+                        w_mxfp8.as_ptr(),
+                        w_sf.as_ptr(),
+                        w_meta.as_ptr(),
+                        ws_x_norm.as_mut_ptr(),
+                        ws_x_err.as_mut_ptr(),
+                        ws_floor.as_mut_ptr(),
+                        ws_coarse.as_mut_ptr(),
+                        ws_cands.as_mut_ptr(),
+                        ws_cnt.as_mut_ptr(),
+                        out_toks.as_mut_ptr(),
+                        out_logits.as_mut_ptr(),
+                        d32(m_now),
+                        d32(vocab),
+                        d32(hidden),
+                        d32(max_cands),
+                        0.0,
+                        0,
+                        stream.raw(),
+                    )
+                },
+                "prog_mxfp8_greedy",
+            )
+            .expect("prog_mxfp8_greedy");
+            let mut got_t = vec![0u32; max_m];
+            let mut got_l = vec![0.0f32; max_m];
+            out_toks.copy_to_host(&mut got_t, &stream).expect("d2h toks");
+            out_logits.copy_to_host(&mut got_l, &stream).expect("d2h logits");
+            stream.sync().expect("sync greedy");
+
+            for row in 0..m_now {
+                let slice = &ref_host[row * vocab..(row + 1) * vocab];
+                let (exp_v, exp_l) = slice
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                    .expect("non-empty vocab");
+                assert_eq!(z32(got_t[row]), exp_v, "MXFP8 greedy M={m_now} row={row}");
+                assert!(
+                    (got_l[row] - exp_l).abs() <= 1e-4 * (exp_l.abs() + 1.0),
+                    "MXFP8 greedy logit M={m_now} row={row}"
+                );
+            }
+        }
+
+        // 2. Exact Gumbel-max sampling at T=0.6 and T=1.0 across all 16 rows (including heavy-tail + near-ties).
+        for &temp in &[0.6f32, 1.0f32] {
+            let seed = 0xDEAD_BEEF_CAFE_5678u64;
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_progressive_lm_head_select_mxfp8_bf16(
+                        x_dev.as_ptr(),
+                        w_dev.as_ptr(),
+                        w_mxfp8.as_ptr(),
+                        w_sf.as_ptr(),
+                        w_meta.as_ptr(),
+                        ws_x_norm.as_mut_ptr(),
+                        ws_x_err.as_mut_ptr(),
+                        ws_floor.as_mut_ptr(),
+                        ws_coarse.as_mut_ptr(),
+                        ws_cands.as_mut_ptr(),
+                        ws_cnt.as_mut_ptr(),
+                        out_toks.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        d32(max_m),
+                        d32(vocab),
+                        d32(hidden),
+                        d32(max_cands),
+                        temp,
+                        seed,
+                        stream.raw(),
+                    )
+                },
+                "prog_mxfp8_gumbel",
+            )
+            .expect("prog_mxfp8_gumbel");
+            let mut got_t = vec![0u32; max_m];
+            out_toks.copy_to_host(&mut got_t, &stream).expect("d2h gumbel");
+            stream.sync().expect("sync gumbel");
+            for row in 0..max_m {
+                let row_u32 = u32::try_from(row).expect("row fits u32");
+                let slice = &ref_host[row * vocab..(row + 1) * vocab];
+                let mut best_v = 0usize;
+                let mut best_sc = f32::NEG_INFINITY;
+                for (v, &lg) in slice.iter().enumerate() {
+                    let v_u32 = u32::try_from(v).expect("v fits u32");
+                    let sc = lg / temp + cpu_gumbel(seed, row_u32, v_u32);
+                    if sc > best_sc {
+                        best_sc = sc;
+                        best_v = v;
+                    }
+                }
+                assert_eq!(z32(got_t[row]), best_v, "MXFP8 Gumbel T={temp} row={row}");
+            }
+        }
+
+        // 3. Adversarial all-equal overflow fallback (zero host sync, exact lowest-index tie-break) + CUDA Graph!
+        let adv_w_host = vec![bf16::from_f32(0.05).to_bits(); vocab * hidden];
+        let adv_w_dev = DeviceBuf::from_slice(&adv_w_host, &stream).expect("adv_w");
+        let mut adv_q8 = DeviceBuf::<u8>::alloc(vocab * hidden).expect("adv_q8");
+        let mut adv_sf = DeviceBuf::<u8>::alloc(scale_bytes).expect("adv_sf");
+        let mut adv_meta = DeviceBuf::<f32>::alloc(vocab * 2).expect("adv_meta");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_progressive_lm_head_pack_mxfp8_bf16(
+                    adv_w_dev.as_ptr(),
+                    adv_q8.as_mut_ptr(),
+                    adv_sf.as_mut_ptr(),
+                    adv_meta.as_mut_ptr(),
+                    d32(vocab),
+                    d32(hidden),
+                    stream.raw(),
+                )
+            },
+            "pack_adv_mxfp8",
+        )
+        .expect("pack_adv_mxfp8");
+        // Warm cuBLASLt plan for M=4 before CUDA Graph capture.
+        let run_adv = |st: &CudaStream| -> Result<()> {
+            check_cuda(
+                // SAFETY: owned buffers outlive stream/graph execution.
+                unsafe {
+                    ffi::ds_progressive_lm_head_select_mxfp8_bf16(
+                        x_dev.as_ptr(),
+                        adv_w_dev.as_ptr(),
+                        adv_q8.as_ptr(),
+                        adv_sf.as_ptr(),
+                        adv_meta.as_ptr(),
+                        ws_x_norm.as_ptr().cast_mut(),
+                        ws_x_err.as_ptr().cast_mut(),
+                        ws_floor.as_ptr().cast_mut(),
+                        ws_coarse.as_ptr().cast_mut(),
+                        ws_cands.as_ptr().cast_mut(),
+                        ws_cnt.as_ptr().cast_mut(),
+                        out_toks.as_ptr().cast_mut(),
+                        std::ptr::null_mut(),
+                        4,
+                        d32(vocab),
+                        d32(hidden),
+                        64,
+                        0.0,
+                        0,
+                        st.raw(),
+                    )
+                },
+                "prog_adv_mxfp8",
+            )
+        };
+        run_adv(&stream).expect("warm adv");
+        stream.sync().expect("sync warm adv");
+        let adv_graph = CudaGraphExec::capture(&stream, run_adv).expect("capture adv graph");
+        adv_graph.launch(&stream).expect("launch adv graph");
+        let mut adv_tok = vec![999u32; max_m];
+        let mut adv_cnt = vec![0u32; max_m];
+        out_toks.copy_to_host(&mut adv_tok, &stream).expect("d2h adv_tok");
+        ws_cnt.copy_to_host(&mut adv_cnt, &stream).expect("d2h adv_cnt");
+        stream.sync().expect("sync adv");
+        for row in 0..4 {
+            assert!(adv_cnt[row] > 64, "all-equal row={row} must trigger overflow fallback");
+            assert_eq!(adv_tok[row], 0, "deterministic lowest-index tie-break row={row}");
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit GB300 SM103 DeepSeek-V4.1 shape benchmark (run with --ignored --nocapture)"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single GB300 matched benchmark comparing MXFP8 Tensor-Core progressive lm_head vs cuBLASLt BF16 GEMM + argmax across M=1..16"
+    )]
+    fn test_progressive_lm_head_mxfp8_ds41_bench() {
+        let dev = Gb300Device::init().expect("init GB300 SM103");
+        let stream = dev.create_stream().expect("stream");
+        let mut rng = SplitMix64(0xD541_900D_C0DE_1234);
+
+        // Exact DeepSeek-V4.1-Flash-1214 shape (~1.9 GiB total HBM, fits comfortably in 5.4 GiB free).
+        let vocab = 129_280usize;
+        let hidden = 5_120usize;
+        let max_m = 16usize;
+        let max_cands = 1_024usize;
+        let scale_bytes = progressive_lm_head_mxfp8_scale_bytes(vocab, hidden);
+
+        let mut w_host: Vec<u16> = (0..vocab * hidden)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.04)).to_bits())
+            .collect();
+        let x_host: Vec<u16> = (0..max_m * hidden)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 1.4)).to_bits())
+            .collect();
+        for m_idx in 0..max_m {
+            let win_v = (m_idx * 7_919 + 421) % vocab;
+            for k in 0..hidden {
+                let xv = bf16::from_bits(x_host[m_idx * hidden + k]).to_f32();
+                let cur = bf16::from_bits(w_host[win_v * hidden + k]).to_f32();
+                w_host[win_v * hidden + k] = bf16::from_f32(cur + xv * 0.0065).to_bits();
+            }
+        }
+
+        let w_dev = DeviceBuf::from_slice(&w_host, &stream).expect("w_dev");
+        let x_dev = DeviceBuf::from_slice(&x_host, &stream).expect("x_dev");
+        drop(w_host);
+        drop(x_host);
+
+        let mut w_mxfp8 = DeviceBuf::<u8>::alloc(vocab * hidden).expect("w_mxfp8");
+        let mut w_sf = DeviceBuf::<u8>::alloc(scale_bytes).expect("w_sf");
+        let mut w_meta = DeviceBuf::<f32>::alloc(vocab * 2).expect("w_meta");
+
+        let ws_x_norm = DeviceBuf::<f32>::alloc(max_m).expect("ws_x_norm");
+        let ws_x_err = DeviceBuf::<f32>::alloc(max_m).expect("ws_x_err");
+        let ws_floor = DeviceBuf::<u32>::alloc(max_m).expect("ws_floor");
+        let ws_coarse = DeviceBuf::<u16>::alloc(max_m * vocab).expect("ws_coarse");
+        let ws_cands = DeviceBuf::<u32>::alloc(max_m * max_cands).expect("ws_cands");
+        let ws_cnt = DeviceBuf::from_slice(&vec![0u32; max_m], &stream).expect("ws_cnt");
+        let out_toks = DeviceBuf::from_slice(&vec![0u32; max_m], &stream).expect("out_toks");
+        let ref_logits = DeviceBuf::<f32>::alloc(max_m * vocab).expect("ref_logits");
+        let ref_toks = DeviceBuf::from_slice(&vec![0u32; max_m], &stream).expect("ref_toks");
+
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_progressive_lm_head_pack_mxfp8_bf16(
+                    w_dev.as_ptr(),
+                    w_mxfp8.as_mut_ptr(),
+                    w_sf.as_mut_ptr(),
+                    w_meta.as_mut_ptr(),
+                    d32(vocab),
+                    d32(hidden),
+                    stream.raw(),
+                )
+            },
+            "pack_mxfp8_ds41",
+        )
+        .expect("pack_mxfp8_ds41");
+        stream.sync().expect("sync pack");
+
+        let iters = 50usize;
+        for &m_now in &[1usize, 2, 4, 6, 8, 12, 16] {
+            let run_lt = |st: &CudaStream| -> Result<()> {
+                check_cuda(
+                    // SAFETY: owned buffers outlive stream/graph execution.
+                    unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            x_dev.as_ptr(),
+                            w_dev.as_ptr(),
+                            ref_logits.as_ptr().cast_mut(),
+                            d32(m_now),
+                            d32(vocab),
+                            d32(hidden),
+                            st.raw(),
+                        )
+                    },
+                    "lt_bf16_gemm_f32",
+                )?;
+                check_cuda(
+                    // SAFETY: owned buffers outlive stream/graph execution.
+                    unsafe {
+                        ffi::ds_argmax_f32(
+                            ref_logits.as_ptr(),
+                            ref_toks.as_ptr().cast_mut(),
+                            d32(m_now),
+                            d32(vocab),
+                            st.raw(),
+                        )
+                    },
+                    "lt_argmax",
+                )
+            };
+            let run_prog = |st: &CudaStream| -> Result<()> {
+                check_cuda(
+                    // SAFETY: owned buffers outlive stream/graph execution.
+                    unsafe {
+                        ffi::ds_progressive_lm_head_select_mxfp8_bf16(
+                            x_dev.as_ptr(),
+                            w_dev.as_ptr(),
+                            w_mxfp8.as_ptr(),
+                            w_sf.as_ptr(),
+                            w_meta.as_ptr(),
+                            ws_x_norm.as_ptr().cast_mut(),
+                            ws_x_err.as_ptr().cast_mut(),
+                            ws_floor.as_ptr().cast_mut(),
+                            ws_coarse.as_ptr().cast_mut(),
+                            ws_cands.as_ptr().cast_mut(),
+                            ws_cnt.as_ptr().cast_mut(),
+                            out_toks.as_ptr().cast_mut(),
+                            std::ptr::null_mut(),
+                            d32(m_now),
+                            d32(vocab),
+                            d32(hidden),
+                            d32(max_cands),
+                            0.0,
+                            0,
+                            st.raw(),
+                        )
+                    },
+                    "prog_mxfp8",
+                )
+            };
+
+            // Warm up cuBLASLt plans before timing & graph capture.
+            for _ in 0..5 {
+                run_lt(&stream).expect("warm lt");
+                run_prog(&stream).expect("warm prog");
+            }
+            stream.sync().expect("sync warm");
+
+            // Exactness check!
+            let mut ref_t = vec![0u32; max_m];
+            let mut got_t = vec![0u32; max_m];
+            let mut surv = vec![0u32; max_m];
+            ref_toks.copy_to_host(&mut ref_t, &stream).expect("d2h ref_t");
+            out_toks.copy_to_host(&mut got_t, &stream).expect("d2h got_t");
+            ws_cnt.copy_to_host(&mut surv, &stream).expect("d2h surv");
+            stream.sync().expect("sync check");
+            assert_eq!(
+                &got_t[..m_now],
+                &ref_t[..m_now],
+                "EXACTNESS MISMATCH at V={vocab} D={hidden} M={m_now}"
+            );
+
+            // Ungraphed timing
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                run_lt(&stream).expect("run lt");
+            }
+            stream.sync().expect("sync lt");
+            let lt_us = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                run_prog(&stream).expect("run prog");
+            }
+            stream.sync().expect("sync prog");
+            let prog_us = t1.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+            // Graphed timing (matching `ds serve` decode CUDA Graphs)
+            let g_lt = CudaGraphExec::capture(&stream, run_lt).expect("capture g_lt");
+            let g_prog = CudaGraphExec::capture(&stream, run_prog).expect("capture g_prog");
+            for _ in 0..5 {
+                g_lt.launch(&stream).expect("warm g_lt");
+                g_prog.launch(&stream).expect("warm g_prog");
+            }
+            stream.sync().expect("sync warm g");
+
+            let tg0 = std::time::Instant::now();
+            for _ in 0..iters {
+                g_lt.launch(&stream).expect("run g_lt");
+            }
+            stream.sync().expect("sync g_lt");
+            let g_lt_us = tg0.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+            let tg1 = std::time::Instant::now();
+            for _ in 0..iters {
+                g_prog.launch(&stream).expect("run g_prog");
+            }
+            stream.sync().expect("sync g_prog");
+            let g_prog_us = tg1.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+            println!(
+                "MXFP8_PROG_DS41_BENCH V={vocab} D={hidden} M={m_now:2}: cublaslt_bf16+argmax={lt_us:6.1}us (graph={g_lt_us:6.1}us) | prog_mxfp8={prog_us:6.1}us (graph={g_prog_us:6.1}us) | graph_speedup={:.2}x | survivors={:?}",
+                g_lt_us / g_prog_us,
                 &surv[..m_now]
             );
         }

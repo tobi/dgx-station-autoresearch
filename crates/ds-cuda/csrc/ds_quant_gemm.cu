@@ -6028,11 +6028,438 @@ __global__ void prog_lm_head_refine_kernel(
             }
         }
         out_tokens[rm] = final_v;
-        out_logits[rm] = final_logit;
+        if (out_logits) {
+            out_logits[rm] = final_logit;
+        }
+    }
+}
+
+// =============================================================================
+// 8. Blackwell tcgen05 Tensor-Core MXFP8 Progressive LM Head (M = 1..=16)
+// =============================================================================
+// Uses Blackwell SM103 cuBLASLt VEC32_UE8M0 MXFP8 Tensor Cores for Pass 1 while
+// preserving a mathematically certified Cauchy-Schwarz bound accounting for BOTH
+// weight quantization error ||w - w_hat||_2 AND activation quantization error
+// ||x - x_hat||_2 plus BF16 output & FP32 accumulation rounding:
+//   |y_{m,v} - y_hat_{m,v}| <= ||x_m||_2 * ||w_v - w_hat_v||_2
+//                            + ||x_m - x_hat_m||_2 * ||w_hat_v||_2
+//                            + 0.0045 * |c_{m,v}|
+//                            + 5e-4 * (||x_m||_2 * ||w_hat_v||_2) + 1e-4
+
+extern "C" void ds_cublaslt_get_main_act_ptrs(uint8_t** out_fp8, uint8_t** out_sf);
+
+__device__ __forceinline__ size_t prog_swizzle_sf_idx(int r, int c, int padded_cols) {
+    int rb = r >> 7;
+    int cb = c >> 2;
+    int r_in = r & 127;
+    int c_in = c & 3;
+    int r32 = r_in & 31;
+    int r4 = r_in >> 5;
+    size_t tile_idx = static_cast<size_t>(rb) * (padded_cols >> 2) + cb;
+    return tile_idx * 512 + r32 * 16 + r4 * 4 + c_in;
+}
+
+__device__ __forceinline__ bool prog_is_finite_f32(float x) {
+    return (__float_as_uint(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+__device__ __forceinline__ bool prog_is_finite_bf16(uint16_t bits) {
+    return (bits & 0x7F80u) != 0x7F80u;
+}
+
+__device__ __forceinline__ void prog_mxfp8_score_bounds(
+    uint16_t coarse_bits,
+    float xnorm,
+    float xerr,
+    float w_err,
+    float w_norm,
+    bool stochastic,
+    float inv_t,
+    uint64_t rng_seed,
+    int rm,
+    int v,
+    bool* out_finite,
+    float* out_lb,
+    float* out_ub) {
+    if (!prog_is_finite_bf16(coarse_bits)) {
+        *out_finite = false;
+        *out_lb = -1e30f;
+        *out_ub = __uint_as_float(0x7F800000u);
+        return;
+    }
+    float coarse = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&coarse_bits));
+    float rad = fmaf(xnorm, w_err,
+                fmaf(xerr, w_norm,
+                fmaf(0.0045f, fabsf(coarse),
+                fmaf(5e-4f, xnorm * w_norm, 1e-4f))));
+    if (!prog_is_finite_f32(coarse) || !prog_is_finite_f32(rad)) {
+        *out_finite = false;
+        *out_lb = -1e30f;
+        *out_ub = __uint_as_float(0x7F800000u);
+        return;
+    }
+    float score = coarse;
+    float score_rad = rad;
+    if (stochastic) {
+        score = fmaf(coarse, inv_t, prog_gumbel_noise(rng_seed, rm, v));
+        score_rad = rad * inv_t;
+    }
+    float lb = score - score_rad;
+    float ub = score + score_rad;
+    if (!prog_is_finite_f32(lb) || !prog_is_finite_f32(ub)) {
+        *out_finite = false;
+        *out_lb = -1e30f;
+        *out_ub = __uint_as_float(0x7F800000u);
+        return;
+    }
+    *out_finite = true;
+    *out_lb = lb;
+    *out_ub = ub;
+}
+
+__global__ void prog_lm_head_pack_mxfp8_bf16_kernel(
+    const uint16_t* __restrict__ w_bf16,
+    uint8_t* __restrict__ w_mxfp8,
+    uint8_t* __restrict__ w_scale_swizzled,
+    float2* __restrict__ w_row_meta,
+    int vocab,
+    int hidden,
+    int pad_k) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int v = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    if (v >= vocab) return;
+
+    int k_blks = hidden >> 5;
+    const uint16_t* w_row = w_bf16 + static_cast<size_t>(v) * hidden;
+    uint8_t* q_row = w_mxfp8 + static_cast<size_t>(v) * hidden;
+
+    double row_err_sq = 0.0;
+    double row_hat_sq = 0.0;
+    for (int g = 0; g < k_blks; ++g) {
+        int k = (g << 5) + lane;
+        float w = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(w_row + k));
+        float amax = fabsf(w);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        }
+        uint8_t ue8m0 = 127;
+        float inv_s = 1.0f;
+        float s_f = 1.0f;
+        if (amax > 0.0f) {
+            float raw = amax * (1.0f / 448.0f);
+            uint32_t bits = __float_as_uint(raw);
+            int exp_unbiased = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+            if ((bits & 0x7FFFFFu) != 0) exp_unbiased += 1;
+            int ue8m0_i = max(1, min(254, exp_unbiased + 127));
+            ue8m0 = static_cast<uint8_t>(ue8m0_i);
+            inv_s = __uint_as_float(static_cast<uint32_t>(254 - ue8m0_i) << 23);
+            s_f = __uint_as_float(static_cast<uint32_t>(ue8m0_i) << 23);
+        }
+        uint8_t fp8 = __nv_cvt_float_to_fp8(w * inv_s, __NV_SATFINITE, __NV_E4M3);
+        q_row[k] = fp8;
+        if (lane == 0) {
+            w_scale_swizzled[prog_swizzle_sf_idx(v, g, pad_k)] = ue8m0;
+        }
+        __half2 h2 = fp8x2_to_half2(static_cast<uint16_t>(fp8));
+        double w_hat = static_cast<double>(__half2float(__low2half(h2))) * static_cast<double>(s_f);
+        double diff = static_cast<double>(w) - w_hat;
+        row_err_sq += diff * diff;
+        row_hat_sq += w_hat * w_hat;
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        row_err_sq += __shfl_xor_sync(0xffffffffu, row_err_sq, off);
+        row_hat_sq += __shfl_xor_sync(0xffffffffu, row_hat_sq, off);
+    }
+    if (lane == 0) {
+        float w_err = static_cast<float>(sqrt(row_err_sq) * 1.0005 + 1e-7);
+        float w_norm = static_cast<float>(sqrt(row_hat_sq) * 1.0005 + 1e-7);
+        w_row_meta[v] = make_float2(w_err, w_norm);
+    }
+}
+
+__global__ void prog_lm_head_mxfp8_prep_quant_kernel(
+    const uint16_t* __restrict__ x_bf16,
+    uint8_t* __restrict__ act_fp8,
+    uint8_t* __restrict__ act_sf,
+    float* __restrict__ ws_x_norm,
+    float* __restrict__ ws_x_err,
+    uint32_t* __restrict__ ws_floor_key,
+    uint32_t* __restrict__ ws_cand_count,
+    int m,
+    int hidden,
+    int pad_k) {
+    int rm = blockIdx.x;
+    if (rm >= m) return;
+
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n_warps = blockDim.x >> 5;
+    int k_blks = hidden >> 5;
+
+    const uint16_t* src_row = x_bf16 + static_cast<size_t>(rm) * hidden;
+    uint8_t* dst_row = act_fp8 + static_cast<size_t>(rm) * hidden;
+
+    float sum_x_sq = 0.0f;
+    float sum_err_sq = 0.0f;
+    for (int kb = warp; kb < k_blks; kb += n_warps) {
+        int col = (kb << 5) + lane;
+        float x = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(src_row + col));
+        float amax = fabsf(x);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        }
+        uint8_t ue8m0 = 127;
+        float inv_s = 1.0f;
+        float s_f = 1.0f;
+        if (amax > 0.0f) {
+            float raw = amax * (1.0f / 448.0f);
+            uint32_t bits = __float_as_uint(raw);
+            int exp_unbiased = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+            if ((bits & 0x7FFFFFu) != 0) exp_unbiased += 1;
+            int ue8m0_i = max(1, min(254, exp_unbiased + 127));
+            ue8m0 = static_cast<uint8_t>(ue8m0_i);
+            inv_s = __uint_as_float(static_cast<uint32_t>(254 - ue8m0_i) << 23);
+            s_f = __uint_as_float(static_cast<uint32_t>(ue8m0_i) << 23);
+        }
+        uint8_t fp8 = __nv_cvt_float_to_fp8(x * inv_s, __NV_SATFINITE, __NV_E4M3);
+        dst_row[col] = fp8;
+        if (lane == 0) {
+            act_sf[prog_swizzle_sf_idx(rm, kb, pad_k)] = ue8m0;
+        }
+        __half2 h2 = fp8x2_to_half2(static_cast<uint16_t>(fp8));
+        float x_hat = __half2float(__low2half(h2)) * s_f;
+        float diff = x - x_hat;
+        sum_x_sq = fmaf(x, x, sum_x_sq);
+        sum_err_sq = fmaf(diff, diff, sum_err_sq);
+    }
+
+    sum_x_sq = warp_reduce_sum(sum_x_sq);
+    sum_err_sq = warp_reduce_sum(sum_err_sq);
+    __shared__ float s_x_sq[8];
+    __shared__ float s_err_sq[8];
+    if (lane == 0) {
+        s_x_sq[warp] = sum_x_sq;
+        s_err_sq[warp] = sum_err_sq;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot_x = 0.0f;
+        float tot_err = 0.0f;
+        for (int w = 0; w < n_warps; ++w) {
+            tot_x += s_x_sq[w];
+            tot_err += s_err_sq[w];
+        }
+        ws_x_norm[rm] = __fsqrt_rn(tot_x) * 1.0005f + 1e-7f;
+        ws_x_err[rm] = __fsqrt_rn(tot_err) * 1.0005f + 1e-7f;
+        ws_floor_key[rm] = 0u;
+        ws_cand_count[rm] = 0u;
+    }
+}
+
+__global__ void prog_lm_head_mxfp8_floor_kernel(
+    const uint16_t* __restrict__ ws_coarse_bf16,
+    const float2* __restrict__ w_row_meta,
+    const float* __restrict__ ws_x_norm,
+    const float* __restrict__ ws_x_err,
+    uint32_t* __restrict__ ws_floor_key,
+    int m,
+    int vocab,
+    float temperature,
+    uint64_t rng_seed) {
+    int v = blockIdx.x * blockDim.x + threadIdx.x;
+    bool active = (v < vocab);
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+
+    float2 meta = active ? __ldg(w_row_meta + v) : make_float2(0.0f, 0.0f);
+    bool stochastic = (temperature > 1e-4f);
+    float inv_t = stochastic ? (1.0f / temperature) : 1.0f;
+
+    __shared__ float s_lb[8];
+    __shared__ uint32_t s_fin[8];
+
+    for (int rm = 0; rm < m; ++rm) {
+        float xnorm = ws_x_norm[rm];
+        float xerr = ws_x_err[rm];
+        bool fin = false;
+        float lb = -1e30f;
+        if (active) {
+            uint16_t cb = ws_coarse_bf16[static_cast<size_t>(rm) * vocab + v];
+            float ub_unused = 0.0f;
+            prog_mxfp8_score_bounds(
+                cb, xnorm, xerr, meta.x, meta.y,
+                stochastic, inv_t, rng_seed, rm, v,
+                &fin, &lb, &ub_unused);
+        }
+        float w_lb = fin ? lb : -3.402823466e38f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            w_lb = fmaxf(w_lb, __shfl_xor_sync(0xffffffffu, w_lb, off));
+        }
+        uint32_t w_fin = __any_sync(0xffffffffu, fin) ? 1u : 0u;
+        if (lane == 0) {
+            s_lb[warp] = w_lb;
+            s_fin[warp] = w_fin;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            bool any_f = false;
+            float best_lb = -3.402823466e38f;
+            for (int w = 0; w < 8; ++w) {
+                if (s_fin[w]) {
+                    if (!any_f || s_lb[w] > best_lb) {
+                        best_lb = s_lb[w];
+                        any_f = true;
+                    }
+                }
+            }
+            if (any_f && prog_is_finite_f32(best_lb)) {
+                atomicMax(&ws_floor_key[rm], prog_float_to_ordered_u32(best_lb));
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void prog_lm_head_mxfp8_filter_kernel(
+    const uint16_t* __restrict__ ws_coarse_bf16,
+    const float2* __restrict__ w_row_meta,
+    const float* __restrict__ ws_x_norm,
+    const float* __restrict__ ws_x_err,
+    const uint32_t* __restrict__ ws_floor_key,
+    uint32_t* __restrict__ ws_cand_ids,
+    uint32_t* __restrict__ ws_cand_count,
+    int m,
+    int vocab,
+    int max_cands,
+    float temperature,
+    uint64_t rng_seed) {
+    int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= vocab) return;
+
+    float2 meta = __ldg(w_row_meta + v);
+    bool stochastic = (temperature > 1e-4f);
+    float inv_t = stochastic ? (1.0f / temperature) : 1.0f;
+
+    for (int rm = 0; rm < m; ++rm) {
+        float xnorm = ws_x_norm[rm];
+        float xerr = ws_x_err[rm];
+        uint32_t fkey = ws_floor_key[rm];
+        float floor_val = prog_ordered_u32_to_float(fkey);
+        uint16_t cb = ws_coarse_bf16[static_cast<size_t>(rm) * vocab + v];
+        bool fin = false;
+        float lb_unused = 0.0f;
+        float ub = 0.0f;
+        prog_mxfp8_score_bounds(
+            cb, xnorm, xerr, meta.x, meta.y,
+            stochastic, inv_t, rng_seed, rm, v,
+            &fin, &lb_unused, &ub);
+        if (!fin || fkey == 0u || !prog_is_finite_f32(floor_val) || !(ub < floor_val)) {
+            uint32_t slot = atomicAdd(&ws_cand_count[rm], 1u);
+            if (slot < static_cast<uint32_t>(max_cands)) {
+                ws_cand_ids[static_cast<size_t>(rm) * max_cands + slot] = static_cast<uint32_t>(v);
+            }
+        }
     }
 }
 
 extern "C" {
+
+int ds_progressive_lm_head_pack_mxfp8_bf16(
+    const uint16_t* w_bf16,
+    uint8_t* w_mxfp8,
+    uint8_t* w_scale_swizzled,
+    float* w_row_meta,
+    int vocab,
+    int hidden,
+    ds_stream_t stream) {
+    if (vocab <= 0 || hidden <= 0 || (hidden & 31) != 0) return cudaErrorInvalidValue;
+    auto st = static_cast<cudaStream_t>(stream);
+    int k_blks = hidden >> 5;
+    int pad_k = ((k_blks + 3) / 4) * 4;
+    int pad_vocab = ((vocab + 127) / 128) * 128;
+    cudaError_t merr = cudaMemsetAsync(
+        w_scale_swizzled, 0, static_cast<size_t>(pad_vocab) * pad_k, st);
+    if (merr != cudaSuccess) return static_cast<int>(merr);
+
+    int gx = (vocab + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+    prog_lm_head_pack_mxfp8_bf16_kernel<<<gx, WARPS_PER_BLOCK * 32, 0, st>>>(
+        w_bf16, w_mxfp8, w_scale_swizzled, reinterpret_cast<float2*>(w_row_meta),
+        vocab, hidden, pad_k);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_progressive_lm_head_select_mxfp8_bf16(
+    const uint16_t* x_bf16,
+    const uint16_t* w_bf16,
+    const uint8_t* w_mxfp8,
+    const uint8_t* w_scale_swizzled,
+    const float* w_row_meta,
+    float* ws_x_norm,
+    float* ws_x_err,
+    uint32_t* ws_floor_key,
+    uint16_t* ws_coarse_bf16,
+    uint32_t* ws_cand_ids,
+    uint32_t* ws_cand_count,
+    uint32_t* out_tokens,
+    float* out_logits,
+    int m,
+    int vocab,
+    int hidden,
+    int max_cands,
+    float temperature,
+    uint64_t rng_seed,
+    ds_stream_t stream) {
+    if (m <= 0 || vocab <= 0 || hidden <= 0 || max_cands <= 0 || (hidden & 31) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    int k_blks = hidden >> 5;
+    int pad_k = ((k_blks + 3) / 4) * 4;
+    int fx = (vocab + 255) / 256;
+
+    uint8_t* act_fp8 = nullptr;
+    uint8_t* act_sf = nullptr;
+    ds_cublaslt_get_main_act_ptrs(&act_fp8, &act_sf);
+
+    // Pass 0: dynamic MXFP8 activation quant + exact ||x||_2 and ||x - x_hat||_2 + reset floor/count
+    prog_lm_head_mxfp8_prep_quant_kernel<<<m, 256, 0, st>>>(
+        x_bf16, act_fp8, act_sf, ws_x_norm, ws_x_err, ws_floor_key, ws_cand_count,
+        m, hidden, pad_k);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+
+    // Pass 1: Blackwell tcgen05 Tensor-Core MXFP8 coarse GEMM -> ws_coarse_bf16 [m, vocab]
+    int lt_err = ds_cublaslt_mxfp8_gemm_bf16_prequant(
+        w_mxfp8, w_scale_swizzled, ws_coarse_bf16, m, vocab, hidden, stream);
+    if (lt_err != 0) return lt_err;
+
+    // Pass 1b: Certified lower-bound floor reduction across vocab
+    prog_lm_head_mxfp8_floor_kernel<<<fx, 256, 0, st>>>(
+        ws_coarse_bf16, reinterpret_cast<const float2*>(w_row_meta),
+        ws_x_norm, ws_x_err, ws_floor_key, m, vocab, temperature, rng_seed);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+
+    // Pass 2: L2-resident certified upper-bound filter -> ws_cand_ids
+    prog_lm_head_mxfp8_filter_kernel<<<fx, 256, 0, st>>>(
+        ws_coarse_bf16, reinterpret_cast<const float2*>(w_row_meta),
+        ws_x_norm, ws_x_err, ws_floor_key, ws_cand_ids, ws_cand_count,
+        m, vocab, max_cands, temperature, rng_seed);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+
+    // Pass 3: Exact native BF16 refine over surviving candidates (with GPU-side full fallback)
+    prog_lm_head_refine_kernel<<<m, WARPS_PER_BLOCK * 32, 0, st>>>(
+        x_bf16, w_bf16, ws_cand_ids, ws_cand_count, out_tokens, out_logits,
+        m, vocab, hidden, max_cands, temperature, rng_seed);
+    return static_cast<int>(cudaGetLastError());
+}
 
 int ds_progressive_lm_head_pack_bf16(
     const uint16_t* w_bf16,

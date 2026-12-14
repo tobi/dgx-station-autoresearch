@@ -1665,7 +1665,39 @@ int ds_progressive_lm_head_select_bf16(
     uint32_t* ws_cand_ids,       // [m, max_cands] workspace: surviving vocab IDs
     uint32_t* ws_cand_count,     // [m] workspace: surviving count per row
     uint32_t* out_tokens,        // [m] exact argmax or exact Gumbel-max token IDs
-    float* out_logits,           // [m] exact BF16 dot-product logit of out_tokens[m]
+    float* out_logits,           // [m] exact BF16 dot-product logit of out_tokens[m] (nullable)
+    int m,
+    int vocab,
+    int hidden,
+    int max_cands,
+    float temperature,
+    uint64_t rng_seed,
+    ds_stream_t stream);
+
+// Certified-exact SM103 Blackwell tcgen05 Tensor-Core MXFP8 coarse + exact BF16 refine LM head.
+int ds_progressive_lm_head_pack_mxfp8_bf16(
+    const uint16_t* w_bf16,      // [vocab, hidden] native BF16 weights (untouched)
+    uint8_t* w_mxfp8,            // [vocab, hidden] FP8-E4M3FN coarse weights
+    uint8_t* w_scale_swizzled,   // [pad_vocab * pad_k] Blackwell 128x4 swizzled UE8M0 scales
+    float* w_row_meta,           // [vocab * 2] interleaved (||w - w_hat||_2, ||w_hat||_2)
+    int vocab,
+    int hidden,
+    ds_stream_t stream);
+
+int ds_progressive_lm_head_select_mxfp8_bf16(
+    const uint16_t* x_bf16,      // [m, hidden] BF16 post-norm activations (m in 1..=16)
+    const uint16_t* w_bf16,      // [vocab, hidden] native BF16 weights
+    const uint8_t* w_mxfp8,      // [vocab, hidden] FP8-E4M3FN coarse weights
+    const uint8_t* w_scale_swizzled, // [pad_vocab * pad_k] swizzled UE8M0 scales
+    const float* w_row_meta,     // [vocab * 2] interleaved (||w - w_hat||_2, ||w_hat||_2)
+    float* ws_x_norm,            // [m] workspace: exact activation L2 norms
+    float* ws_x_err,             // [m] workspace: exact activation MXFP8 quantization error L2 norms
+    uint32_t* ws_floor_key,      // [m] workspace: ordered-float certified floor keys
+    uint16_t* ws_coarse_bf16,    // [m, vocab] workspace: cuBLASLt MXFP8 coarse BF16 logits
+    uint32_t* ws_cand_ids,       // [m, max_cands] workspace: surviving vocab IDs
+    uint32_t* ws_cand_count,     // [m] workspace: surviving count per row
+    uint32_t* out_tokens,        // [m] exact argmax or exact Gumbel-max token IDs
+    float* out_logits,           // [m] exact BF16 dot-product logit of out_tokens[m] (nullable)
     int m,
     int vocab,
     int hidden,

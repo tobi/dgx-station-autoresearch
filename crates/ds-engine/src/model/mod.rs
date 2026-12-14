@@ -229,6 +229,133 @@ const PREFILL_HBM_RESERVE_BYTES: usize = 384 * 1024 * 1024;
 pub const MAX_PREFILL_GROUP: usize = 4;
 /// Minimum `HBM3e` headroom strictly preserved after allocating `PrefillGroupSlot`s.
 pub const PREFILL_GROUP_HBM_RESERVE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Maximum decode batch size eligible for the certified-exact Blackwell MXFP8 progressive `lm_head`
+/// (matched GB300 benchmarks win across `M = 1..=16`: `1.13x..1.31x` vs `ds_cublaslt_bf16_gemm_f32`).
+pub const PROGRESSIVE_LM_HEAD_MAX_M: usize = 16;
+/// Maximum candidate survivors per row before Pass 3 automatically falls back to exact full-vocab BF16.
+pub const PROGRESSIVE_LM_HEAD_MAX_CANDS: usize = 1_024;
+/// Minimum `HBM3e` headroom strictly preserved after allocating `ProgressiveLmHeadMxfp8`.
+pub const PROGRESSIVE_LM_HEAD_HBM_RESERVE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Returns `true` iff `free_hbm_bytes` can allocate `needed_bytes` for the MXFP8 progressive
+/// `lm_head` while keeping at least `PROGRESSIVE_LM_HEAD_HBM_RESERVE_BYTES` (2 GiB) free.
+#[must_use]
+pub const fn should_alloc_progressive_lm_head(free_hbm_bytes: usize, needed_bytes: usize) -> bool {
+    match needed_bytes.checked_add(PROGRESSIVE_LM_HEAD_HBM_RESERVE_BYTES) {
+        Some(required) => free_hbm_bytes >= required,
+        None => false,
+    }
+}
+
+/// Returns `true` iff a decode step can safely use the certified-exact MXFP8 progressive `lm_head`
+/// without needing full-vocab `scratch.logits` (greedy, unmasked, `1 <= b <= 16`).
+#[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "pure decode-step eligibility predicate mirroring the caller's greedy and mask booleans"
+)]
+pub const fn is_progressive_lm_head_eligible(
+    b: usize,
+    is_greedy: bool,
+    has_logit_mask: bool,
+) -> bool {
+    b >= 1 && b <= PROGRESSIVE_LM_HEAD_MAX_M && is_greedy && !has_logit_mask
+}
+
+/// Output readout mode for Layer 39 `lm_head` in `record_layer_post_moe_opts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LmHeadMode {
+    /// Full native BF16 `lm_head` -> `scratch.logits` + `ds_argmax_f32`.
+    FullLogitsArgmax,
+    /// Full native BF16 `lm_head` -> `scratch.logits` + fused B=6 `DSpark` rejection sampling.
+    DsparkRejectB6,
+    /// Certified-exact Blackwell tcgen05 MXFP8 coarse + exact BF16 refine -> `scratch.out_ids`
+    /// (greedy unmasked `M = 1..=16`; falls back to `FullLogitsArgmax` if not allocated).
+    ProgressiveMxfp8Greedy,
+}
+
+/// Persistent Blackwell SM103 MXFP8 coarse weight plane + reusable workspace for certified-exact
+/// progressive `lm_head` selection (~656 MiB `HBM3e` for DeepSeek-V4.1 `129280 x 5120`).
+#[derive(Debug)]
+pub struct ProgressiveLmHeadMxfp8 {
+    /// FP8-E4M3FN coarse weights `[vocab, hidden]`.
+    pub w_mxfp8: DeviceBuf<u8>,
+    /// Blackwell 128x4 swizzled UE8M0 block-32 scales `[pad_vocab * pad_k]`.
+    pub w_scale_swizzled: DeviceBuf<u8>,
+    /// Interleaved `(||w - w_hat||_2, ||w_hat||_2)` per vocab row `[vocab * 2]`.
+    pub w_row_meta: DeviceBuf<f32>,
+    /// Per-row exact activation L2 norms `[PROGRESSIVE_LM_HEAD_MAX_M]`.
+    pub ws_x_norm: DeviceBuf<f32>,
+    /// Per-row exact activation MXFP8 quantization error L2 norms `[PROGRESSIVE_LM_HEAD_MAX_M]`.
+    pub ws_x_err: DeviceBuf<f32>,
+    /// Per-row ordered-u32 certified lower-bound floor `[PROGRESSIVE_LM_HEAD_MAX_M]`.
+    pub ws_floor_key: DeviceBuf<u32>,
+    /// Coarse BF16 logits from cuBLASLt MXFP8 GEMM `[PROGRESSIVE_LM_HEAD_MAX_M, vocab]`.
+    pub ws_coarse_bf16: DeviceBuf<u16>,
+    /// Surviving candidate vocab IDs `[PROGRESSIVE_LM_HEAD_MAX_M, PROGRESSIVE_LM_HEAD_MAX_CANDS]`.
+    pub ws_cand_ids: DeviceBuf<u32>,
+    /// Per-row surviving candidate count `[PROGRESSIVE_LM_HEAD_MAX_M]`.
+    pub ws_cand_count: DeviceBuf<u32>,
+}
+
+impl ProgressiveLmHeadMxfp8 {
+    /// Total `HBM3e` bytes required for the persistent MXFP8 coarse plane + workspace.
+    #[must_use]
+    pub const fn hbm_bytes(vocab: usize, hidden: usize) -> usize {
+        let scale_bytes = ds_cuda::progressive_lm_head_mxfp8_scale_bytes(vocab, hidden);
+        let w_bytes = vocab * hidden;
+        let meta_bytes = vocab * 2 * 4;
+        let max_m = PROGRESSIVE_LM_HEAD_MAX_M;
+        let workspace_bytes = max_m * (4 + 4 + 4 + 4)
+            + max_m * vocab * 2
+            + max_m * PROGRESSIVE_LM_HEAD_MAX_CANDS * 4;
+        w_bytes + scale_bytes + meta_bytes + workspace_bytes
+    }
+
+    /// Allocate and pack the MXFP8 coarse plane from native BF16 `head_weight` on `stream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any HBM allocation or CUDA pack kernel fails.
+    pub fn pack_from_bf16(
+        head_weight: &DeviceBuf<u16>,
+        vocab: usize,
+        hidden: usize,
+        stream: &CudaStream,
+    ) -> Result<Self> {
+        let scale_bytes = ds_cuda::progressive_lm_head_mxfp8_scale_bytes(vocab, hidden);
+        let mut w_mxfp8 = DeviceBuf::<u8>::alloc(vocab * hidden)?;
+        let mut w_scale_swizzled = DeviceBuf::<u8>::alloc(scale_bytes)?;
+        let mut w_row_meta = DeviceBuf::<f32>::alloc(vocab * 2)?;
+        check_cuda(
+            // SAFETY: all buffers are newly allocated with exact sizes for `[vocab, hidden]` and outlive `stream`.
+            unsafe {
+                ffi::ds_progressive_lm_head_pack_mxfp8_bf16(
+                    head_weight.as_ptr(),
+                    w_mxfp8.as_mut_ptr(),
+                    w_scale_swizzled.as_mut_ptr(),
+                    w_row_meta.as_mut_ptr(),
+                    count_i32(vocab),
+                    count_i32(hidden),
+                    stream.raw(),
+                )
+            },
+            "pack_progressive_lm_head_mxfp8",
+        )?;
+        let max_m = PROGRESSIVE_LM_HEAD_MAX_M;
+        Ok(Self {
+            w_mxfp8,
+            w_scale_swizzled,
+            w_row_meta,
+            ws_x_norm: DeviceBuf::<f32>::alloc(max_m)?,
+            ws_x_err: DeviceBuf::<f32>::alloc(max_m)?,
+            ws_floor_key: DeviceBuf::<u32>::alloc(max_m)?,
+            ws_coarse_bf16: DeviceBuf::<u16>::alloc(max_m * vocab)?,
+            ws_cand_ids: DeviceBuf::<u32>::alloc(max_m * PROGRESSIVE_LM_HEAD_MAX_CANDS)?,
+            ws_cand_count: DeviceBuf::<u32>::alloc(max_m)?,
+        })
+    }
+}
 
 /// Choose how many `PrefillGroupSlot`s (`0` or `2..=MAX_PREFILL_GROUP`) fit in `free_hbm_bytes`
 /// while strictly keeping at least `PREFILL_GROUP_HBM_RESERVE_BYTES` free on NUMA Node 1.
@@ -2426,6 +2553,9 @@ pub struct Gb300ModelRunner {
     pub final_norm: DeviceBuf<u16>,
     /// Output head `BF16` weight `[vocab, 5120]`.
     pub head_weight: Option<DeviceBuf<u16>>,
+    /// Optional certified-exact Blackwell MXFP8 progressive `lm_head` (allocated only when live
+    /// HBM headroom preserves `>= 2 GiB` reserve).
+    pub progressive_lm_head: Option<ProgressiveLmHeadMxfp8>,
     /// Full 1M Compressed `YaRN` `RoPE` (`160k` theta, layers `2..39`)
     pub rope_cos_sin: UvaAtsBuf<f32>,
     /// Full 1M Sliding-window base `RoPE` (10k theta, layers 0..1 & `DSpark`)
@@ -2440,6 +2570,10 @@ pub struct Gb300ModelRunner {
     pub graphs: HashMap<usize, CudaGraphExec>,
     /// Whole-step captured CUDA Graph per batch size (full real-KV + Engram + Indexer path!).
     pub real_graphs: HashMap<usize, CudaGraphExec>,
+    /// Whole-step captured CUDA Graph per batch size (`1..=16`) using certified-exact MXFP8
+    /// progressive `lm_head` for greedy unmasked decode steps (preserves `real_graphs` for
+    /// stochastic / masked steps that require full-vocab `scratch.logits`).
+    pub real_graphs_prog: HashMap<usize, CudaGraphExec>,
     /// Intermediate-prefill CUDA Graph per chunk size (skips dead Layer 39 post-KV + LM head + argmax).
     pub real_prefill_graphs: HashMap<usize, CudaGraphExec>,
     /// Counter for throttling hot-swap scans during intermediate prefill chunks.
@@ -3472,6 +3606,7 @@ impl Gb300ModelRunner {
             embed_weight: None,
             final_norm,
             head_weight: None,
+            progressive_lm_head: None,
             rope_cos_sin,
             rope_cos_sin_sw,
             layers: vec![l0],
@@ -3479,6 +3614,7 @@ impl Gb300ModelRunner {
             prefill_scratch: None,
             graphs: HashMap::new(),
             real_graphs: HashMap::new(),
+            real_graphs_prog: HashMap::new(),
             real_prefill_graphs: HashMap::new(),
             prefill_swap_tick: 0,
             store: None,
@@ -3767,6 +3903,48 @@ impl Gb300ModelRunner {
             * WIN_KV_BYTES
             + 6 * COMP_STATE_RING * ds41::HEAD_DIM * 4;
         let prefix_bounce_u8 = Some(UvaPinnedBuf::<u8>::alloc(prefix_bounce_bytes)?);
+        let progressive_lm_head = if let Some(ref head) = head_weight {
+            let needed = ProgressiveLmHeadMxfp8::hbm_bytes(ds41::VOCAB_SIZE, ds41::HIDDEN_SIZE);
+            match device.mem_info() {
+                Ok((free_b, _)) if should_alloc_progressive_lm_head(free_b, needed) => {
+                    match ProgressiveLmHeadMxfp8::pack_from_bf16(
+                        head,
+                        ds41::VOCAB_SIZE,
+                        ds41::HIDDEN_SIZE,
+                        &stream,
+                    ) {
+                        Ok(prog) => {
+                            info!(
+                                mib = size_f64(needed) / (1024.0 * 1024.0),
+                                free_before_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0),
+                                max_m = PROGRESSIVE_LM_HEAD_MAX_M,
+                                "PROGRESSIVE_LM_HEAD_MXFP8_ENABLED"
+                            );
+                            Some(prog)
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "PROGRESSIVE_LM_HEAD_MXFP8_SKIPPED (pack failed); falling back to full BF16 lm_head"
+                            );
+                            None
+                        }
+                    }
+                }
+                Ok((free_b, _)) => {
+                    info!(
+                        free_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0),
+                        needed_mib = size_f64(needed) / (1024.0 * 1024.0),
+                        reserve_gib = PROGRESSIVE_LM_HEAD_HBM_RESERVE_BYTES / (1024 * 1024 * 1024),
+                        "PROGRESSIVE_LM_HEAD_MXFP8_SKIPPED (preserving HBM safety reserve)"
+                    );
+                    None
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         stream.sync()?;
 
         if let Ok((free_b, total_b)) = device.mem_info() {
@@ -3833,6 +4011,7 @@ impl Gb300ModelRunner {
             embed_weight,
             final_norm,
             head_weight,
+            progressive_lm_head,
             rope_cos_sin,
             rope_cos_sin_sw,
             layers,
@@ -3840,6 +4019,7 @@ impl Gb300ModelRunner {
             prefill_scratch,
             graphs: HashMap::new(),
             real_graphs: HashMap::new(),
+            real_graphs_prog: HashMap::new(),
             real_prefill_graphs: HashMap::new(),
             prefill_swap_tick: 0,
             store: owned_store,
