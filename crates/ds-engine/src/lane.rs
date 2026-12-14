@@ -1,22 +1,22 @@
-//! Explicit lane-selection machine for the continuous-batching scheduler loop.
+//! Explicit lane-selection machine with elapsed-time decode-debt fairness for the
+//! continuous-batching scheduler loop (`specs/SchedulerLane.tla`).
 //!
-//! Before this module the scheduler's per-iteration choice between the chunked
-//! prefill lane, the decode lane, and the batched mixed step was implicit: a bare
-//! `let mut prefill_turn = true` boolean flipped in two separate places ~110 lines
-//! apart, read inside a compound condition
-//! (`if has_prefill && (!has_decode || prefill_turn)`), while `has_prefill` /
-//! `has_decode` were re-derived by four independent scans of `active` and by two
-//! `prefill_idx < promt_tokens.len()` filters.
-//!
-//! The machine below states the same policy in one place: one `State` (which lane
-//! ran last), one `Event` (what work exists this iteration), one pure `step`. The
-//! chosen lane is part of the returned state, so the transition function keeps the
-//! `fn step(State, Event) -> State` shape — no effects are needed because the lane
-//! bodies still run their own GPU work in the loop.
-//!
-//! Behavior is preserved exactly, including the fall-through to the batched mixed
-//! step when neither lane has work and the tie rule "decode wins on the iteration
-//! after a prefill chunk". See the tests at the bottom.
+//! Under simultaneous prefill and decode demand:
+//! - A prefill chunk accrues wall-time decode debt proportional to its elapsed duration
+//!   (`DECODE_DEBT_MULT = 2`, targeting a `2/3` decode / `1/3` prefill service share so a
+//!   heavy `M = 8192` prefill chunk repays multiple interactive decode steps instead of
+//!   stalling ITL 1:1).
+//! - Each completed decode step repays its own elapsed duration against `decode_debt_us`.
+//!   The next prefill chunk runs only once `decode_debt_us == 0` and `turn == Turn::PrefillNext`.
+//! - When contention ends (only prefill, only decode, or idle), `decode_debt_us` resets to `0`
+//!   so uncontended work runs at full speed with zero artificial throttling.
+
+/// Target decode-to-prefill time ratio under contention (`2` => `2/3` decode, `1/3` prefill).
+pub const DECODE_DEBT_MULT: u64 = 2;
+
+/// Upper cap on accrued decode debt (`2.0 s`), preventing unbounded prefill starvation after
+/// an unusually slow prefill chunk or host stall.
+pub const MAX_DECODE_DEBT_US: u64 = 2_000_000;
 
 /// The lane one scheduler iteration runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,22 +27,22 @@
 pub enum Lane {
     /// One chunked prefill for the sequence furthest into its prompt.
     Prefill,
-    /// One decode step (DSpark-5 fast path for a single stream, else batched decode).
+    /// One decode step (`DSpark`-5 fast path for 1..=4 streams, else batched decode).
     Decode,
     /// Neither lane has work: fall through to the batched mixed `forward_real_step`.
     Batched,
 }
 
-/// Which lane gets the tie when both lanes have work.
+/// Which lane gets the tie when both lanes have work and decode debt is zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
     clippy::exhaustive_enums,
     reason = "`specs/SchedulerLane.tla` proves this machine over exactly these arms, so an unhandled future arm has to be a compile error rather than a silent default"
 )]
 pub enum Turn {
-    /// The next iteration prefers the chunked prefill lane.
+    /// The next iteration prefers the chunked prefill lane (once debt is zero).
     PrefillNext,
-    /// The next iteration prefers the decode lane (a prefill chunk just ran).
+    /// The next iteration prefers the decode lane (a prefill chunk just ran or debt remains).
     DecodeNext,
 }
 
@@ -53,6 +53,10 @@ pub struct State {
     pub turn: Turn,
     /// The lane the machine chose for this iteration.
     pub chosen: Lane,
+    /// Remaining decode time (microseconds) owed before the next contended prefill chunk.
+    pub decode_debt_us: u64,
+    /// Whether the last chosen iteration ran under prefill/decode contention.
+    pub contended: bool,
 }
 
 impl Default for State {
@@ -62,12 +66,14 @@ impl Default for State {
 }
 
 impl State {
-    /// Initial state of one engine loop: prefill first, nothing chosen yet.
+    /// Initial state of one engine loop: prefill first, zero debt, nothing chosen yet.
     #[inline]
     pub fn new() -> Self {
         Self {
             turn: Turn::PrefillNext,
             chosen: Lane::Batched,
+            decode_debt_us: 0,
+            contended: false,
         }
     }
 }
@@ -81,34 +87,111 @@ pub struct Event {
     pub has_decode: bool,
 }
 
-/// The one atomic scheduling transition: pure, deterministic, no I/O, no clock.
+/// The one atomic lane-selection transition: pure, deterministic, no I/O, no clock.
 ///
-/// Ordering: a prefill chunk yields the next iteration to decode (`Turn::DecodeNext`)
-/// so a long prompt cannot starve active decodes; a decode step yields back to
-/// prefill. An iteration with no work leaves `turn` untouched, so a late arrival
-/// keeps the fairness position it had.
+/// Ordering:
+/// - Under contention (`has_prefill && has_decode`), `Prefill` runs only when
+///   `state.turn == Turn::PrefillNext && state.decode_debt_us == 0`; otherwise `Decode` runs.
+/// - Without contention, `decode_debt_us` resets to `0` and the eligible lane runs freely.
+/// - An idle iteration (`!has_prefill && !has_decode`) keeps `turn` untouched so a late
+///   arrival preserves fairness, and resets `decode_debt_us` to `0`.
 pub fn step(state: State, event: Event) -> State {
-    if event.has_prefill && (!event.has_decode || state.turn == Turn::PrefillNext) {
+    let contended = event.has_prefill && event.has_decode;
+    if !contended {
+        if event.has_prefill {
+            return State {
+                turn: Turn::DecodeNext,
+                chosen: Lane::Prefill,
+                decode_debt_us: 0,
+                contended: false,
+            };
+        }
+        if event.has_decode {
+            return State {
+                turn: Turn::PrefillNext,
+                chosen: Lane::Decode,
+                decode_debt_us: 0,
+                contended: false,
+            };
+        }
+        return State {
+            turn: state.turn,
+            chosen: Lane::Batched,
+            decode_debt_us: 0,
+            contended: false,
+        };
+    }
+
+    if state.turn == Turn::PrefillNext && state.decode_debt_us == 0 {
         State {
             turn: Turn::DecodeNext,
             chosen: Lane::Prefill,
-        }
-    } else if event.has_decode {
-        State {
-            turn: Turn::PrefillNext,
-            chosen: Lane::Decode,
+            decode_debt_us: 0,
+            contended: true,
         }
     } else {
         State {
-            turn: state.turn,
-            chosen: Lane::Batched,
+            turn: if state.decode_debt_us == 0 {
+                Turn::PrefillNext
+            } else {
+                Turn::DecodeNext
+            },
+            chosen: Lane::Decode,
+            decode_debt_us: state.decode_debt_us,
+            contended: true,
         }
+    }
+}
+
+/// Charge elapsed wall time (in microseconds) for the just-completed lane iteration.
+///
+/// - Uncontended iterations never carry debt (`decode_debt_us = 0`).
+/// - A contended `Lane::Prefill` accrues `elapsed_us * DECODE_DEBT_MULT` (clamped to
+///   `MAX_DECODE_DEBT_US`) and leaves `turn = Turn::DecodeNext`.
+/// - A contended `Lane::Decode` subtracts `elapsed_us` from `decode_debt_us` and flips
+///   `turn` back to `Turn::PrefillNext` once `decode_debt_us == 0`.
+pub fn record_elapsed(state: State, elapsed_us: u64) -> State {
+    if !state.contended {
+        return State {
+            decode_debt_us: 0,
+            ..state
+        };
+    }
+    match state.chosen {
+        Lane::Prefill => {
+            let owed = elapsed_us.saturating_mul(DECODE_DEBT_MULT);
+            let next_debt = state
+                .decode_debt_us
+                .saturating_add(owed)
+                .min(MAX_DECODE_DEBT_US);
+            State {
+                turn: Turn::DecodeNext,
+                decode_debt_us: next_debt,
+                ..state
+            }
+        }
+        Lane::Decode => {
+            let next_debt = state.decode_debt_us.saturating_sub(elapsed_us);
+            State {
+                turn: if next_debt == 0 {
+                    Turn::PrefillNext
+                } else {
+                    Turn::DecodeNext
+                },
+                decode_debt_us: next_debt,
+                ..state
+            }
+        }
+        Lane::Batched => State {
+            decode_debt_us: 0,
+            ..state
+        },
     }
 }
 
 /// Phase of one sequence, derived from the same two fields the loop already had.
 ///
-/// This replaces four scattered `prefill_idx < promt_tokens.len()` comparisons so
+/// This replaces scattered `prefill_idx < prompt_tokens.len()` comparisons so
 /// "is this request still prefilling?" has one answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
@@ -173,6 +256,7 @@ mod tests {
         let state = State::new();
         assert_eq!(state.turn, Turn::PrefillNext);
         assert_eq!(state.chosen, Lane::Batched);
+        assert_eq!(state.decode_debt_us, 0);
     }
 
     #[test]
@@ -180,7 +264,9 @@ mod tests {
         let mut state = State::new();
         for _ in 0..3 {
             state = step(state, prefill_only());
+            state = record_elapsed(state, 50_000);
             assert_eq!(state.chosen, Lane::Prefill);
+            assert_eq!(state.decode_debt_us, 0);
         }
         assert_eq!(state.turn, Turn::DecodeNext, "turn is set even with no decoder present");
     }
@@ -190,18 +276,22 @@ mod tests {
         let mut state = State::new();
         for _ in 0..3 {
             state = step(state, decode_only());
+            state = record_elapsed(state, 10_000);
             assert_eq!(state.chosen, Lane::Decode);
+            assert_eq!(state.decode_debt_us, 0);
         }
         assert_eq!(state.turn, Turn::PrefillNext);
     }
 
     #[test]
-    fn both_lanes_alternate_one_prefill_then_one_decode() {
+    fn both_lanes_alternate_one_prefill_then_one_decode_when_debt_repaid_in_one_step() {
         let mut state = State::new();
         let mut lanes = Vec::new();
         for _ in 0..6 {
             state = step(state, both_lanes());
             lanes.push(state.chosen);
+            let dur = if state.chosen == Lane::Prefill { 5_000 } else { 10_000 };
+            state = record_elapsed(state, dur);
         }
         assert_eq!(
             lanes,
@@ -214,6 +304,49 @@ mod tests {
                 Lane::Decode
             ]
         );
+    }
+
+    #[test]
+    fn heavy_prefill_chunk_repays_multiple_decode_steps_before_next_prefill() {
+        let mut state = State::new();
+        // Contended 30 ms prefill accrues 60 ms decode debt (2x).
+        state = step(state, both_lanes());
+        assert_eq!(state.chosen, Lane::Prefill);
+        state = record_elapsed(state, 30_000);
+        assert_eq!(state.decode_debt_us, 60_000);
+        assert_eq!(state.turn, Turn::DecodeNext);
+
+        // Five 10 ms decode steps leave 10 ms debt -> still DecodeNext!
+        for step_idx in 0..5 {
+            state = step(state, both_lanes());
+            assert_eq!(state.chosen, Lane::Decode, "decode step {step_idx} must repay debt");
+            state = record_elapsed(state, 10_000);
+            assert_eq!(state.turn, Turn::DecodeNext);
+        }
+        assert_eq!(state.decode_debt_us, 10_000);
+
+        // Sixth 10 ms decode step clears remaining debt -> flips to PrefillNext!
+        state = step(state, both_lanes());
+        assert_eq!(state.chosen, Lane::Decode);
+        state = record_elapsed(state, 10_000);
+        assert_eq!(state.decode_debt_us, 0);
+        assert_eq!(state.turn, Turn::PrefillNext);
+
+        // Now Prefill runs again.
+        state = step(state, both_lanes());
+        assert_eq!(state.chosen, Lane::Prefill);
+    }
+
+    #[test]
+    fn decode_debt_clamps_and_resets_when_contention_ends() {
+        let mut state = step(State::new(), both_lanes());
+        state = record_elapsed(state, 5_000_000);
+        assert_eq!(state.decode_debt_us, MAX_DECODE_DEBT_US);
+
+        // When decoders finish, remaining prefill resets debt immediately.
+        state = step(state, prefill_only());
+        assert_eq!(state.chosen, Lane::Prefill);
+        assert_eq!(state.decode_debt_us, 0);
     }
 
     #[test]
@@ -238,6 +371,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequential TLA+ conformance trace exercising admit, prefill debt accrual, two-step decode repayment, abort, and completion"
+    )]
     fn everystate_conform_scheduler_lane_trace() {
         use std::io::Write as _;
 
@@ -250,62 +387,91 @@ mod tests {
             Lane::Decode => "decode",
             Lane::Batched => "batched",
         };
+        // Quantize microseconds into 10 ms debt units matching `specs/SchedulerLane.tla`.
+        let debt_units = |us: u64| us / 10_000;
 
-        // Drive real `lane::step` across a 2-slot interleaved prefill + decode + abort sequence
-        // and verify every state transition conforms to `specs/SchedulerLane.tla`.
+        // Drive real `lane::step` + `lane::record_elapsed` across a 2-slot interleaved
+        // heavy-prefill (2 debt units) + 2-step decode repayment + abort sequence and verify
+        // every state transition conforms to `specs/SchedulerLane.tla`.
         let mut s = State::new();
         let mut lines = vec![format!(
-            r#"{{"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0,"dsparkViolation":false}}}}"#,
+            r#"{{"state":{{"laneTurn":"{}","lastLane":"{}","decodeDebt":{},"prefillStreak":0,"dsparkViolation":false,"debtViolation":false}}}}"#,
             turn_str(s.turn),
             lane_str(s.chosen),
+            debt_units(s.decode_debt_us),
         )];
-        // Admit slot 1 (leaves laneTurn/lastLane unchanged)
+        // Admit slot 1
         lines.push(format!(
-            r#"{{"action":"Admit","params":[1],"state":{{"laneTurn":"{}","lastLane":"{}"}}}}"#,
+            r#"{{"action":"Admit","params":[1],"state":{{"laneTurn":"{}","lastLane":"{}","decodeDebt":{}}}}}"#,
             turn_str(s.turn),
             lane_str(s.chosen),
+            debt_units(s.decode_debt_us),
         ));
-        // PrefillFinish slot 1 (synced=true)
+        // PrefillFinish slot 1 (synced=true, cost=1, uncontended -> debt=0)
         s = step(s, prefill_only());
+        s = record_elapsed(s, 5_000);
         assert_eq!(s.chosen, Lane::Prefill);
         lines.push(format!(
-            r#"{{"action":"PrefillFinish","params":[1,true],"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0}}}}"#,
+            r#"{{"action":"PrefillFinish","params":[1,true,1],"state":{{"laneTurn":"{}","lastLane":"{}","decodeDebt":{},"prefillStreak":0,"debtViolation":false}}}}"#,
             turn_str(s.turn),
             lane_str(s.chosen),
+            debt_units(s.decode_debt_us),
         ));
-        // DecodeDsparkB1 slot 1 (only active slot, dsparkSynced=true)
+        // DecodeDsparkB1 slot 1 (uncontended -> debt=0)
         s = step(s, decode_only());
+        s = record_elapsed(s, 10_000);
         assert_eq!(s.chosen, Lane::Decode);
         lines.push(format!(
-            r#"{{"action":"DecodeDsparkB1","params":[1],"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0,"dsparkViolation":false}}}}"#,
+            r#"{{"action":"DecodeDsparkB1","params":[1],"state":{{"laneTurn":"{}","lastLane":"{}","decodeDebt":{},"prefillStreak":0,"dsparkViolation":false}}}}"#,
             turn_str(s.turn),
             lane_str(s.chosen),
+            debt_units(s.decode_debt_us),
         ));
         // Admit slot 2 while slot 1 is decoding
         lines.push(format!(
-            r#"{{"action":"Admit","params":[2],"state":{{"laneTurn":"{}","lastLane":"{}"}}}}"#,
+            r#"{{"action":"Admit","params":[2],"state":{{"laneTurn":"{}","lastLane":"{}","decodeDebt":{}}}}}"#,
             turn_str(s.turn),
             lane_str(s.chosen),
+            debt_units(s.decode_debt_us),
         ));
-        // Interleaved: PrefillChunk slot 2 -> yields turn to Decode
+        // Contended heavy PrefillChunk slot 2 (10 ms -> 20 ms = 2 debt units!)
         s = step(s, both_lanes());
+        s = record_elapsed(s, 10_000);
         assert_eq!(s.chosen, Lane::Prefill);
+        assert_eq!(debt_units(s.decode_debt_us), 2);
         lines.push(format!(
-            r#"{{"action":"PrefillChunk","params":[2],"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":1}}}}"#,
+            r#"{{"action":"PrefillChunk","params":[2,2],"state":{{"laneTurn":"{}","lastLane":"{}","decodeDebt":{},"prefillStreak":1,"debtViolation":false}}}}"#,
             turn_str(s.turn),
             lane_str(s.chosen),
+            debt_units(s.decode_debt_us),
         ));
-        // Next tick MUST serve DecodeBatched -> resets prefillStreak to 0
+        // First DecodeBatched repays 1 unit -> debt=1, laneTurn stays "decode"!
         s = step(s, both_lanes());
+        s = record_elapsed(s, 10_000);
         assert_eq!(s.chosen, Lane::Decode);
+        assert_eq!(debt_units(s.decode_debt_us), 1);
+        assert_eq!(s.turn, Turn::DecodeNext);
         lines.push(format!(
-            r#"{{"action":"DecodeBatched","state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0}}}}"#,
+            r#"{{"action":"DecodeBatched","state":{{"laneTurn":"{}","lastLane":"{}","decodeDebt":{},"prefillStreak":0,"debtViolation":false}}}}"#,
             turn_str(s.turn),
             lane_str(s.chosen),
+            debt_units(s.decode_debt_us),
+        ));
+        // Second DecodeBatched clears debt -> debt=0, laneTurn flips to "prefill"!
+        s = step(s, both_lanes());
+        s = record_elapsed(s, 10_000);
+        assert_eq!(s.chosen, Lane::Decode);
+        assert_eq!(debt_units(s.decode_debt_us), 0);
+        assert_eq!(s.turn, Turn::PrefillNext);
+        lines.push(format!(
+            r#"{{"action":"DecodeBatched","state":{{"laneTurn":"{}","lastLane":"{}","decodeDebt":{},"prefillStreak":0,"debtViolation":false}}}}"#,
+            turn_str(s.turn),
+            lane_str(s.chosen),
+            debt_units(s.decode_debt_us),
         ));
         // Abort slot 2 mid-prefill, then complete slot 1
-        lines.push(r#"{"action":"AbortSlot","params":[2],"state":{"prefillStreak":0}}"#.into());
-        lines.push(r#"{"action":"CompleteDecode","params":[1],"state":{"kvFree":6,"totalReserved":0}}"#.into());
+        lines.push(r#"{"action":"AbortSlot","params":[2],"state":{"decodeDebt":0,"prefillStreak":0}}"#.into());
+        lines.push(r#"{"action":"CompleteDecode","params":[1],"state":{"kvFree":6,"totalReserved":0,"decodeDebt":0}}"#.into());
 
         let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../specs/SchedulerLane.tla");

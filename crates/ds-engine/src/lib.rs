@@ -2,12 +2,14 @@
 //! GB300 SM103 GPU model runner, and continuous-batching scheduler.
 
 pub mod alined;
+pub mod dspark_control;
 pub mod kv_block;
 pub mod kv_cache;
 pub mod lane;
 pub mod metrics;
-pub mod nums;
 pub mod model;
+pub mod nums;
+pub mod prefix_policy;
 pub mod scheduler;
 pub mod structured;
 pub mod trace_dump;
@@ -15,7 +17,11 @@ pub mod vision;
 
 pub use kv_block::{Effect, Event, FreeList, Phase, State, perform, step};
 pub use kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
-pub use metrics::EngineMetrics;
+pub use ds_cuda::{NumaNodeMemInfo, read_numa_node_meminfo};
+pub use metrics::{
+    BootDiagnostics, Degradation, DegradationSeverity, EngineMetrics,
+    evaluate_degradations_with_numa,
+};
 pub use model::{GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS};
 pub use scheduler::{
     EngineHandle, EngineMode, GenerationRequest, RequestStats, StreamEvent,

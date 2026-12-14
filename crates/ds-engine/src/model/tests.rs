@@ -542,3 +542,60 @@
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    #[test]
+    fn yoco_decoder_bounded_replay_plan_invariants() {
+        // 1. Non-terminal chunk well before prompt tail skips decoder layers 21..39 completely.
+        let p_enc = prefill_yoco_decoder_window(0, 8192, 20_000, false, None, 40);
+        assert_eq!(p_enc.active_layers, ENC_SWA_LAYERS, "non-terminal chunk runs encoder layers 0..=20 only");
+        assert_eq!(p_enc.dec_k, 0, "encoder-only chunk runs zero decoder tokens");
+
+        // 2. Single-chunk or terminal chunk > YOCO_PREFILL_KEEP_TOKENS compacts decoder layers to trailing 144 tokens.
+        let p_single = prefill_yoco_decoder_window(0, 4096, 4096, true, None, 40);
+        assert_eq!(p_single.active_layers, 40, "terminal chunk runs all 40 layers");
+        assert_eq!(p_single.dec_k, YOCO_PREFILL_KEEP_TOKENS, "decoder compacts to trailing 144 tokens");
+        assert_eq!(p_single.dec_off, 4096 - YOCO_PREFILL_KEEP_TOKENS, "decoder starts at k - 144");
+        assert!(p_single.dec_k >= ds41::SLIDING_WINDOW + 12, "decoder window covers 128 SWA + backtracking margin");
+
+        // 3. Short terminal chunk <= YOCO_PREFILL_KEEP_TOKENS runs all k tokens without compaction.
+        let p_short = prefill_yoco_decoder_window(0, 96, 96, true, None, 40);
+        assert_eq!(p_short.active_layers, 40, "short chunk runs all 40 layers");
+        assert_eq!(p_short.dec_off, 0, "short chunk does not compact");
+        assert_eq!(p_short.dec_k, 96, "short chunk keeps all tokens");
+
+        // 4. Explicit shared_target preserves full chunk through decoder layers so tail snapshot is exact.
+        let p_shared = prefill_yoco_decoder_window(0, 4096, 8192, false, Some(4096), 40);
+        assert_eq!(p_shared.active_layers, 40, "shared_target chunk runs all 40 layers");
+        assert_eq!(p_shared.dec_off, 0, "shared_target chunk keeps full decoder window");
+        assert_eq!(p_shared.dec_k, 4096, "shared_target chunk processes full k");
+    }
+
+    #[test]
+    fn dspark_confidence_varlen_schedule_matches_deepinfer_ref() {
+        // 1. Skewed B=4 (total_q=16 -> 12 extra draft slots): easy streams get 5 drafts, hard stream gets 0-1.
+        let confs = [
+            [0.98, 0.97, 0.96, 0.95, 0.94], // cum: 0.98, 0.95, 0.91, 0.87, 0.82 -> all 5!
+            [0.95, 0.95, 0.95, 0.95, 0.95], // cum: 0.95, 0.90, 0.86, 0.81, 0.77 -> all 5!
+            [0.80, 0.75, 0.40, 0.30, 0.20], // cum: 0.80, 0.60, 0.24, ... -> 2!
+            [0.10, 0.10, 0.10, 0.10, 0.10], // cum: 0.10, ... -> 0!
+        ];
+        let lens = schedule_dspark_varlen_by_confidence(16, &confs, &[5, 5, 5, 5]);
+        assert_eq!(lens, vec![6, 6, 3, 1], "high-confidence streams must receive all 5 drafts while low-confidence gets 0");
+        assert_eq!(lens.iter().sum::<usize>(), 16, "total verify budget conserved");
+
+        // 2. Equal confidence ties break deterministically by lower flat index (seq 0..nb ascending).
+        let tied = [[0.5; 5]; 6];
+        let lens_tied = schedule_dspark_varlen_by_confidence(16, &tied, &[5; 6]);
+        assert_eq!(lens_tied.iter().sum::<usize>(), 16, "B=6 total verify tokens == 16");
+        assert_eq!(lens_tied, vec![3, 3, 3, 3, 2, 2], "deterministic tie-break across 6 equal streams");
+
+        // 3. B=8 unlocks dynamic varlen verification inside total_q=16!
+        let b8 = [[0.9; 5]; 8];
+        let lens_b8 = schedule_dspark_varlen_by_confidence(16, &b8, &[5; 8]);
+        assert_eq!(lens_b8, vec![2; 8], "B=8 distributes 8 extra tokens across 8 streams");
+
+        // 4. Per-sequence max_extra cap is strictly respected (e.g. near max_output_tokens).
+        let capped = schedule_dspark_varlen_by_confidence(16, &confs, &[1, 5, 5, 5]);
+        assert_eq!(capped[0], 2, "seq 0 capped at 1 extra draft");
+        assert_eq!(capped.iter().sum::<usize>(), 16, "reallocated budget still fills 16");
+    }

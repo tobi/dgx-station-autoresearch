@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use crate::AppState;
 use crate::http::{HttpRequest, HttpResponse};
 
-pub(crate) const PI_VERSION: &str = "1.6.1";
 pub(crate) const BUN_VERSION: &str = "1.4.5";
 const INSTALLER: &str = include_str!("../web/pi.sh");
 
@@ -122,7 +121,6 @@ pub(crate) fn installer(state: &Arc<AppState>, req: &HttpRequest) -> HttpRespons
         "compaction": {"modelOverrides": compaction}
     });
     let script = INSTALLER
-        .replace("@@PI_VERSION@@", PI_VERSION)
         .replace("@@BUN_VERSION@@", BUN_VERSION)
         .replace("@@MODELS_JSON@@", &models)
         .replace(
@@ -146,10 +144,23 @@ pub(crate) fn status(state: &Arc<AppState>) -> HttpResponse {
             "native_context": 1_048_576,
             "supported_context": actual,
             "context_note": if actual.is_some() { "Temporary safety guard; full-context goal not validated" } else { "Mock engine; no real model loaded" },
-            "pi_version": PI_VERSION,
+            "pi_version": "latest",
             "bun_version": BUN_VERSION
         }),
     )
+}
+
+/// Lifetime usage from the persistent ledger (real logged counts only; pricing is client-side).
+pub(crate) fn stats(state: &Arc<AppState>) -> HttpResponse {
+    let body = state.usage.as_ref().map_or_else(
+        || json!({"enabled": false}),
+        |ledger| {
+            let mut v = ledger.snapshot();
+            v["enabled"] = json!(true);
+            v
+        },
+    );
+    HttpResponse::json(200, &body).with_header("Cache-Control", "no-store")
 }
 
 #[cfg(test)]

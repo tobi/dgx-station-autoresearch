@@ -4,6 +4,7 @@
 //! direct scraping by OpenTelemetry Collector's `prometheus` receiver (`GET /metrics`).
 
 use std::fmt::Write as _;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -194,6 +195,337 @@ const TOKEN_COUNT_BUCKETS: &[f64] = &[
     1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0,
     50_000.0, 100_000.0, 200_000.0, 500_000.0, 1_048_576.0,
 ];
+
+/// Severity of a detected engine or host configuration degradation.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DegradationSeverity {
+    /// Server is functional but measurably below optimal GB300 hardware capability.
+    Warn,
+    /// Significant throughput, feature, or headroom degradation that should be resolved.
+    Error,
+}
+
+impl DegradationSeverity {
+    /// Short lowercase wire representation for JSON `/health` and CLI status output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// One detected runtime or boot-time configuration degradation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Degradation {
+    /// Stable machine-readable identifier (e.g. `dspark_experts_in_uva`).
+    pub code: &'static str,
+    /// Severity level (`warn` or `error`).
+    pub severity: DegradationSeverity,
+    /// Short human summary of what is degraded.
+    pub summary: String,
+    /// Performance or capability impact of this degradation.
+    pub impact: String,
+    /// Concrete remediation step for the operator.
+    pub fix: String,
+}
+
+/// Snapshot of the loaded GB300 placement, accelerators, and memory headroom captured at boot.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat boot-time capability flags serialized directly to /health JSON"
+)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootDiagnostics {
+    /// Engine mode label (`Gb300Full`, `Gb300Probe`, `Mock`).
+    pub engine_mode: String,
+    /// Routed backbone experts pinned in GB300 `HBM3e` across all 40 layers.
+    pub hbm_experts: usize,
+    /// Target routed backbone experts in `HBM3e` (`12720`).
+    pub hbm_experts_target: usize,
+    /// Routed backbone experts resident in Grace UVA.
+    pub uva_experts: usize,
+    /// Whether the DSpark-5 MTP draft engine loaded successfully.
+    pub dspark_enabled: bool,
+    /// Number of DSpark-5 MTP experts pinned in GB300 `HBM3e` (target `128`).
+    pub dspark_hbm_experts: usize,
+    /// Total DSpark-5 MTP experts per layer (`128`).
+    pub dspark_total_experts: usize,
+    /// Whether the `DSpark` confidence head (`mtp.2.confidence_head.proj.weight`) loaded.
+    pub dspark_confidence_head: bool,
+    /// Allocated large-chunk prefill scratch max token width (`8192` optimal).
+    pub prefill_max_m: usize,
+    /// Target large-chunk prefill scratch token width (`8192`).
+    pub prefill_max_m_target: usize,
+    /// Whether the native DeepSeek-V4.1 `ViT` + Aligner vision encoder loaded.
+    pub vision_enabled: bool,
+    /// Whether the off-thread `llguidance` grammar compiler pool initialized.
+    pub grammar_compiler_enabled: bool,
+    /// Free `HBM3e` bytes reported by CUDA right after model load.
+    pub hbm_free_after_load_bytes: u64,
+    /// Total `HBM3e` bytes reported by CUDA.
+    pub hbm_total_bytes: u64,
+    /// Non-CUDA Linux CPU pages (`FilePages + AnonPages`) resident on NUMA Node 1 right after load.
+    pub node1_cpu_spill_after_load_bytes: u64,
+}
+
+/// Evaluates all boot-time and live NUMA/HBM degradations for the given diagnostics snapshot.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single exhaustive checklist of all GB300 boot and live NUMA/HBM degradations"
+)]
+pub fn evaluate_degradations_with_numa(
+    boot: Option<&BootDiagnostics>,
+    node0: Option<ds_cuda::NumaNodeMemInfo>,
+    node1: Option<ds_cuda::NumaNodeMemInfo>,
+    watchdog_stalls: u64,
+) -> Vec<Degradation> {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let mut out = Vec::new();
+
+    if let Some(b) = boot {
+        if b.engine_mode == "Gb300Full" {
+            if b.dspark_enabled {
+                if b.dspark_total_experts > 0 && b.dspark_hbm_experts < b.dspark_total_experts {
+                    let sev = if b.dspark_hbm_experts == 0 {
+                        DegradationSeverity::Error
+                    } else {
+                        DegradationSeverity::Warn
+                    };
+                    out.push(Degradation {
+                        code: "dspark_experts_in_uva",
+                        severity: sev,
+                        summary: format!(
+                            "DSpark-5 experts spilled to Grace UVA ({}/{} in HBM3e)",
+                            b.dspark_hbm_experts, b.dspark_total_experts
+                        ),
+                        impact: "Draft latency rises ~0.8ms -> ~2.2ms, costing ~70-90 tok/s on C=1 decode.".into(),
+                        fix: "Reclaim & compact NUMA Node 1 HBM3e: `systemctl --user stop ds-serve && sudo sh -c 'sysctl -w vm.drop_caches=3 && echo 1 > /sys/devices/system/node/node1/compact' && systemctl --user start ds-serve`.".into(),
+                    });
+                }
+                if !b.dspark_confidence_head {
+                    out.push(Degradation {
+                        code: "dspark_confidence_head_missing",
+                        severity: DegradationSeverity::Warn,
+                        summary: "DSpark confidence head (mtp.2.confidence_head.proj.weight) not loaded".into(),
+                        impact: "Batched B=2..8 dynamic variable-length verification falls back to fixed budget.".into(),
+                        fix: "Verify checkpoint symlink `./models/deepseek-4.1-flash-1017` contains mtp.2 confidence head.".into(),
+                    });
+                }
+            } else {
+                out.push(Degradation {
+                    code: "dspark_disabled",
+                    severity: DegradationSeverity::Error,
+                    summary: "DSpark-5 MTP speculative draft engine is disabled".into(),
+                    impact: "Single-stream decode drops ~2.5-3x (~150 tok/s instead of 400+ tok/s).".into(),
+                    fix: "Check checkpoint mtp.* tensors and free HBM at boot, then restart ds-serve.".into(),
+                });
+            }
+            if b.prefill_max_m_target > 0 && b.prefill_max_m < b.prefill_max_m_target {
+                let sev = if b.prefill_max_m < 4096 {
+                    DegradationSeverity::Error
+                } else {
+                    DegradationSeverity::Warn
+                };
+                out.push(Degradation {
+                    code: "prefill_scratch_degraded",
+                    severity: sev,
+                    summary: format!(
+                        "Large-chunk prefill scratch fell back to M={} (optimal M={})",
+                        b.prefill_max_m, b.prefill_max_m_target
+                    ),
+                    impact: "Long-context prefill throughput reduced by ~15-25% due to smaller chunking.".into(),
+                    fix: "Reclaim & compact NUMA Node 1 HBM3e: `systemctl --user stop ds-serve && sudo sh -c 'sysctl -w vm.drop_caches=3 && echo 1 > /sys/devices/system/node/node1/compact' && systemctl --user start ds-serve`.".into(),
+                });
+            }
+            if b.hbm_experts_target > 0 && b.hbm_experts < b.hbm_experts_target {
+                out.push(Degradation {
+                    code: "hbm_experts_below_target",
+                    severity: DegradationSeverity::Warn,
+                    summary: format!(
+                        "Backbone HBM routed experts below target ({}/{})",
+                        b.hbm_experts, b.hbm_experts_target
+                    ),
+                    impact: "Higher Grace-C2C cold-expert traffic during decode and prefill.".into(),
+                    fix: "Ensure GB300 HBM3e has no competing allocations before starting `ds-serve.service`.".into(),
+                });
+            }
+            if !b.vision_enabled {
+                out.push(Degradation {
+                    code: "vision_encoder_missing",
+                    severity: DegradationSeverity::Warn,
+                    summary: "DeepSeek-V4.1 ViT + Aligner vision encoder not loaded".into(),
+                    impact: "Multimodal image inputs will be rejected.".into(),
+                    fix: "Check vision.* safetensors shards in `./models/deepseek-4.1-flash-1017`.".into(),
+                });
+            }
+            if !b.grammar_compiler_enabled {
+                out.push(Degradation {
+                    code: "grammar_compiler_disabled",
+                    severity: DegradationSeverity::Warn,
+                    summary: "Off-thread llguidance structured-output grammar compiler failed to initialize".into(),
+                    impact: "JSON-schema constrained decoding (`text.format` / `response_format`) will not enforce masks.".into(),
+                    fix: "Verify `./models/deepseek-4.1-flash-1017/tokenizer.json` is readable and valid.".into(),
+                });
+            }
+        } else {
+            out.push(Degradation {
+                code: "engine_not_gb300_full",
+                severity: DegradationSeverity::Warn,
+                summary: format!("Engine running in {} mode instead of Gb300Full", b.engine_mode),
+                impact: "Not serving full 40-layer DeepSeek-V4.1-Flash weights on GB300.".into(),
+                fix: "Start with `ds serve --engine gb300`.".into(),
+            });
+        }
+    }
+
+    // Live NUMA Node 1 (GB300 HBM3e) hygiene:
+    // ~0.58 GiB of AnonPages on Node 1 is our intentional GPU-first-touched hot MLA KV prefix [0..32k).
+    // Any significant FilePages (>= 512 MiB), Shmem (>= 128 MiB), or excess AnonPages (>= 2.0 GiB)
+    // is unintended Linux CPU spill stealing HBM3e and fragmenting Node 1's buddy allocator.
+    if let Some(n1) = node1 {
+        let file_gib = wide_f64(n1.file_pages_bytes) / GIB;
+        let shmem_gib = wide_f64(n1.shmem_bytes) / GIB;
+        let anon_gib = wide_f64(n1.anon_pages_bytes) / GIB;
+        let spill_gib = wide_f64(n1.cpu_spill_bytes()) / GIB;
+        if file_gib >= 0.5 || shmem_gib >= 0.125 || anon_gib >= 2.0 {
+            let sev = if file_gib >= 2.0 || shmem_gib >= 1.0 || anon_gib >= 4.0 {
+                DegradationSeverity::Error
+            } else {
+                DegradationSeverity::Warn
+            };
+            out.push(Degradation {
+                code: "node1_cpu_page_spill",
+                severity: sev,
+                summary: format!(
+                    "Linux CPU/file/shmem pages spilled onto GB300 HBM3e (NUMA Node 1): file={file_gib:.2} GiB, shmem={shmem_gib:.2} GiB, anon={anon_gib:.2} GiB (total={spill_gib:.2} GiB)"
+                ),
+                impact: "Steals GB300 HBM3e and fragments Node 1 buddy allocator, starving DSpark HBM experts and M=8192 prefill scratch.".into(),
+                fix: "Stop ds-serve, drop caches & compact Node 1, then start: `systemctl --user stop ds-serve && sudo sh -c 'sysctl -w vm.drop_caches=3 && echo 1 > /sys/devices/system/node/node1/compact' && systemctl --user start ds-serve`.".into(),
+            });
+        }
+        let free_mib = wide_f64(n1.mem_free_bytes) / MIB;
+        if n1.mem_total_bytes > 0 && free_mib < 512.0 {
+            out.push(Degradation {
+                code: "low_hbm_headroom",
+                severity: DegradationSeverity::Warn,
+                summary: format!("Low live GB300 HBM3e headroom: {free_mib:.0} MiB free"),
+                impact: "Risk of CUDA OOM or graph-capture failure on new batch sizes.".into(),
+                fix: "Check `nvidia-smi` and `/sys/devices/system/node/node1/meminfo` for competing consumers.".into(),
+            });
+        }
+    }
+
+    // Live Grace Node 0 RAM headroom.
+    if let Some(n0) = node0 {
+        let free_gib = wide_f64(n0.mem_free_bytes) / GIB;
+        if n0.mem_total_bytes > 0 && free_gib < 8.0 {
+            out.push(Degradation {
+                code: "low_node0_ram",
+                severity: DegradationSeverity::Warn,
+                summary: format!("Low free Grace Node 0 RAM: {free_gib:.1} GiB free (file cache={:.1} GiB)", wide_f64(n0.file_pages_bytes) / GIB),
+                impact: "Memory pressure on Grace Node 0 can slow 1M KV demand-paging or prefix snapshots.".into(),
+                fix: "Linux will normally reclaim Node 0 file cache on demand; run `sudo sysctl -w vm.drop_caches=3` if stalled.".into(),
+            });
+        }
+    }
+
+    if watchdog_stalls > 0 {
+        out.push(Degradation {
+            code: "watchdog_stalls_observed",
+            severity: DegradationSeverity::Error,
+            summary: format!("Engine watchdog recorded {watchdog_stalls} step stall(s) > 60s"),
+            impact: "Requests experienced severe latency spikes or GPU hang recovery.".into(),
+            fix: "Inspect `journalctl --user -u ds-serve.service` for the stalled flight phase/subop.".into(),
+        });
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod degradation_tests {
+    use super::*;
+
+    #[test]
+    fn optimal_gb300_boot_and_clean_numa_reports_zero_degradations() {
+        let boot = BootDiagnostics {
+            engine_mode: "Gb300Full".into(),
+            hbm_experts: 12_720,
+            hbm_experts_target: 12_720,
+            uva_experts: 2_640,
+            dspark_enabled: true,
+            dspark_hbm_experts: 128,
+            dspark_total_experts: 128,
+            dspark_confidence_head: true,
+            prefill_max_m: 8192,
+            prefill_max_m_target: 8192,
+            vision_enabled: true,
+            grammar_compiler_enabled: true,
+            hbm_free_after_load_bytes: 2 * 1024 * 1024 * 1024,
+            hbm_total_bytes: 250 * 1024 * 1024 * 1024,
+            node1_cpu_spill_after_load_bytes: 512 * 1024 * 1024,
+        };
+        let n0 = ds_cuda::NumaNodeMemInfo {
+            mem_total_bytes: 500 * 1024 * 1024 * 1024,
+            mem_free_bytes: 120 * 1024 * 1024 * 1024,
+            file_pages_bytes: 100 * 1024 * 1024 * 1024,
+            anon_pages_bytes: 80 * 1024 * 1024 * 1024,
+            shmem_bytes: 0,
+            mapped_bytes: 0,
+        };
+        let n1 = ds_cuda::NumaNodeMemInfo {
+            mem_total_bytes: 250 * 1024 * 1024 * 1024,
+            mem_free_bytes: 2 * 1024 * 1024 * 1024,
+            file_pages_bytes: 400 * 1024 * 1024,
+            anon_pages_bytes: 100 * 1024 * 1024,
+            shmem_bytes: 0,
+            mapped_bytes: 0,
+        };
+        let degs = evaluate_degradations_with_numa(Some(&boot), Some(n0), Some(n1), 0);
+        assert!(degs.is_empty(), "expected zero degradations, got {degs:?}");
+    }
+
+    #[test]
+    fn degraded_dspark_uva_prefill_m4096_and_node1_spill_all_flagged() {
+        let boot = BootDiagnostics {
+            engine_mode: "Gb300Full".into(),
+            hbm_experts: 12_720,
+            hbm_experts_target: 12_720,
+            uva_experts: 2_640,
+            dspark_enabled: true,
+            dspark_hbm_experts: 0,
+            dspark_total_experts: 128,
+            dspark_confidence_head: false,
+            prefill_max_m: 4096,
+            prefill_max_m_target: 8192,
+            vision_enabled: true,
+            grammar_compiler_enabled: true,
+            hbm_free_after_load_bytes: 1_500_000_000,
+            hbm_total_bytes: 250 * 1024 * 1024 * 1024,
+            node1_cpu_spill_after_load_bytes: 11 * 1024 * 1024 * 1024,
+        };
+        let n1 = ds_cuda::NumaNodeMemInfo {
+            mem_total_bytes: 250 * 1024 * 1024 * 1024,
+            mem_free_bytes: 2 * 1024 * 1024 * 1024,
+            file_pages_bytes: 9 * 1024 * 1024 * 1024,
+            anon_pages_bytes: 2 * 1024 * 1024 * 1024,
+            shmem_bytes: 5 * 1024 * 1024 * 1024,
+            mapped_bytes: 9 * 1024 * 1024 * 1024,
+        };
+        let degs = evaluate_degradations_with_numa(Some(&boot), None, Some(n1), 1);
+        let codes: Vec<&str> = degs.iter().map(|d| d.code).collect();
+        assert!(codes.contains(&"dspark_experts_in_uva"), "missing dspark_experts_in_uva: {codes:?}");
+        assert!(codes.contains(&"dspark_confidence_head_missing"), "missing conf head: {codes:?}");
+        assert!(codes.contains(&"prefill_scratch_degraded"), "missing prefill_scratch_degraded: {codes:?}");
+        assert!(codes.contains(&"node1_cpu_page_spill"), "missing node1_cpu_page_spill: {codes:?}");
+        assert!(codes.contains(&"watchdog_stalls_observed"), "missing watchdog_stalls_observed: {codes:?}");
+    }
+}
 
 /// Lock-free fixed-bucket Prometheus histogram storing sum in nanoseconds (or micro-units).
 pub struct AtomicHistogram {
@@ -419,6 +751,8 @@ pub struct EngineMetrics {
     pub flight_started_ms: AtomicU64,
     /// Watchdog-fireded stall diagnoses (a step ran past its lateny bound).
     pub watchdog_stalls_total: AtomicU64,
+    /// Boot-time placement and capability diagnostics populated once on engine startup.
+    boot_diag: RwLock<Option<BootDiagnostics>>,
 }
 
 impl std::fmt::Debug for EngineMetrics {
@@ -484,7 +818,31 @@ impl EngineMetrics {
             flight_step_seq: AtomicU64::new(0),
             flight_started_ms: AtomicU64::new(0),
             watchdog_stalls_total: AtomicU64::new(0),
+            boot_diag: RwLock::new(None),
         }
+    }
+
+    /// Records the boot-time placement & accelerator diagnostics snapshot.
+    pub fn set_boot_diagnostics(&self, diag: BootDiagnostics) {
+        if let Ok(mut guard) = self.boot_diag.write() {
+            *guard = Some(diag);
+        }
+    }
+
+    /// Returns a clone of the recorded boot-time diagnostics snapshot, if populated.
+    #[must_use]
+    pub fn boot_diagnostics(&self) -> Option<BootDiagnostics> {
+        self.boot_diag.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Evaluates all current boot-time and live NUMA/HBM degradations.
+    #[must_use]
+    pub fn evaluate_degradations(&self) -> Vec<Degradation> {
+        let boot = self.boot_diagnostics();
+        let n0 = ds_cuda::read_numa_node_meminfo(0);
+        let n1 = ds_cuda::read_numa_node_meminfo(1);
+        let stalls = self.watchdog_stalls_total.load(Ordering::Relaxed);
+        evaluate_degradations_with_numa(boot.as_ref(), n0, n1, stalls)
     }
 
     /// Millisecunds since start, floored at one so a zero stamp means "no step in flight".
@@ -1142,6 +1500,10 @@ impl EngineMetrics {
     }
 
     /// Renderers the "Engine flight recorder & NUMA memory telemetry (CUDA-free, live during stalls)" group into `out`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single linear Prometheus text emission for flight recorder + live NUMA/degradation gauges"
+    )]
     fn render_flight_recorder(&self, out: &mut String, labels: &str) {
         let snap = self.flight_snapshot();
         let _ = writeln!(
@@ -1221,6 +1583,29 @@ impl EngineMetrics {
             );
             let _ = writeln!(out, "# TYPE ds_node0_ram_free_bytes gauge");
             let _ = writeln!(out, "ds_node0_ram_free_bytes{{{labels}}} {ram_free}");
+        }
+        let degradations = self.evaluate_degradations();
+        let _ = writeln!(
+            out,
+            "# HELP ds_degradations_active Count of active GB300 configuration or NUMA/HBM degradations."
+        );
+        let _ = writeln!(out, "# TYPE ds_degradations_active gauge");
+        let _ = writeln!(
+            out,
+            "ds_degradations_active{{{labels}}} {}",
+            degradations.len()
+        );
+        if let Some(n1) = ds_cuda::read_numa_node_meminfo(1) {
+            let _ = writeln!(
+                out,
+                "# HELP ds_node1_cpu_spill_bytes Non-CUDA Linux FilePages + AnonPages resident on GB300 HBM3e (NUMA Node 1)."
+            );
+            let _ = writeln!(out, "# TYPE ds_node1_cpu_spill_bytes gauge");
+            let _ = writeln!(
+                out,
+                "ds_node1_cpu_spill_bytes{{{labels}}} {}",
+                n1.cpu_spill_bytes()
+            );
         }
     }
 

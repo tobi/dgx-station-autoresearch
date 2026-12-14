@@ -8,7 +8,9 @@ pub mod types;
 pub mod vision;
 
 pub use parser::{DeepSeekV41OutputParser, ParsedEvent, Thinking};
-pub use template::format_deepseek_v41_prompt;
-pub use tokenizer::{DeepSeekTokenizer, IncrementalDecoder, SpecialTok};
+pub use template::{
+    encode_deepseek_v41_prompt, format_deepseek_v41_prompt, format_deepseek_v41_segments,
+};
+pub use tokenizer::{DeepSeekTokenizer, IncrementalDecoder, PromptSegment, SpecialTok};
 pub use types::*;
 pub use vision::{PreparedImage, decode_image_url, preprocess_image_bytes};

@@ -406,10 +406,6 @@ impl Gb300ModelRunner {
         clippy::too_many_arguments,
         reason = "the per-row decode step needs the row shape, positions, KV table and stream in one call site"
     )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
-    )]
     pub fn forward_real_step_per_seq_rng(
         &mut self,
         token_ids: &[u32],
@@ -419,6 +415,45 @@ impl Gb300ModelRunner {
         temperatures: &[f32],
         top_ps: &[f32],
         rng_states: &mut [u64],
+    ) -> Result<Vec<u32>> {
+        self.forward_real_step_with_overlap(
+            token_ids,
+            pos_ids,
+            seq_slots,
+            engram_histories,
+            temperatures,
+            top_ps,
+            rng_states,
+            || {},
+        )
+    }
+
+    /// Zero-overhead async decode step: launches the warm CUDA Graph + Engram gathers +
+    /// on-stream logit masking and top-p/argmax sampling (single `stream.sync()` per step!),
+    /// and invokes `post_step_hook` on Grace CPU **while the GPU executes layers 14..39** to
+    /// overlap previous-step token delivery, metrics, and host bookkeeping!
+    ///
+    /// # Errors
+    ///
+    /// Propagates the devic, allocator, or shape error of the operation described above.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the per-row decode step needs the row shape, positions, KV table, overlap hook and stream in one call site"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
+    pub fn forward_real_step_with_overlap<F: FnOnce()>(
+        &mut self,
+        token_ids: &[u32],
+        pos_ids: &[i32],
+        seq_slots: &[i32],
+        engram_histories: &[[i64; 3]],
+        temperatures: &[f32],
+        top_ps: &[f32],
+        rng_states: &mut [u64],
+        post_step_hook: F,
     ) -> Result<Vec<u32>> {
         ensure!(
             rng_states.len() == token_ids.len(),
@@ -486,11 +521,13 @@ impl Gb300ModelRunner {
             )
         };
 
+        let mask_rows = self.logit_mask_rows;
+        self.logit_mask_rows = 0;
+        let is_greedy = temperatures.iter().all(|&t| t <= 1e-4);
+
         // 2. Lazily capture whole-step real-KV CUDA Graph per batch size, OR launch warm graph FIRST
-        //    and overlap Grace-CPU Engram gathers (L1 ~90us, L14 ~90us) completely behind GPU L0..L13!
+        //    and overlap Grace-CPU Engram gathers + previous-step post-processing behind GPU L0..L39!
         if self.real_graphs.contains_key(&b) {
-            // Commit any hot-swaps that already completed (e.g., all 14 swaps copied during 770us draft_graph!)
-            // BEFORE launching the verify graph -> 1-step commit latency & 0 dead HBM slots!
             if !self.pending_swaps.is_empty() {
                 self.commit_completed_hot_swaps()?;
             }
@@ -523,9 +560,79 @@ impl Gb300ModelRunner {
                 }
                 guard.done1 = true;
             }
+            // Queue optional logit mask + stochastic top-p sampling on `self.stream` BEFORE syncing
+            // (eliminates the second CPU-GPU sync round-trip on T > 0 or constrained steps!).
+            if self.head_weight.is_some() {
+                let s = self.stream.raw();
+                let vocab = ds41::VOCAB_SIZE;
+                if mask_rows > 0 {
+                    let (row_off, n_mask) = if mask_rows == 1 && b > 1 {
+                        (b - 1, 1)
+                    } else {
+                        (0, b.min(mask_rows))
+                    };
+                    // SAFETY: `row_off * vocab` is within `[0, b * vocab)` of `scratch.logits`.
+                    let logits_ptr = unsafe { self.scratch.logits.as_ptr().cast_mut().add(row_off * vocab) };
+                    let mask_ptr = self.scratch.d_logit_mask.as_ptr();
+                    // SAFETY: `logits_ptr` holds `[n_mask, vocab]` F32 on HBM and `mask_ptr` holds `[n_mask, LOGIT_MASK_WORDS]` U32 in Grace UVA.
+                    let rc = unsafe {
+                        ffi::ds_apply_logit_mask_f32(
+                            logits_ptr,
+                            mask_ptr,
+                            crate::nums::count_i32(n_mask),
+                            crate::nums::count_i32(vocab),
+                            s,
+                        )
+                    };
+                    check_cuda(rc, "apply_logit_mask_f32")?;
+                    if is_greedy {
+                        // SAFETY: `scratch.logits` and `scratch.out_ids` are valid for `b` rows on `s`.
+                        let rc_am = unsafe {
+                            ffi::ds_argmax_f32(
+                                self.scratch.logits.as_ptr().cast_mut(),
+                                self.scratch.out_ids.as_mut_ptr(),
+                                crate::nums::count_i32(b),
+                                crate::nums::count_i32(vocab),
+                                s,
+                            )
+                        };
+                        check_cuda(rc_am, "argmax_masked")?;
+                    }
+                }
+                if !is_greedy {
+                    let temps_uva = self.scratch.d_sample_temps.as_mut_slice();
+                    let top_ps_uva = self.scratch.d_sample_top_ps.as_mut_slice();
+                    let rng_u_uva = self.scratch.d_sample_rng_u.as_mut_slice();
+                    for i in 0..b {
+                        temps_uva[i] = temperatures[i];
+                        top_ps_uva[i] = top_ps[i];
+                        rng_u_uva[i] = next_uniform_f32(&mut rng_states[i]);
+                    }
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    // SAFETY: all sampler slabs are live UVA/HBM buffers owned by this runner.
+                    let rc_s = unsafe {
+                        ffi::ds_sample_top_p_f32(
+                            self.scratch.logits.as_ptr(),
+                            self.scratch.d_sample_temps.as_ptr(),
+                            self.scratch.d_sample_top_ps.as_ptr(),
+                            self.scratch.d_sample_rng_u.as_ptr(),
+                            self.scratch.out_ids.as_mut_ptr(),
+                            crate::nums::count_i32(b),
+                            crate::nums::count_i32(vocab),
+                            s,
+                        )
+                    };
+                    check_cuda(rc_s, "ds_sample_top_p_f32")?;
+                }
+                let _ = self.stream.is_idle();
+            }
+            // Overlap previous-step CPU post-processing (token channel delivery, metrics, stats)
+            // directly behind GPU execution of layers 14..39 + sampling!
+            post_step_hook();
             flight.set_subop(FlightSubop::StreamSync);
             self.stream.sync()?;
         } else {
+            post_step_hook();
             if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
                 gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
                 gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
@@ -554,11 +661,51 @@ impl Gb300ModelRunner {
                 Ok(())
             })?;
             self.real_graphs.insert(b, graph);
+            if self.head_weight.is_some() {
+                let s = self.stream.raw();
+                let vocab = ds41::VOCAB_SIZE;
+                if mask_rows > 0 {
+                    let (row_off, n_mask) = if mask_rows == 1 && b > 1 {
+                        (b - 1, 1)
+                    } else {
+                        (0, b.min(mask_rows))
+                    };
+                    // SAFETY: `row_off * vocab` is within `[0, b * vocab)` of `scratch.logits`.
+                    let logits_ptr = unsafe { self.scratch.logits.as_ptr().cast_mut().add(row_off * vocab) };
+                    // SAFETY: `logits_ptr` and `d_logit_mask` are live HBM/UVA slabs owned by this runner.
+                    let rc = unsafe {
+                        ffi::ds_apply_logit_mask_f32(
+                            logits_ptr,
+                            self.scratch.d_logit_mask.as_ptr(),
+                            crate::nums::count_i32(n_mask),
+                            crate::nums::count_i32(vocab),
+                            s,
+                        )
+                    };
+                    check_cuda(rc, "apply_logit_mask_f32")?;
+                    if is_greedy {
+                        // SAFETY: `scratch.logits` and `scratch.out_ids` are valid for `b` rows on `s`.
+                        let rc_am = unsafe {
+                            ffi::ds_argmax_f32(
+                                self.scratch.logits.as_ptr().cast_mut(),
+                                self.scratch.out_ids.as_mut_ptr(),
+                                crate::nums::count_i32(b),
+                                crate::nums::count_i32(vocab),
+                                s,
+                            )
+                        };
+                        check_cuda(rc_am, "argmax_masked")?;
+                        self.stream.sync()?;
+                    }
+                }
+                if !is_greedy {
+                    let mut tmp = vec![0u32; b];
+                    self.sample_logits_on_gpu(b, temperatures, top_ps, rng_states, &mut tmp)?;
+                }
+            }
         }
         if !self.pending_swaps.is_empty() || b <= 16 {
             flight.set_subop(FlightSubop::HotSwap);
-            // 12 swaps * 18.8MB = 225MB / 275GB/s = 0.82ms -> finishes 100% inside 0.82ms draft_graph
-            // with ZERO Copy-Engine spillover into verify_graph!
             let max_sw = if b == 6 {
                 12
             } else if b <= 8 {
@@ -573,43 +720,9 @@ impl Gb300ModelRunner {
         }
 
         let mut next_tokens = vec![0u32; b];
-        let mask_rows = self.logit_mask_rows;
-        self.logit_mask_rows = 0;
         if self.head_weight.is_some() {
-            if mask_rows > 0 {
-                let s = self.stream.raw();
-                let vocab = ds41::VOCAB_SIZE;
-                // When masking a single-row prefill chunk (mask_rows == 1, b > 1), mask the final row (b - 1).
-                let (row_off, n_mask) = if mask_rows == 1 && b > 1 {
-                    (b - 1, 1)
-                } else {
-                    (0, b.min(mask_rows))
-                };
-                // SAFETY: `row_off * vocab` is within `[0, b * vocab)` of `scratch.logits`.
-                let logits_ptr = unsafe { self.scratch.logits.as_ptr().cast_mut().add(row_off * vocab) };
-                let mask_ptr = self.scratch.d_logit_mask.as_ptr();
-                let n_mask_i32 = crate::nums::count_i32(n_mask);
-                let b_i32 = crate::nums::count_i32(b);
-                let vocab_i32 = crate::nums::count_i32(vocab);
-                // SAFETY: `logits_ptr` holds `[n_mask, vocab]` F32 on HBM and `mask_ptr` holds `[n_mask, LOGIT_MASK_WORDS]` U32 in Grace UVA.
-                let rc = unsafe { ffi::ds_apply_logit_mask_f32(logits_ptr, mask_ptr, n_mask_i32, vocab_i32, s) };
-                check_cuda(rc, "apply_logit_mask_f32")?;
-                if temperatures.iter().all(|&t| t <= 1e-4) {
-                    let all_logits_ptr = self.scratch.logits.as_ptr().cast_mut();
-                    let out_ptr = self.scratch.out_ids.as_mut_ptr();
-                    // SAFETY: `all_logits_ptr` and `out_ptr` are valid for `b` rows on `s`.
-                    let rc_am = unsafe { ffi::ds_argmax_f32(all_logits_ptr, out_ptr, b_i32, vocab_i32, s) };
-                    check_cuda(rc_am, "argmax_masked")?;
-                    self.stream.sync()?;
-                }
-            }
-            if temperatures.iter().all(|&t| t <= 1e-4) {
-                next_tokens.copy_from_slice(&self.scratch.out_ids.as_slice()[..b]);
-                self.validate_output_tokens("forward_real_step", &next_tokens)?;
-            } else {
-                self.sample_logits_on_gpu(b, temperatures, top_ps, rng_states, &mut next_tokens)?;
-                self.validate_output_tokens("forward_real_step_sample", &next_tokens)?;
-            }
+            next_tokens.copy_from_slice(&self.scratch.out_ids.as_slice()[..b]);
+            self.validate_output_tokens("forward_real_step", &next_tokens)?;
         }
         self.step_arena.reset();
         Ok(next_tokens)
@@ -994,7 +1107,7 @@ impl Gb300ModelRunner {
             "dspark_main_norm",
         )?;
         for (m_lid, layer) in dsp.layers.iter().enumerate() {
-            let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
+            let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
             check_cuda(
                 #[expect(
                     clippy::multiple_unsafe_ops_per_block,
@@ -1034,7 +1147,7 @@ impl Gb300ModelRunner {
                 )]
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
-                    ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                    ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
                         dsp.main_kv_raw.as_ptr(),
                         count_i32(ds41::HEAD_DIM),
                         layer.kv_norm.as_ptr(),

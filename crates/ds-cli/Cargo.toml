@@ -14,6 +14,7 @@ clap.workspace = true
 crossterm.workspace = true
 ds-arena.workspace = true
 ds-config.workspace = true
+ds-cuda.workspace = true
 ds-engine.workspace = true
 ds-frontend.workspace = true
 ds-server.workspace = true

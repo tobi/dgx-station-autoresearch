@@ -8,6 +8,7 @@ mod chat;
 mod d1_proxy;
 pub mod http;
 pub mod sse_fsm;
+pub mod usage;
 
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -18,7 +19,7 @@ use ds_frontend::{
     DeepSeekTokenizer, DeepSeekV41OutputParser, IncompleteDetails, IncrementalDecoder, Thinking,
     InputTokensDetails,
     OutputTextPart, OutputTokensDetails, ParsedEvent, ReasoningTextPart, ResponseOutputItem,
-    ResponseUsage, ResponsesRequest, ResponsesResponse, format_deepseek_v41_prompt,
+    ResponseUsage, ResponsesRequest, ResponsesResponse, encode_deepseek_v41_prompt,
 };
 use serde_json::{Value, json};
 use std::fmt::{self, Debug};
@@ -42,6 +43,8 @@ pub struct AppState {
     pub arenas: ArenaPool,
     /// Model ids this server accepts in the `model` field.
     pub served_models: Vec<String>,
+    /// Persistent lifetime usage ledger behind `/pi-stats` (`None` disables it).
+    pub usage: Option<Arc<usage::UsageLedger>>,
 }
 
 impl Debug for AppState {
@@ -99,6 +102,7 @@ pub(crate) async fn dispatch_request(state: Arc<AppState>, req: HttpRequest) -> 
         ("GET", "/") => DispatchResult::Response(bootstrap::index()),
         ("GET", "/pi.sh") => DispatchResult::Response(bootstrap::installer(&state, &req)),
         ("GET", "/pi-status") => DispatchResult::Response(bootstrap::status(&state)),
+        ("GET", "/pi-stats") => DispatchResult::Response(bootstrap::stats(&state)),
         ("GET", "/health") => DispatchResult::Response(health(&state)),
         ("GET", "/metrics") => DispatchResult::Response(prometheus_metrics(&state)),
         ("GET", "/v1/models") => DispatchResult::Response(list_models(&state)),
@@ -191,11 +195,10 @@ fn tokenize_prompt(
     state: &AppState,
     req: &ResponsesRequest,
 ) -> std::result::Result<(Vec<u32>, bool), HttpResponse> {
-    // Direct hardcoded DeepSeek-V4.1 formatting inside a pooled BumpArena (zero global heap churn!)
+    // DeepSeek Recipe special-token-safe segmented prompt encoding with parallel BPE.
     let arena = state.arenas.checkout();
-    let (prompt, thinking) = format_deepseek_v41_prompt(req, &arena);
-    match state.tokenizer.encode(prompt.as_str()) {
-        Ok(ids) => Ok((ids, thinking)),
+    match encode_deepseek_v41_prompt(req, &state.tokenizer, &arena) {
+        Ok((ids, thinking)) => Ok((ids, thinking)),
         Err(e) => Err(error_response(
             500,
             format!("tokenization failed: {e}"),
@@ -362,6 +365,7 @@ fn sub_generation(
         thinking_enabled: admitted.thinking_enabled,
         images: admitted.images,
         structured_output,
+        cache_salt: req.cache_salt.clone(),
     };
     let rx = state.engine.submit(gen_req).map_err(|e| {
         error_response(
@@ -395,16 +399,73 @@ fn sub_generation(
     reason = "intentional display conversion of the same rounded flight memory metrics"
 )]
 fn health(state: &AppState) -> HttpResponse {
-    let flight = state.engine.metrics().flight_snapshot();
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let round1 = |v: f64| (v * 10.0).round() / 10.0;
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+    let metrics = state.engine.metrics();
+    let flight = metrics.flight_snapshot();
+    let degradations = metrics.evaluate_degradations();
+    let boot = metrics.boot_diagnostics();
+    let numa_node_json = |node: u32| {
+        ds_engine::read_numa_node_meminfo(node).map(|n| {
+            json!({
+                "mem_total_gib": round2(n.mem_total_bytes as f64 / GIB),
+                "mem_free_gib": round2(n.mem_free_bytes as f64 / GIB),
+                "file_pages_gib": round2(n.file_pages_bytes as f64 / GIB),
+                "shmem_gib": round2(n.shmem_bytes as f64 / GIB),
+                "anon_pages_gib": round2(n.anon_pages_bytes as f64 / GIB),
+                "cpu_spill_gib": round2(n.cpu_spill_bytes() as f64 / GIB),
+            })
+        })
+    };
+    let boot_json = boot.map(|b| {
+        json!({
+            "hbm_experts": b.hbm_experts,
+            "hbm_experts_target": b.hbm_experts_target,
+            "uva_experts": b.uva_experts,
+            "dspark_enabled": b.dspark_enabled,
+            "dspark_hbm_experts": b.dspark_hbm_experts,
+            "dspark_total_experts": b.dspark_total_experts,
+            "dspark_confidence_head": b.dspark_confidence_head,
+            "prefill_max_m": b.prefill_max_m,
+            "prefill_max_m_target": b.prefill_max_m_target,
+            "vision_enabled": b.vision_enabled,
+            "grammar_compiler_enabled": b.grammar_compiler_enabled,
+            "hbm_free_after_load_gib": round2(b.hbm_free_after_load_bytes as f64 / GIB),
+            "hbm_total_gib": round2(b.hbm_total_bytes as f64 / GIB),
+            "node1_cpu_spill_after_load_gib": round2(b.node1_cpu_spill_after_load_bytes as f64 / GIB),
+        })
+    });
+    let deg_json: Vec<Value> = degradations
+        .iter()
+        .map(|d| {
+            json!({
+                "code": d.code,
+                "severity": d.severity.as_str(),
+                "summary": d.summary,
+                "impact": d.impact,
+                "fix": d.fix,
+            })
+        })
+        .collect();
     HttpResponse::json(
         200,
         &json!({
-            "status": "ok",
+            "status": if degradations.is_empty() { "ok" } else { "degraded" },
+            "degraded": !degradations.is_empty(),
+            "degradation_count": degradations.len(),
+            "degradations": deg_json,
             "engine_mode": format!("{:?}", state.engine.mode()),
             "model": state.engine.model_name,
             "max_num_seqs": state.engine.max_num_seqs,
             "trace_active": ds_engine::is_trace_active(),
             "trace_dir": ds_engine::active_trace_dir(),
+            "boot": boot_json,
+            "numa": {
+                "node0": numa_node_json(0),
+                "node1": numa_node_json(1),
+            },
             "flight": {
                 "phase": flight.phase.as_str(),
                 "layer": flight.layer,
@@ -414,8 +475,8 @@ fn health(state: &AppState) -> HttpResponse {
                 "inflight_ms": flight.inflight_ms,
                 "running": flight.running,
                 "waiting": flight.waiting,
-                "node1_hbm_free_mib": flight.node1_hbm_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0),
-                "node0_ram_free_gib": flight.node0_ram_free_bytes.map(|b| (b as f64 / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0),
+                "node1_hbm_free_mib": flight.node1_hbm_free_bytes.map(|b| round1(b as f64 / MIB)),
+                "node0_ram_free_gib": flight.node0_ram_free_bytes.map(|b| round1(b as f64 / GIB)),
             }
         }),
     )
@@ -692,7 +753,7 @@ impl NonStreamingAccum {
                 self.reasoning_tokens += 1;
                 self.reasoning_text.push_str(&d);
             }
-            ParsedEvent::ReasoningDone => {}
+            ParsedEvent::ReasoningDone | ParsedEvent::ToolCallDone => {}
             ParsedEvent::TextDelta(d) => {
                 let (safe, hit) = stopper.push(&d);
                 if !safe.is_empty() {
@@ -712,6 +773,18 @@ impl NonStreamingAccum {
                     self.message_text.push_str(&rem);
                 }
                 self.tool_calls.push((call_id, name, arguments));
+            }
+            ParsedEvent::ToolCallStart { call_id, name } => {
+                let rem = stopper.flush();
+                if !rem.is_empty() {
+                    self.message_text.push_str(&rem);
+                }
+                self.tool_calls.push((call_id, name, String::new()));
+            }
+            ParsedEvent::ToolCallArgsDelta(delta) => {
+                if let Some((_, _, args)) = self.tool_calls.last_mut() {
+                    args.push_str(&delta);
+                }
             }
         }
         false
@@ -783,10 +856,20 @@ struct NonStreamingPipe {
 }
 
 impl NonStreamingPipe {
-    /// Feed one decoded text piece through the parser and the stop-sequence matcher.
-    fn push_piece(&mut self, piece: &str, acc: &mut NonStreamingAccum) -> bool {
+    /// Feed one engine token (using token-ID matching when `text_override` is `None`).
+    fn push_token_or_override(
+        &mut self,
+        token_id: u32,
+        text_override: Option<String>,
+        acc: &mut NonStreamingAccum,
+    ) -> bool {
         self.parsed_events.clear();
-        self.parser.push(piece, &mut self.parsed_events);
+        if let Some(piece) = text_override {
+            self.parser.push(&piece, &mut self.parsed_events);
+        } else {
+            let piece = self.dec.push_token(token_id);
+            self.parser.push_token(token_id, &piece, &mut self.parsed_events);
+        }
         acc.apply_parsed_events(&mut self.parsed_events, &mut self.stopper)
     }
 
@@ -805,8 +888,7 @@ impl NonStreamingPipe {
                 text_override,
             } => {
                 acc.output_tokens_seen += 1;
-                let piece = text_override.unwrap_or_else(|| self.dec.push_token(token_id));
-                if self.push_piece(&piece, acc) {
+                if self.push_token_or_override(token_id, text_override, acc) {
                     acc.usage = Some(acc.usage_snapshot());
                     return Ok(false);
                 }
@@ -1014,6 +1096,29 @@ async fn dispatch_parsed(
                     return (false, false);
                 }
             }
+            ParsedEvent::ToolCallStart { call_id, name } => {
+                let rem = stopper.flush();
+                if !rem.is_empty()
+                    && !perform_sse_effects(writer, fsm.step(SseInput::TextDelta(rem))).await
+                {
+                    return (false, false);
+                }
+                if !perform_sse_effects(writer, fsm.step(SseInput::ToolCallStart { call_id, name }))
+                    .await
+                {
+                    return (false, false);
+                }
+            }
+            ParsedEvent::ToolCallArgsDelta(delta) => {
+                if !perform_sse_effects(writer, fsm.step(SseInput::ToolCallArgsDelta(delta))).await {
+                    return (false, false);
+                }
+            }
+            ParsedEvent::ToolCallDone => {
+                if !perform_sse_effects(writer, fsm.step(SseInput::ToolCallDone)).await {
+                    return (false, false);
+                }
+            }
         }
     }
     (true, false)
@@ -1048,9 +1153,13 @@ async fn drian_sse_events(
                 text_override,
             } => {
                 d.output_tokens_seen += 1;
-                let piece = text_override.unwrap_or_else(|| d.dec.push_token(token_id));
                 d.parsed_events.clear();
-                d.parser.push(&piece, &mut d.parsed_events);
+                if let Some(piece) = text_override {
+                    d.parser.push(&piece, &mut d.parsed_events);
+                } else {
+                    let piece = d.dec.push_token(token_id);
+                    d.parser.push_token(token_id, &piece, &mut d.parsed_events);
+                }
                 let (open, hit) = dispatch_parsed(
                     &mut d.parsed_events,
                     fsm,
@@ -1429,6 +1538,7 @@ mod tests {
                 "current".into(),
                 "deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
             ],
+            usage: None,
         });
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let srv = spawn_monoio_server(addr, &state, 2).expect("spawn monoio server");
@@ -1453,6 +1563,8 @@ mod tests {
         assert_eq!(resp.header("cache-control"), Some("no-store"));
         let script = resp.into_string().unwrap();
         assert!(!script.contains("@@"));
+        // Pi releases constantly: the installer must track npm's latest, never a pinned version.
+        assert!(script.contains(r#""@earendil-works/pi-coding-agent":"latest""#));
         assert!(script.contains("https://gb300.example.ts.net:8443/v1"));
         let embedded = script
             .split("<<'PI_LOCAL_MODELS'\n")
@@ -1474,6 +1586,7 @@ mod tests {
             .into_json()
             .unwrap();
         assert_eq!(status["is_real_model"], true);
+        assert_eq!(status["pi_version"], "latest");
         assert_eq!(status["supported_context"].as_u64().unwrap(), u64::try_from(GB300_ACTUAL_MAX_CONTEXT_TOKENS).expect("context tokens fit u64"));
 
         srv.shutdown_and_join();
@@ -1781,6 +1894,7 @@ mod tests {
             "/",
             "/pi.sh",
             "/pi-status",
+            "/pi-stats",
             "/health",
             "/metrics",
             "/v1/models",

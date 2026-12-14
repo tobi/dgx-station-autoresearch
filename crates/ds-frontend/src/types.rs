@@ -69,6 +69,9 @@ pub struct ResponsesRequest {
     #[serde(default)]
     /// Optional `vLLM`-style `guided_json` JSON Schema value.
     pub guided_json: Option<Value>,
+    #[serde(default)]
+    /// Optional prefix-cache partition salt (matching `vLLM` / `SGLang` / Magnitude).
+    pub cache_salt: Option<String>,
 }
 
 /// Normalized structured-output constraint passed to the inference engine.
@@ -819,6 +822,9 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     /// Optional `vLLM`-style `guided_json` JSON Schema value.
     pub guided_json: Option<Value>,
+    #[serde(default)]
+    /// Optional prefix-cache partition salt (matching `vLLM` / `SGLang` / Magnitude).
+    pub cache_salt: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -906,6 +912,7 @@ impl ChatCompletionRequest {
             text: None,
             response_format: self.response_format.clone(),
             guided_json: self.guided_json.clone(),
+            cache_salt: self.cache_salt.clone(),
         })
     }
 

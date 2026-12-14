@@ -93,12 +93,18 @@ use ds_config::ds41;
 use ds_engram::EngramHasher;
 use rayon::prelude::*;
 use ds_cuda::{
-    CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, Gb300Device, PinnedArena, StreamPriority,
-    UvaAtsBuf, UvaPinnedBuf, check_cuda, ffi,
+    COMP_KV_BYTES, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, Gb300Device, INDEX_K_BYTES,
+    PinnedArena, StreamPriority, UvaAtsBuf, UvaPinnedBuf, WIN_KV_BYTES, check_cuda, ffi,
 };
 use ds_weights::SafetensorsStore;
 use half::bf16;
 use tracing::info;
+
+/// Global water-filling `HBM3e` routed-expert budget across all 40 hidden layers (`40 * 323 = 12,920`).
+/// Sized for GB300 (`249.5 GiB` `HBM3e`) with `DeepInfer` FP4/MXFP8 KV and Node-0 pinned CPU allocations,
+/// while preserving `128/128` HBM `DSpark-5` experts, `M=8192` prefill scratch (3x16 banks), and ~2 GiB headroom.
+pub(crate) const HBM_HOT_EXPERTS_TARGET: usize =
+    ds41::NUM_HIDDEN_LAYERS * ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(7);
 
 /// Hard SM103 kernel batch bound (`ARGMAX_MAX_M = 64` in `ds_moe.cu` and 64-entry
 /// shared-memory grouping tables in `ds_moe.cu` / `ds_megakernel.cu` / `ds_cublaslt.cu`).
@@ -119,8 +125,80 @@ const PREFILL_DSPARK_TAIL_M: usize = 512;
 /// Compact rolling per-layer prefill sliding-window ring capacity: `8448` is at least
 /// `SLIDING_WINDOW` (`128`) plus `PREFILL_ATTN_STRIP_M` (`8192`) = `8320`, and an exact
 /// of both `128` (`PREFIX_WIN_BLOCK`) and `256` (`WINDOW_RING_CAP`). Inline `WindowBlock`
-/// `D2H` capture saves 128-token blocks cleanly with `prefill_win_kv` at only 8.25 MiB!
+/// `D2H` capture saves 128-token blocks cleanly with `prefill_win_kv` at only 4.25 MiB!
 const PREFILL_WIN_RING: usize = 8448;
+
+/// Number of CED encoder layers (`0..=20`, covering all 4 MLA compressed KV sources `[2, 8, 14, 20]`).
+/// Only these 21 layers are stored in per-128-token `WindowBlock` prefix snapshots (~1.42 MiB/block);
+/// consumer SWA layers (`21..39`) are recovered via bounded replay.
+pub(crate) const ENC_SWA_LAYERS: usize = 21;
+
+/// DeepInfer-style YOCO decoder SWA bounded-replay suffix length (`>= 140` = 128-token SWA window
+/// + 12-token backtracking/DSpark margin, rounded up to a 16-token Tensor Core tile multiple).
+pub(crate) const YOCO_PREFILL_KEEP_TOKENS: usize = 144;
+
+/// YOCO prefill execution plan for one chunk `[start_pos .. start_pos + k)` of a `prompt_len` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct YocoPrefillPlan {
+    /// Layers executed in this chunk (`21` for non-terminal encoder-only chunks, else `n_layers`).
+    pub active_layers: usize,
+    /// Token offset inside `[0..k)` where decoder layers (`21..39`) start executing (`0` or `k - dec_k`).
+    pub dec_off: usize,
+    /// Number of tokens processed by decoder layers (`21..39`), `0` when `active_layers <= ENC_SWA_LAYERS`.
+    pub dec_k: usize,
+}
+
+/// Computes the exact YOCO CED prefill plan:
+/// - Non-terminal chunks strictly before the trailing `WINDOW_RING_CAP` tokens skip decoder layers
+///   `21..39` completely (`active_layers = 21`).
+/// - Terminal / single chunks with `k > YOCO_PREFILL_KEEP_TOKENS` (and no full-40-layer snapshot target
+///   requiring earlier decoder tokens) run encoder layers `0..=20` on all `k` tokens and compact
+///   decoder layers `21..39` to the trailing `YOCO_PREFILL_KEEP_TOKENS` (`144`) tokens via SWA bounded replay.
+#[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "single terminal-chunk flag mirroring the caller's `is_final` parameter"
+)]
+pub(crate) fn prefill_yoco_decoder_window(
+    start_pos: usize,
+    k: usize,
+    prompt_len: usize,
+    is_final: bool,
+    shared_target: Option<usize>,
+    n_layers: usize,
+) -> YocoPrefillPlan {
+    if n_layers <= ENC_SWA_LAYERS {
+        return YocoPrefillPlan {
+            active_layers: n_layers,
+            dec_off: 0,
+            dec_k: 0,
+        };
+    }
+    let encoder_only = !is_final
+        && shared_target.is_none()
+        && start_pos.saturating_add(k).saturating_add(WINDOW_RING_CAP) <= prompt_len;
+    if encoder_only {
+        return YocoPrefillPlan {
+            active_layers: ENC_SWA_LAYERS,
+            dec_off: k,
+            dec_k: 0,
+        };
+    }
+    if shared_target.is_none() && k > YOCO_PREFILL_KEEP_TOKENS {
+        let dec_k = YOCO_PREFILL_KEEP_TOKENS;
+        YocoPrefillPlan {
+            active_layers: n_layers,
+            dec_off: k - dec_k,
+            dec_k,
+        }
+    } else {
+        YocoPrefillPlan {
+            active_layers: n_layers,
+            dec_off: 0,
+            dec_k: k,
+        }
+    }
+}
 
 /// Maximum cold Grace-UVA experts staged per HBM ping-pong bank (`up to 3 ring banks x 16 experts`).
 const PREFILL_STAGE_MAX_PER_BANK: usize = 16;
@@ -543,7 +621,7 @@ pub struct ScratchBuffers {
     /// `[B, 64 * 512 = 32768]`
     pub q: DeviceBuf<u16>,
     /// `[B, 512]`
-    pub kv_cur: DeviceBuf<u16>,
+    pub kv_cur: DeviceBuf<u8>,
     /// `[B, 32768]`
     pub attn_out: DeviceBuf<u16>,
     /// `[B, 8192]`
@@ -572,8 +650,8 @@ pub struct ScratchBuffers {
     pub moe_group_ws: DeviceBuf<i32>,
     /// `[B, 5120]`
     pub expert_out: DeviceBuf<u16>,
-    /// `[num_layers, max_batch, 128, 512]`
-    pub window_kv: DeviceBuf<u16>,
+    /// `[num_layers, max_batch, WINDOW_RING_CAP, 528]` `MXFP8`
+    pub window_kv: DeviceBuf<u8>,
     /// `[B, vocab]`
     pub logits: DeviceBuf<f32>,
     // ATS-coherent Grace-Blackwell NVLink-C2C UVA buffers (ZERO cudaMemcpyAsync per step!)
@@ -634,12 +712,12 @@ pub struct ScratchBuffers {
     pub cand_block_scores: DeviceBuf<f32>,
     /// `[B, 2048]` (128 KiB HBM for Layers 24/28/32/36)
     pub cand_blocks: DeviceBuf<i32>,
-    /// 4 KV sources in ATS Grace UVA: [B, `max_comp_len`[src], 512]
-    pub compress_kv: Vec<UvaAtsBuf<u16>>,
+    /// 4 KV sources in ATS Grace UVA: `[max_batch, max_comp_len[src], 288]` `FP4-E4M3`
+    pub compress_kv: Vec<UvaAtsBuf<u8>>,
     /// `[524288, 524288, 524288, 1048576]`
     pub compress_max_lens: [usize; 4],
-    /// 4 owners in ATS Grace UVA: [B, `max_comp_len`[src], 128]
-    pub index_k: Vec<UvaAtsBuf<u16>>,
+    /// 4 owners in ATS Grace UVA: `[max_batch, max_comp_len[src], 68]` `MXFP4`
+    pub index_k: Vec<UvaAtsBuf<u8>>,
     /// 3 ratio=2 sources: `[B, 32, 512]`
     pub comp_kv_state: Vec<DeviceBuf<f32>>,
     /// 3 ratio=2 sources: `[B, 32, 512]`
@@ -682,8 +760,8 @@ impl ScratchBuffers {
         let mut comp_sc_state = Vec::new();
         if full {
             for (src, &clen) in compress_max_lens.iter().enumerate() {
-                compress_kv.push(UvaAtsBuf::alloc(max_batch * clen * ds41::HEAD_DIM)?);
-                index_k.push(UvaAtsBuf::alloc(max_batch * clen * ds41::INDEX_HEAD_DIM)?);
+                compress_kv.push(UvaAtsBuf::alloc(max_batch * clen * COMP_KV_BYTES)?);
+                index_k.push(UvaAtsBuf::alloc(max_batch * clen * INDEX_K_BYTES)?);
                 if src < 3 {
                     comp_kv_state.push(DeviceBuf::alloc(max_batch * COMP_STATE_RING * ds41::HEAD_DIM)?);
                     comp_sc_state.push(DeviceBuf::alloc(max_batch * COMP_STATE_RING * ds41::HEAD_DIM)?);
@@ -708,7 +786,7 @@ impl ScratchBuffers {
             next_pre_mix: DeviceBuf::alloc(max_batch * hc)?,
             qr: DeviceBuf::alloc(max_batch * (ds41::Q_LORA_RANK + ds41::HEAD_DIM))?,
             q: DeviceBuf::alloc(max_batch * q_dim)?,
-            kv_cur: DeviceBuf::alloc(max_batch * ds41::HEAD_DIM)?,
+            kv_cur: DeviceBuf::alloc(max_batch * WIN_KV_BYTES)?,
             attn_out: DeviceBuf::alloc(max_batch * q_dim)?,
             o_lora: DeviceBuf::alloc(max_batch * o_dim)?,
             sub_out: DeviceBuf::alloc(max_batch * d)?,
@@ -724,7 +802,7 @@ impl ScratchBuffers {
             moe_group_ws: DeviceBuf::alloc(4096)?,
             expert_out: DeviceBuf::alloc(max_batch * d)?,
             window_kv: DeviceBuf::alloc(
-                num_layers * max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM,
+                num_layers * max_batch * WINDOW_RING_CAP * WIN_KV_BYTES,
             )?,
             logits: DeviceBuf::alloc(max_batch * vocab_size)?,
             out_ids: UvaPinnedBuf::alloc(max_batch)?,
@@ -883,8 +961,8 @@ pub struct PrefillScratch {
     pub moe_indices: DeviceBuf<i32>,
     /// `[65536]`
     pub moe_group_ws: DeviceBuf<i32>,
-    /// `[1024, 512]`     (1.0 MiB rolling ring!)
-    pub prefill_win_kv: DeviceBuf<u16>,
+    /// `[PREFILL_WIN_RING, 528]` `MXFP8` rolling ring!
+    pub prefill_win_kv: DeviceBuf<u8>,
     /// `[8192, 640]`   (20.0 MiB)
     pub d_active_topk_idxs: DeviceBuf<i32>,
     /// `[8192, 2048]` i32 (64.0 MiB, live L20..L36). Also aliases `dspark_main_hidden`
@@ -1068,7 +1146,7 @@ impl PrefillScratch {
         let moe_weights = DeviceBuf::alloc(max_m * ds41::NUM_EXPERTS_PER_TOK)?;
         let moe_indices = DeviceBuf::alloc(max_m * ds41::NUM_EXPERTS_PER_TOK)?;
         let moe_group_ws = DeviceBuf::alloc(group_ws_elems)?;
-        let prefill_win_kv = DeviceBuf::alloc(PREFILL_WIN_RING * ds41::HEAD_DIM)?;
+        let prefill_win_kv = DeviceBuf::alloc(PREFILL_WIN_RING * WIN_KV_BYTES)?;
         let d_active_topk_idxs = DeviceBuf::alloc(max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?;
         let cand_blocks = DeviceBuf::alloc(cand_elems)?;
 
@@ -1379,6 +1457,49 @@ pub struct DsparkBatchItem {
     pub rng_state: u64,
 }
 
+/// Confidence-scheduled variable-length verification allocator matching `DeepInfer`'s
+/// `schedule_mtp_varlen.py::compute_seqlens_q_by_confidence_rates_ref`:
+/// - Computes cumulative acceptance probability `cum[s][j] = prod_{t=0..=j} conf_rates[s][t]`
+///   for each sequence `s` and draft slot `j in 0..5`.
+/// - Assigns up to `total_q - num_seqs` extra verification tokens to the globally highest
+///   cumulative probabilities (ties broken by flat index `s * 5 + j` ascending), respecting
+///   each sequence's `max_extra_per_seq[s]` cap.
+/// - Returns `verify_lens[s] = 1 + extra[s]` (`1..=6`), summing to `<= total_q`.
+#[must_use]
+pub(crate) fn schedule_dspark_varlen_by_confidence(
+    total_q: usize,
+    conf_rates: &[[f32; 5]],
+    max_extra_per_seq: &[usize],
+) -> Vec<usize> {
+    let nb = conf_rates.len();
+    let mut lens = vec![1usize; nb];
+    let extra_budget = total_q.saturating_sub(nb);
+    if nb == 0 || extra_budget == 0 {
+        return lens;
+    }
+    let mut cands: Vec<(f32, usize, usize)> = Vec::with_capacity(nb * 5);
+    for (s, rates) in conf_rates.iter().enumerate() {
+        let cap = max_extra_per_seq.get(s).copied().unwrap_or(5).min(5);
+        let mut cum = 1.0f32;
+        for (j, &raw_p) in rates.iter().enumerate().take(cap) {
+            let p = if raw_p.is_finite() {
+                raw_p.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            cum *= p;
+            cands.push((cum, s * 5 + j, s));
+        }
+    }
+    cands.sort_by(|a, b| {
+        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+    });
+    for &(_, _, s) in cands.iter().take(extra_budget) {
+        lens[s] += 1;
+    }
+    lens
+}
+
 /// Complete DeepSeek-V4.1 `DSpark`-5 (3-layer MTP) native draft engine on GB300 SM103.
 #[derive(Debug)]
 pub struct DsparkState {
@@ -1392,6 +1513,14 @@ pub struct DsparkState {
     pub markov_embed: DeviceBuf<u16>,
     /// `[129280, 256]` `BF16`
     pub markov_head: DeviceBuf<u16>,
+    /// Optional `mtp.2.confidence_head.proj.weight` (`[5376]` `BF16`) for varlen verification.
+    pub confidence_weight: Option<DeviceBuf<u16>>,
+    /// Number of `DSpark` routed experts pinned in GB300 `HBM3e` per MTP layer (target `128`).
+    pub hbm_experts_per_layer: usize,
+    /// Total `DSpark` routed experts per MTP layer (`128`).
+    pub total_experts_per_layer: usize,
+    /// Per-draft-token acceptance probabilities `[5]` written inside the captured draft graph.
+    pub d_confidence: UvaPinnedBuf<f32>,
     /// 3 MTP layers
     pub layers: Vec<DsparkLayerWeights>,
     /// [`max_batch`, 3 * 5120] `BF16`
@@ -1402,10 +1531,10 @@ pub struct DsparkState {
     pub main_x: DeviceBuf<u16>,
     /// [`max_batch`, 512] `BF16`
     pub main_kv_raw: DeviceBuf<u16>,
-    /// [3, `max_batch`, 256, 512] `BF16`
-    pub window_kv: DeviceBuf<u16>,
-    /// `[5, 512]` `BF16`
-    pub self_kv: DeviceBuf<u16>,
+    /// [3, `max_batch`, 256, 528] `MXFP8`
+    pub window_kv: DeviceBuf<u8>,
+    /// `[5, 288]` `FP4-E4M3`
+    pub self_kv: DeviceBuf<u8>,
     /// [`max_batch`]
     pub d_seed_pos: UvaPinnedBuf<i32>,
     /// [`max_batch`]
@@ -1467,8 +1596,8 @@ const MAX_MTP_BOUNCE_SLOTS: usize = PREFILL_DSPARK_TAIL_M / PREFIX_WIN_BLOCK; //
 
 #[derive(Debug)]
 struct WindowBlock {
-    window_kv: Vec<u16>,             // [40, 128, 512] = 5.24 MiB plain Grace RAM (0 cudaHostAlloc!)
-    mtp_window_kv: Option<Vec<u16>>, // [3, 128, 512] = 0.39 MiB plain Grace RAM
+    window_kv: Vec<u8>,             // [40, 128, 528] = 2.70 MiB plain Grace RAM (0 cudaHostAlloc!)
+    mtp_window_kv: Option<Vec<u8>>, // [3, 128, 528] = 0.20 MiB plain Grace RAM
     approx_bytes: usize,
 }
 
@@ -1483,31 +1612,31 @@ struct PendingWinBlock {
 /// One ping-pong bank of pre-allocated pinned Grace UVA bounce buffers for async D2H `WindowBlock` capture.
 #[derive(Debug)]
 struct WinBlockBounceBank {
-    window_kv: UvaPinnedBuf<u16>,     // [MAX_WIN_BOUNCE_SLOTS, n_layers, 128, 512] (~168 MiB Grace RAM)
-    mtp_window_kv: UvaPinnedBuf<u16>, // [MAX_MTP_BOUNCE_SLOTS, 3, 128, 512] (~1.6 MiB Grace RAM)
+    window_kv: UvaPinnedBuf<u8>,     // [MAX_WIN_BOUNCE_SLOTS, n_layers, 128, 528] (~87 MiB Grace RAM)
+    mtp_window_kv: UvaPinnedBuf<u8>, // [MAX_MTP_BOUNCE_SLOTS, 3, 128, 528] (~0.8 MiB Grace RAM)
     ready_ev: CudaEvent,
     dma_in_flight: bool,
     pending: Vec<PendingWinBlock>,
 }
 
-/// Reusable 2-bank pinned bounce pool allocated ONCE at model load (0 HBM, ~339 MiB Grace RAM).
+/// Reusable 2-bank pinned bounce pool allocated ONCE at model load (0 HBM, ~175 MiB Grace RAM).
 #[derive(Debug)]
 struct WinBlockBouncePool {
     banks: [WinBlockBounceBank; 2],
     next_bank: usize,
     n_layers: usize,
-    blk_elems: usize,
-    /// Recycled already-faulted hugepage `window_kv` buffers (capped at 256 blocks ~1.3 GiB Grace RAM).
-    free_win_bufs: Vec<Vec<u16>>,
+    blk_bytes: usize,
+    /// Recycled already-faulted hugepage `window_kv` buffers (capped at 256 blocks ~690 MiB Grace RAM).
+    free_win_bufs: Vec<Vec<u8>>,
 }
 
 const MAX_RECYCLED_WIN_BUFS: usize = 256;
 
 impl WinBlockBouncePool {
     fn alloc(n_layers: usize) -> Result<Self> {
-        let blk_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
-        let win_total = MAX_WIN_BOUNCE_SLOTS * n_layers * blk_elems;
-        let mtp_total = MAX_MTP_BOUNCE_SLOTS * ds41::NUM_MTP_LAYERS * blk_elems;
+        let blk_bytes = PREFIX_WIN_BLOCK * WIN_KV_BYTES;
+        let win_total = MAX_WIN_BOUNCE_SLOTS * n_layers * blk_bytes;
+        let mtp_total = MAX_MTP_BOUNCE_SLOTS * ds41::NUM_MTP_LAYERS * blk_bytes;
         let make_bank = || -> Result<WinBlockBounceBank> {
             Ok(WinBlockBounceBank {
                 window_kv: UvaPinnedBuf::alloc(win_total)?,
@@ -1521,20 +1650,20 @@ impl WinBlockBouncePool {
             banks: [make_bank()?, make_bank()?],
             next_bank: 0,
             n_layers,
-            blk_elems,
+            blk_bytes,
             free_win_bufs: Vec::with_capacity(MAX_RECYCLED_WIN_BUFS),
         })
     }
 
     #[inline]
     fn recycle_blocks(&mut self, blocks: impl IntoIterator<Item = Arc<WindowBlock>>) {
-        let want_elems = self.n_layers * self.blk_elems;
+        let want_bytes = self.n_layers * self.blk_bytes;
         for blk in blocks {
             if self.free_win_bufs.len() >= MAX_RECYCLED_WIN_BUFS {
                 break;
             }
             if let Ok(wb) = Arc::try_unwrap(blk)
-                && wb.window_kv.len() == want_elems
+                && wb.window_kv.len() == want_bytes
             {
                 self.free_win_bufs.push(wb.window_kv);
             }
@@ -1554,8 +1683,8 @@ impl WinBlockBouncePool {
         if bank.pending.is_empty() {
             return Ok(());
         }
-        let win_blk_elems = self.n_layers * self.blk_elems;
-        let mtp_blk_elems = ds41::NUM_MTP_LAYERS * self.blk_elems;
+        let win_blk_bytes = self.n_layers * self.blk_bytes;
+        let mtp_blk_bytes = ds41::NUM_MTP_LAYERS * self.blk_bytes;
 
         // Track per-slot expected block_idx and allocate/pop destination buffers sequentially on
         // the calling thread (zero mmap_lock contention across threads, 2 MiB THP, zero zero-fill).
@@ -1565,7 +1694,7 @@ impl WinBlockBouncePool {
                 expected_len[i] = v.len();
             }
         }
-        let mut jobs: Vec<(PendingWinBlock, Vec<u16>, Option<Vec<u16>>)> =
+        let mut jobs: Vec<(PendingWinBlock, Vec<u8>, Option<Vec<u8>>)> =
             Vec::with_capacity(bank.pending.len());
         for p in bank.pending.drain(..) {
             if p.seq_slot >= slot_win_blocks.len() {
@@ -1585,10 +1714,10 @@ impl WinBlockBouncePool {
             let window_kv = self
                 .free_win_bufs
                 .pop()
-                .unwrap_or_else(|| alloc_u16_uninit_cap_thp(win_blk_elems));
+                .unwrap_or_else(|| alloc_u8_uninit_cap_thp(win_blk_bytes));
             let mtp_window_kv = p
                 .mtp_bounce_slot
-                .map(|_| alloc_u16_uninit_cap_thp(mtp_blk_elems));
+                .map(|_| alloc_u8_uninit_cap_thp(mtp_blk_bytes));
             jobs.push((p, window_kv, mtp_window_kv));
         }
 
@@ -1597,26 +1726,26 @@ impl WinBlockBouncePool {
         let mtp_sl = bank.mtp_window_kv.as_slice();
         if jobs.len() >= 2 {
             jobs.par_iter_mut().for_each(|(p, window_kv, mtp_window_kv)| {
-                let w_off = p.bounce_slot * win_blk_elems;
-                fill_u16_vec(window_kv, &win_sl[w_off..w_off + win_blk_elems]);
+                let w_off = p.bounce_slot * win_blk_bytes;
+                fill_u8_vec(window_kv, &win_sl[w_off..w_off + win_blk_bytes]);
                 if let (Some(ms), Some(buf)) = (p.mtp_bounce_slot, mtp_window_kv.as_mut()) {
-                    let m_off = ms * mtp_blk_elems;
-                    fill_u16_vec(buf, &mtp_sl[m_off..m_off + mtp_blk_elems]);
+                    let m_off = ms * mtp_blk_bytes;
+                    fill_u8_vec(buf, &mtp_sl[m_off..m_off + mtp_blk_bytes]);
                 }
             });
         } else if let Some((p, window_kv, mtp_window_kv)) = jobs.first_mut() {
-            let w_off = p.bounce_slot * win_blk_elems;
-            fill_u16_vec(window_kv, &win_sl[w_off..w_off + win_blk_elems]);
+            let w_off = p.bounce_slot * win_blk_bytes;
+            fill_u8_vec(window_kv, &win_sl[w_off..w_off + win_blk_bytes]);
             if let (Some(ms), Some(buf)) = (p.mtp_bounce_slot, mtp_window_kv.as_mut()) {
-                let m_off = ms * mtp_blk_elems;
-                fill_u16_vec(buf, &mtp_sl[m_off..m_off + mtp_blk_elems]);
+                let m_off = ms * mtp_blk_bytes;
+                fill_u8_vec(buf, &mtp_sl[m_off..m_off + mtp_blk_bytes]);
             }
         }
 
         for (p, window_kv, mtp_window_kv) in jobs {
-            let approx_bytes = win_blk_elems * 2
+            let approx_bytes = win_blk_bytes
                 + if mtp_window_kv.is_some() {
-                    mtp_blk_elems * 2
+                    mtp_blk_bytes
                 } else {
                     0
                 };
@@ -1653,25 +1782,20 @@ impl WinBlockBouncePool {
     }
 }
 
-/// Allocates a `u16` buffer whose `len` slots are *uninitialised* capacity, backed by 2 MiB
+/// Allocates a `u8` buffer whose `len` bytes are *uninitialised* capacity, backed by 2 MiB
 /// transparent hugepages (`MADV_HUGEPAGE`) for buffers >= 2 MiB, eliminating the single-threaded
 /// zero-fill and 4 KiB page-fault churn before a full-buffer parallel memcpy.
-///
-/// The vector comes back with `len` of capacity and **no** element: [`fill_u16_vec`] initialises
-/// the range before `Vec::set_len` promotes the length, so no uninitialised element is ever
-/// reachable. Reading an element of the returned vector is a use of uninitialised memory.
 #[inline]
-fn alloc_u16_uninit_cap_thp(len: usize) -> Vec<u16> {
+fn alloc_u8_uninit_cap_thp(len: usize) -> Vec<u8> {
     let v = Vec::with_capacity(len);
-    let bytes = len * std::mem::size_of::<u16>();
-    if bytes >= 2 * 1024 * 1024 {
+    if len >= 2 * 1024 * 1024 {
         unsafe extern "C" {
             fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
         }
         const MADV_HUGEPAGE: i32 = 14;
         let ptr = ptr_usize(v.as_ptr());
         let page_aligned = ptr & !4095usize;
-        let adj_len = bytes + (ptr - page_aligned);
+        let adj_len = len + (ptr - page_aligned);
         // SAFETY: the range handed to `madvise` starts page-aligned inside the buffer just
         // allocated and cannot alias other live host state.
         unsafe {
@@ -1681,21 +1805,11 @@ fn alloc_u16_uninit_cap_thp(len: usize) -> Vec<u16> {
     v
 }
 
-/// Initialises the whole capacity of `dst` from `src` — 72-core `par_chunks` for buffers >= 1 MiB
-/// — and only then promotes the vector's length, so `set_len` never claims an uninitialised
-/// element.
-///
-/// A `dst` that already holds `src.len()` elements (a recycled window block) is overwritten in
-/// place instead of grown.
-///
-/// # Panics
-///
-/// Panics when an empty `dst` has less spare capacity than `src.len()` elements.
 #[inline]
-fn fill_u16_vec(dst: &mut Vec<u16>, src: &[u16]) {
+fn fill_u8_vec(dst: &mut Vec<u8>, src: &[u8]) {
     if dst.is_empty() {
-        const PAR_THRESHOLD: usize = 512 * 1024; // 1 MiB
-        const CHUNK: usize = 128 * 1024; // 256 KiB per rayon task
+        const PAR_THRESHOLD: usize = 1024 * 1024; // 1 MiB
+        const CHUNK: usize = 256 * 1024; // 256 KiB per rayon task
         let spare = &mut dst.spare_capacity_mut()[..src.len()];
         if src.len() < PAR_THRESHOLD {
             spare.write_copy_of_slice(src);
@@ -1707,34 +1821,34 @@ fn fill_u16_vec(dst: &mut Vec<u16>, src: &[u16]) {
                     d.write_copy_of_slice(s);
                 });
         }
-        // SAFETY: the copy above initialised exactly `src.len()` elements of the former spare
-        // capacity, so `set_len` promotes only initialised elements.
+        // SAFETY: the copy above initialised exactly `src.len()` bytes of the former spare
+        // capacity, so `set_len` promotes only initialised bytes.
         unsafe {
             dst.set_len(src.len());
         }
     } else {
         debug_assert_eq!(dst.len(), src.len(), "the buffer lengths and strides must agree");
-        par_copy_u16(dst.as_mut_slice(), src);
+        par_copy_u8(dst.as_mut_slice(), src);
     }
 }
 
-/// Allocates a hugepage-backed `u16` snapshot buffer and fills it from `src` in one step.
+/// Allocates a hugepage-backed `u8` snapshot buffer and fills it from `src` in one step.
 #[inline]
-fn u16_copy_alloc_thp(src: &[u16]) -> Vec<u16> {
-    let mut v = alloc_u16_uninit_cap_thp(src.len());
-    fill_u16_vec(&mut v, src);
+fn u8_copy_alloc_thp(src: &[u8]) -> Vec<u8> {
+    let mut v = alloc_u8_uninit_cap_thp(src.len());
+    fill_u8_vec(&mut v, src);
     v
 }
 
-/// Complete, bit-exact KV + `DSpark` + Engram snapshot for a shared prompt prefix stored in Grace UVA (0 HBM!).
 /// 72-core parallel Grace memcpy for large ATS KV buffers (`>= 1 MiB` -> ~400 GB/s, zero CUDA calls).
 #[inline]
-fn par_copy_u16(dst: &mut [u16], src: &[u16]) {
-    const PAR_THRESHOLD: usize = 512 * 1024; // 1 MiB
+fn par_copy_u8(dst: &mut [u8], src: &[u8]) {
+    const PAR_THRESHOLD: usize = 1024 * 1024; // 1 MiB
     debug_assert_eq!(dst.len(), src.len(), "the buffer lengths and strides must agree");
-    if dst.len() < PAR_THRESHOLD {        dst.copy_from_slice(src);
+    if dst.len() < PAR_THRESHOLD {
+        dst.copy_from_slice(src);
     } else {
-        const CHUNK: usize = 128 * 1024; // 256 KiB per rayon task
+        const CHUNK: usize = 256 * 1024; // 256 KiB per rayon task
         dst.par_chunks_mut(CHUNK)
             .zip(src.par_chunks(CHUNK))
             .for_each(|(d, s)| d.copy_from_slice(s));
@@ -1742,23 +1856,26 @@ fn par_copy_u16(dst: &mut [u16], src: &[u16]) {
 }
 
 /// Zero-`cudaHostAlloc` Grace-RAM prefix snapshot!
-/// `compress_kv` & `index_k` copy directly between plain Grace `Vec<u16>` and ATS `UvaAtsBuf<u16>`
-/// via 72-core `par_copy_u16` (~0.4 ms at 50k tokens vs ~1,000 ms with per-turn `cudaHostAlloc`!).
+/// `compress_kv` & `index_k` copy directly between plain Grace `Vec<u8>` and ATS `UvaAtsBuf<u8>`
+/// via 72-core `par_copy_u8`.
 /// `window_kv`, `mtp_window_kv`, and `comp_*_state` transfer through one pre-allocated pinned bounce buffer.
 #[derive(Debug)]
 struct PrefixSnapshot {
     prefix_tokens: Vec<u32>,
     engram_hist: [i64; 3],
-    window_kv: Vec<u16>,             // [40, 256, 512] (exact tail ring at prefix_tokens.len())
-    mtp_window_kv: Option<Vec<u16>>, // [3, 256, 512]
+    window_kv: Vec<u8>,             // [40, 256, 528] MXFP8
+    mtp_window_kv: Option<Vec<u8>>, // [3, 256, 528] MXFP8
     /// 128-token block history covering `[0 .. window_blocks.len() * 128)` for arbitrary partial-prefix reuse!
     window_blocks: Vec<Arc<WindowBlock>>,
-    compress_kv: Vec<Vec<u16>>,      // 4 x [comp_len, 512]
-    index_k: Vec<Vec<u16>>,          // 4 x [comp_len, 128]
-    comp_kv_state: Vec<Vec<f32>>,    // 3 x [32, 512]
-    comp_sc_state: Vec<Vec<f32>>,    // 3 x [32, 512]
+    compress_kv: Vec<Vec<u8>>,      // 4 x [comp_len, 288] FP4-E4M3
+    index_k: Vec<Vec<u8>>,          // 4 x [comp_len, 68] MXFP4
+    comp_kv_state: Vec<Vec<f32>>,   // 3 x [32, 512]
+    comp_sc_state: Vec<Vec<f32>>,   // 3 x [32, 512]
     approx_bytes: usize,
     last_used: u64,
+    hit_count: u64,
+    kind: crate::prefix_policy::PrefixSnapshotKind,
+    cache_salt: Option<String>,
 }
 
 const MAX_PREFIX_SNAPSHOTS: usize = 64;
@@ -1899,18 +2016,24 @@ pub struct Gb300ModelRunner {
     engram_epoch: u32,
     /// Native DeepSeek-V4.1 `DSpark`-5 (3-layer MTP) speculative draft state.
     pub dspark: Option<DsparkState>,
+    /// Online monotonic confidence calibrator and cost-aware adaptive `DSpark` width controller.
+    dspark_controller: crate::dspark_control::DsparkController,
     /// `ViT` + Aligner encoder weights, absent for a text-only checkpoint.
     pub vision: Option<crate::vision::VisionState>,
     /// Bounded LRU Grace-UVA shared-prefix KV cache (0 HBM, ~35us NVLink-C2C restore!).
     prefix_cache: Vec<PrefixSnapshot>,
     prefix_cache_clock: u64,
-    /// Per-slot incremental 128-token window blocks captured during prefill for arbitrary-prefix reuse.
+    /// Per-slot incremental 128-token encoder-only (`0..=20`) window blocks captured during prefill.
     slot_win_blocks: Vec<Vec<Arc<WindowBlock>>>,
+    /// Per-slot minimum valid SWA position for encoder layers (`0..=20`, non-zero during Encoder SWA bounded replay).
+    slot_enc_min_win_pos: Vec<usize>,
+    /// Per-slot minimum valid SWA position for decoder layers (`21..39`, non-zero after encoder-only `WindowBlock` restore).
+    slot_dec_min_win_pos: Vec<usize>,
     /// Pre-allocated 2-bank pinned bounce pool for zero-cudaHostAlloc async `WindowBlock` capture (0 HBM).
     win_bounce: Option<WinBlockBouncePool>,
-    /// Pre-allocated ~11.2 MiB pinned bounce buffer for zero-cudaHostAlloc `save/restore_prefix_snapshot`
-    /// (`window_kv` 10 MiB + `mtp_window_kv` 0.75 MiB + `6 x comp_state` 0.38 MiB; 0 HBM).
-    prefix_bounce_u16: Option<UvaPinnedBuf<u16>>,
+    /// Pre-allocated ~6.2 MiB pinned bounce buffer for zero-cudaHostAlloc `save/restore_prefix_snapshot`
+    /// (`window_kv` 5.16 MiB MXFP8 + `mtp_window_kv` 0.39 MiB MXFP8 + `6 x comp_state` 0.38 MiB; 0 HBM).
+    prefix_bounce_u8: Option<UvaPinnedBuf<u8>>,
     /// TRUE when an intermediate (`!is_final`) `forward_real_prefill_large` chunk is still executing
     /// asynchronously on `main_stream`/`swap_stream`; must be flushed before switching lanes to
     /// decode, hot-swap, or prefix snapshot (verified by `specs/Gb300Engine.tla`).
@@ -2535,6 +2658,13 @@ impl DsparkState {
         let final_norm = load_u16_hbm(store, "mtp.2.norm.weight", stream)?;
         let markov_embed = load_u16_hbm(store, "mtp.2.markov_head.embed.weight", stream)?;
         let markov_head = load_u16_hbm(store, "mtp.2.markov_head.head.weight", stream)?;
+        let confidence_weight = if store.tensor_bytes("mtp.2.confidence_head.proj.weight").is_ok() {
+            Some(load_u16_hbm(store, "mtp.2.confidence_head.proj.weight", stream)?)
+        } else {
+            None
+        };
+        let mut d_confidence = UvaPinnedBuf::<f32>::alloc(ds41::DSPARK_BLOCK_SIZE)?;
+        d_confidence.as_mut_slice().fill(1.0);
 
         let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS; // 128
         let mut free_b = 0usize;
@@ -2732,7 +2862,7 @@ impl DsparkState {
         }
 
         let mut window_kv = DeviceBuf::alloc(
-            ds41::NUM_MTP_LAYERS * max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM,
+            ds41::NUM_MTP_LAYERS * max_batch * WINDOW_RING_CAP * WIN_KV_BYTES,
         )?;
         window_kv.zero_async(stream)?;
 
@@ -2742,13 +2872,17 @@ impl DsparkState {
             final_norm,
             markov_embed,
             markov_head,
+            confidence_weight,
+            hbm_experts_per_layer: hbm_exp,
+            total_experts_per_layer: n_exp,
+            d_confidence,
             layers,
             main_hidden: DeviceBuf::alloc(max_batch * 3 * ds41::HIDDEN_SIZE)?,
             main_x_raw: DeviceBuf::alloc(max_batch * ds41::HIDDEN_SIZE)?,
             main_x: DeviceBuf::alloc(max_batch * ds41::HIDDEN_SIZE)?,
             main_kv_raw: DeviceBuf::alloc(max_batch * ds41::HEAD_DIM)?,
             window_kv,
-            self_kv: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * ds41::HEAD_DIM)?,
+            self_kv: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * COMP_KV_BYTES)?,
             d_seed_pos: UvaPinnedBuf::alloc(max_batch)?,
             d_seed_slots: UvaPinnedBuf::alloc(max_batch)?,
             d_draft_tids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
@@ -2760,14 +2894,14 @@ impl DsparkState {
             )?,
             d_out_ids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE + 1)?,
             draft_logits: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE)?,
-            draft_logits_batch: DeviceBuf::alloc(12 * ds41::VOCAB_SIZE)?,
-            d_batch_draft_ids: UvaPinnedBuf::alloc(12)?,
+            draft_logits_batch: DeviceBuf::alloc(8 * ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE)?,
+            d_batch_draft_ids: UvaPinnedBuf::alloc(8 * ds41::DSPARK_BLOCK_SIZE)?,
             d_prob_temp: UvaPinnedBuf::alloc(1)?,
             d_prob_top_p: UvaPinnedBuf::alloc(1)?,
             d_prob_rng_u: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_reject_params: UvaPinnedBuf::alloc(6 * 8)?,
-            d_reject_tokens: UvaPinnedBuf::alloc(6 * (ds41::DSPARK_BLOCK_SIZE + 1))?,
-            d_reject_count: UvaPinnedBuf::alloc(6)?,
+            d_reject_params: UvaPinnedBuf::alloc(8 * 8)?,
+            d_reject_tokens: UvaPinnedBuf::alloc(8 * (ds41::DSPARK_BLOCK_SIZE + 1))?,
+            d_reject_count: UvaPinnedBuf::alloc(8)?,
             draft_graph: None,
             draft_prob_graph: None,
             draft_prob_graph_k3: None,
@@ -2894,12 +3028,15 @@ impl Gb300ModelRunner {
             engram_table_ptrs: None,
             engram_epoch: 0,
             dspark: None,
+            dspark_controller: crate::dspark_control::DsparkController::new(),
             vision: None,
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],
+            slot_enc_min_win_pos: vec![0; max_batch],
+            slot_dec_min_win_pos: vec![0; max_batch],
             win_bounce: None,
-            prefix_bounce_u16: None,
+            prefix_bounce_u8: None,
             prefill_async_in_flight: false,
             metrics: None,
             is_probe_mode: true,
@@ -2978,13 +3115,12 @@ impl Gb300ModelRunner {
         on_phase("Preparing 40-layer weight staging (HBM + Grace UVA)");
         store.advise_engram_random();
         // Global-optimal water-filling per-layer HBM expert budget from `hot-experts-v1.bin`:
-        // ranks all 40*384 experts globally by observed hit count and pins the top `total_hbm_budget`
-        // (12,880 = same HBM as flat 40x322, clamped to [256, 384] per layer -> mathematically
-        // minimizes total cold Grace-C2C expert misses across all 40 layers, 100% lossless!).
-        let total_hbm_budget: usize = ds41::NUM_HIDDEN_LAYERS
-            * ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(12);
+        // ranks all 40*384 experts globally by observed hit count and pins the top `HBM_HOT_EXPERTS_TARGET`
+        // (12,920 = 40x323, clamped to [256, 384] per layer -> mathematically minimizes total cold
+        // Grace-C2C expert misses across all 40 layers, 100% lossless!).
+        let total_hbm_budget: usize = HBM_HOT_EXPERTS_TARGET;
         let seed_cache = load_hot_expert_cache(ds41::NUM_HIDDEN_LAYERS, ds41::N_ROUTED_EXPERTS);
-        let mut per_layer_hot = [ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(8);
+        let mut per_layer_hot = [ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(7);
             ds41::NUM_HIDDEN_LAYERS];
         if let Some(ref counts) = seed_cache {
             const MIN_HOT: usize = 256;
@@ -3049,6 +3185,7 @@ impl Gb300ModelRunner {
             }
         }
         drop(staging);
+        store.drop_non_engram_page_cache();
 
         let max_batch = max_batch.max(16);
         on_phase("Loading DSpark-5 MTP draft head (3 layers + 128 HBM experts)");
@@ -3109,16 +3246,33 @@ impl Gb300ModelRunner {
         // GPU-first-touch the first 32,768 tokens/slot (~1.56 GiB total across 16 slots = 524k HBM KV tokens)
         // of ATS compress_kv/index_k so GB300 ATS places hot KV pages in 8 TB/s HBM3e + 114 MiB GPU L2
         // (NUMA Node 1), while tokens 32k..1M transparently bind to 494 GiB Grace LPDDR5x (NUMA Node 0)!
-        let gpu_prefault_toks: usize = 32_768;        for src in 0..4 {
+        let gpu_prefault_toks: usize = 32_768;
+        for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let clen = scratch.compress_max_lens[src];
-            let pf_comp = (gpu_prefault_toks / ratio).min(clen);            check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+            let pf_comp = (gpu_prefault_toks / ratio).min(clen);
+            // Restore MPOL_DEFAULT on the hot [0..pf_comp) prefix so GPU first-touch places
+            // hot KV pages in 8 TB/s HBM3e even when process default policy is MPOL_BIND(Node 0).
+            for slot in 0..max_batch {
+                let comp_off = slot * clen * COMP_KV_BYTES;
+                let idx_off = slot * clen * INDEX_K_BYTES;
+                let _ = scratch.compress_kv[src]
+                    .allow_gpu_first_touch_range(comp_off, pf_comp * COMP_KV_BYTES);
+                let _ = scratch.index_k[src]
+                    .allow_gpu_first_touch_range(idx_off, pf_comp * INDEX_K_BYTES);
+            }
+            check_cuda(
+                #[expect(
+                    clippy::cast_ptr_alignment,
+                    reason = "UvaAtsBuf is mmap page-aligned (>= 4096 B), strictly exceeding u16/uint4 alignment"
+                )]
+                // SAFETY: `COMP_KV_BYTES` (288) is a multiple of 16, so `clen * 288` and `pf_comp * 288`
+                // are exact multiples of 16 bytes (`uint4`) inside the live `UvaAtsBuf<u8>`.
                 unsafe {
                     ffi::ds_zero_u16_strided(
-                        scratch.compress_kv[src].as_mut_ptr(),
-                        clen * ds41::HEAD_DIM,
-                        pf_comp * ds41::HEAD_DIM,
+                        scratch.compress_kv[src].as_mut_ptr().cast::<u16>(),
+                        (clen * COMP_KV_BYTES) / 2,
+                        (pf_comp * COMP_KV_BYTES) / 2,
                         count_i32(max_batch),
                         stream.raw(),
                     )
@@ -3126,12 +3280,17 @@ impl Gb300ModelRunner {
                 "gpu_prefault_compress_kv",
             )?;
             check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                #[expect(
+                    clippy::cast_ptr_alignment,
+                    reason = "UvaAtsBuf is mmap page-aligned (>= 4096 B), strictly exceeding u16/uint4 alignment"
+                )]
+                // SAFETY: `pf_comp` and `clen` are multiples of 4 and `INDEX_K_BYTES` (68) is a multiple of 4,
+                // so both byte spans are exact multiples of 16 bytes (`uint4`) inside the live `UvaAtsBuf<u8>`.
                 unsafe {
                     ffi::ds_zero_u16_strided(
-                        scratch.index_k[src].as_mut_ptr(),
-                        clen * ds41::INDEX_HEAD_DIM,
-                        pf_comp * ds41::INDEX_HEAD_DIM,
+                        scratch.index_k[src].as_mut_ptr().cast::<u16>(),
+                        (clen * INDEX_K_BYTES) / 2,
+                        (pf_comp * INDEX_K_BYTES) / 2,
                         count_i32(max_batch),
                         stream.raw(),
                     )
@@ -3141,22 +3300,23 @@ impl Gb300ModelRunner {
         }
         // Bind overflow KV tail `[GPU_PREFAULT_TOKS .. max_seq_len)` of every slot strictly to
         // Linux NUMA Node 0 (494 GiB Grace LPDDR5x) via `mbind(MPOL_BIND)` so ATS GPU first-touch
-        // on long contexts (>8k tokens) NEVER drains GB300 HBM3e (NUMA Node 1) to exhaustion!
+        // on long contexts (>32k tokens) NEVER drains GB300 HBM3e (NUMA Node 1) to exhaustion!
         // Verified by `specs/Gb300Engine.tla` (`NoHbmExhaustion`).
         let mut bound_overflow_bytes = 0usize;
         for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let clen = scratch.compress_max_lens[src];
-            let pf_comp = (gpu_prefault_toks / ratio).min(clen);            if pf_comp < clen {
+            let pf_comp = (gpu_prefault_toks / ratio).min(clen);
+            if pf_comp < clen {
                 let tail = clen - pf_comp;
                 for slot in 0..max_batch {
-                    let comp_off = (slot * clen + pf_comp) * ds41::HEAD_DIM;
-                    let idx_off = (slot * clen + pf_comp) * ds41::INDEX_HEAD_DIM;
-                    match scratch.compress_kv[src].bind_range_node0(comp_off, tail * ds41::HEAD_DIM) {
+                    let comp_off = (slot * clen + pf_comp) * COMP_KV_BYTES;
+                    let idx_off = (slot * clen + pf_comp) * INDEX_K_BYTES;
+                    match scratch.compress_kv[src].bind_range_node0(comp_off, tail * COMP_KV_BYTES) {
                         Ok(b) => bound_overflow_bytes += b,
                         Err(e) => tracing::warn!(src, slot, error = %e, "mbind(node0) compress_kv overflow failed"),
                     }
-                    match scratch.index_k[src].bind_range_node0(idx_off, tail * ds41::INDEX_HEAD_DIM) {
+                    match scratch.index_k[src].bind_range_node0(idx_off, tail * INDEX_K_BYTES) {
                         Ok(b) => bound_overflow_bytes += b,
                         Err(e) => tracing::warn!(src, slot, error = %e, "mbind(node0) index_k overflow failed"),
                     }
@@ -3199,13 +3359,13 @@ impl Gb300ModelRunner {
             }
             chosen
         };
-        let win_bounce = Some(WinBlockBouncePool::alloc(layers.len())?);
-        // Pre-allocate ~11.2 MiB pinned bounce buffer ONCE for zero-cudaHostAlloc prefix save/restore!
-        let prefix_bounce_elems = (layers.len() + ds41::NUM_MTP_LAYERS)
+        let win_bounce = Some(WinBlockBouncePool::alloc(layers.len().min(ENC_SWA_LAYERS))?);
+        // Pre-allocate ~6.2 MiB pinned bounce buffer ONCE for zero-cudaHostAlloc prefix save/restore!
+        let prefix_bounce_bytes = (layers.len() + ds41::NUM_MTP_LAYERS)
             * WINDOW_RING_CAP
-            * ds41::HEAD_DIM
-            + 6 * COMP_STATE_RING * ds41::HEAD_DIM * 2;
-        let prefix_bounce_u16 = Some(UvaPinnedBuf::<u16>::alloc(prefix_bounce_elems)?);
+            * WIN_KV_BYTES
+            + 6 * COMP_STATE_RING * ds41::HEAD_DIM * 4;
+        let prefix_bounce_u8 = Some(UvaPinnedBuf::<u8>::alloc(prefix_bounce_bytes)?);
         stream.sync()?;
 
         if let Ok((free_b, total_b)) = device.mem_info() {
@@ -3297,11 +3457,14 @@ impl Gb300ModelRunner {
                     None
                 }
             },
+            dspark_controller: crate::dspark_control::DsparkController::new(),
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],
+            slot_enc_min_win_pos: vec![0; max_batch],
+            slot_dec_min_win_pos: vec![0; max_batch],
             win_bounce,
-            prefix_bounce_u16,
+            prefix_bounce_u8,
             prefill_async_in_flight: false,
             metrics: None,
             is_probe_mode: false,

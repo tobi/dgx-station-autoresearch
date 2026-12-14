@@ -1,6 +1,9 @@
 use crate::nums::{count_i32, id_usize, size_f32};
 
-use super::{Context, CudaGraphExec, CudaStream, DsparkState, Gb300ModelRunner, Result, WINDOW_RING_CAP, bail, check_cuda, ds41, ensure, ffi, next_uniform_f32};
+use super::{
+    Context, CudaGraphExec, CudaStream, DsparkState, Gb300ModelRunner, Result, WIN_KV_BYTES,
+    WINDOW_RING_CAP, bail, check_cuda, ds41, ensure, ffi, next_uniform_f32,
+};
 
 
 /// Which Markov sampling kernel the recorded DSpark-5 draft graph launches.
@@ -200,7 +203,7 @@ impl Gb300ModelRunner {
         )?;
 
         for (m_lid, layer) in dsp.layers.iter().enumerate() {
-            let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
+            let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * WIN_KV_BYTES;
             let mega_lid = count_i32(ds41::NUM_HIDDEN_LAYERS + m_lid);
 
             check_cuda(
@@ -225,22 +228,21 @@ impl Gb300ModelRunner {
             // SAFETY: `qr` holds `[b, Q_LORA_RANK + HEAD_DIM]` rows, so the `Q_LORA_RANK` offset
             // stays inside the buffer for every draft row.
             let qr_kv_ptr = unsafe { self.scratch.qr.as_ptr().add(ds41::Q_LORA_RANK) };
-            // SAFETY: `self_kv` is this layer's live `[5, 512]` BF16 scratch, written only by the
+            // SAFETY: `self_kv` is this layer's live `[5, 288]` FP4-E4M3 scratch, written only by the
             // kernel below on the step stream.
             let self_kv_ptr = dsp.self_kv.as_ptr().cast_mut();
             check_cuda(
-                // SAFETY: `ds_kv_norm_rope_write_strided_bf16` runs on the step stream over buffers whose
+                // SAFETY: `ds_kv_norm_rope_write_strided_fp4` runs on the step stream over buffers whose
                 // residency this runner holds for the whole step, so every pointer and shape is
                 // live and no other writer races it.
                 unsafe {
-                    ffi::ds_kv_norm_rope_write_strided_bf16(
+                    ffi::ds_kv_norm_rope_write_strided_fp4(
                         qr_kv_ptr,
                         qr_kv_stride,
                         layer.kv_norm.as_ptr(),
                         rope_ptr,
                         dsp.d_draft_pos.as_ptr(),
                         self_kv_ptr,
-                        std::ptr::null_mut(),
                         count_i32(b),
                         count_i32(ds41::HEAD_DIM),
                         count_i32(ds41::QK_ROPE_HEAD_DIM),
@@ -281,11 +283,11 @@ impl Gb300ModelRunner {
             // so the offset stays inside this layer's allocation.
             let window_kv_ptr = unsafe { dsp.window_kv.as_ptr().add(win_off) };
             check_cuda(
-                // SAFETY: `ds_sparse_mla_attn_rope_dual_mxfp8` runs on the step stream over buffers whose
+                // SAFETY: `ds_sparse_mla_attn_rope_dual_qkv_mxfp8` runs on the step stream over buffers whose
                 // residency this runner holds for the whole step, so every pointer and shape is
                 // live and no other writer races it.
                 unsafe {
-                    ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
+                    ffi::ds_sparse_mla_attn_rope_dual_qkv_mxfp8(
                         self.scratch.q.as_ptr(),
                         window_kv_ptr,
                         dsp.self_kv.as_ptr(),
@@ -635,8 +637,45 @@ impl Gb300ModelRunner {
                     )?;
                 }
             }
+            if let Some(ref conf_w) = dsp.confidence_weight {
+                let n_conf = k_steps.min(b);
+                check_cuda(
+                    // SAFETY: `h_a`, `pm_a`, `markov_embed`, `d_out_ids`, `conf_w`, and `d_confidence`
+                    // are live device/UVA slabs owned by this runner for the whole draft graph.
+                    unsafe {
+                        ffi::ds_dspark_confidence_hc_f32(
+                            h_a,
+                            pm_a,
+                            dsp.markov_embed.as_ptr(),
+                            dsp.d_out_ids.as_ptr(),
+                            conf_w.as_ptr(),
+                            dsp.d_confidence.as_ptr().cast_mut(),
+                            count_i32(n_conf),
+                            d,
+                            hc,
+                            count_i32(ds41::DSPARK_MARKOV_RANK),
+                            count_i32(ds41::VOCAB_SIZE),
+                            1.0,
+                            s,
+                        )
+                    },
+                    "dspark_confidence_hc",
+                )?;
+            }
         }
         Ok(())
+    }
+
+    /// Returns the last 5 per-draft-token confidence rates emitted by the `DSpark` Confidence Head
+    /// (all `1.0` when the checkpoint has no confidence head).
+    #[inline]
+    pub(super) fn dspark_last_confidences(&self) -> [f32; 5] {
+        if let Some(ref dsp) = self.dspark {
+            let sl = dsp.d_confidence.as_slice();
+            [sl[0], sl[1], sl[2], sl[3], sl[4]]
+        } else {
+            [1.0; 5]
+        }
     }
 
     /// On-GPU exact FP32 temperature + nucleus top-p categorical sampling into `out_tokens`.
@@ -862,7 +901,10 @@ impl Gb300ModelRunner {
                 // residency this runner holds for the whole step, so every pointer and shape is
                 // live and no other writer races it.
                 let dst = unsafe {
-                    dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * k_steps * vocab)
+                    dsp.draft_logits_batch
+                        .as_ptr()
+                        .cast_mut()
+                        .add(s_idx * ds41::DSPARK_BLOCK_SIZE * vocab)
                 };
                 check_cuda(
                     // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
@@ -884,7 +926,7 @@ impl Gb300ModelRunner {
                     // live and no other writer races it.
                     unsafe {
                         ffi::ds_dspark_stash_draft_meta(
-                            count_i32(12 + s_idx * k_steps),
+                            count_i32(12 + s_idx * ds41::DSPARK_BLOCK_SIZE),
                             count_i32(k_steps),
                             self.stream.raw(),
                         )
@@ -912,7 +954,10 @@ impl Gb300ModelRunner {
                 // residency this runner holds for the whole step, so every pointer and shape is
                 // live and no other writer races it.
                 let dst = unsafe {
-                    dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * k_steps * vocab)
+                    dsp.draft_logits_batch
+                        .as_ptr()
+                        .cast_mut()
+                        .add(s_idx * ds41::DSPARK_BLOCK_SIZE * vocab)
                 };
                 check_cuda(
                     // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
@@ -934,7 +979,7 @@ impl Gb300ModelRunner {
                     // live and no other writer races it.
                     unsafe {
                         ffi::ds_dspark_stash_draft_meta(
-                            count_i32(12 + s_idx * k_steps),
+                            count_i32(12 + s_idx * ds41::DSPARK_BLOCK_SIZE),
                             count_i32(k_steps),
                             self.stream.raw(),
                         )

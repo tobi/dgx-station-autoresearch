@@ -16,6 +16,8 @@ int ds_cuda_malloc(void** ptr, size_t bytes);
 int ds_cuda_free(void* ptr);
 int ds_cuda_malloc_uva_pinned(void** ptr, size_t bytes);
 int ds_cuda_free_uva_pinned(void* ptr);
+int ds_cuda_host_register_mapped(void* ptr, size_t bytes);
+int ds_cuda_host_unregister(void* ptr);
 int ds_cuda_memcpy_h2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);
@@ -264,6 +266,67 @@ int ds_kv_norm_rope_scatter_strided_bf16(
     float eps,
     ds_stream_t stream);
 
+// DeepInfer V41_FORMAT (MXFP8: 528 B/tok) SWA KV norm+RoPE writers & ring copy
+int ds_kv_norm_rope_write_strided_mxfp8(
+    const uint16_t* src_kv,
+    int in_stride,
+    const uint16_t* kv_norm_w,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    uint8_t* dst_kv_cur,       // [N, 528] MXFP8
+    uint8_t* window_kv_slot0,  // [528] MXFP8 (nullable)
+    int n_tokens,
+    int head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
+int ds_kv_norm_rope_write_strided_fp4(
+    const uint16_t* src_kv,
+    int in_stride,
+    const uint16_t* kv_norm_w,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    uint8_t* dst_kv_cur,       // [N, 288] FP4-E4M3
+    int n_tokens,
+    int head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
+int ds_kv_norm_rope_scatter_strided_mxfp8(
+    const uint16_t* src_kv,
+    int in_stride,
+    const uint16_t* kv_norm_w,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    uint8_t* window_kv_layer,  // [max_batch, window_size, 528] MXFP8
+    int window_size,
+    int n_tokens,
+    int head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
+int ds_prefill_window_kv_prepare_mxfp8(
+    const uint8_t* src_ring_slot,
+    uint8_t* dst_prefill_ring,
+    int start_pos,
+    int copy_prev,
+    int src_ring_cap,
+    int dst_ring_cap,
+    ds_stream_t stream);
+
+int ds_prefill_window_kv_commit_mxfp8(
+    const uint8_t* src_prefill_ring,
+    uint8_t* dst_ring_slot,
+    int start_pos,
+    int n_tokens,
+    int src_ring_cap,
+    int dst_ring_cap,
+    ds_stream_t stream);
+
 int ds_compressor_pool_norm_bf16(
     const float* comp_kv_f32,  // [N, 512] F32
     const float* comp_sc_f32,  // [N, 512] F32 (nullptr when ratio == 1)
@@ -297,6 +360,25 @@ int ds_indexer_append_k_and_rope_latent_bf16(
     float eps,
     ds_stream_t stream);
 
+// DeepInfer FP4 KV appender: index_k per-32 MXFP4 (68 B/tok) + compress_kv per-16 FP4-E4M3 (288 B/tok)
+int ds_indexer_append_k_and_rope_latent_fp4(
+    const float* idx_k_raw_f32,
+    const uint16_t* idx_k_norm_w,
+    const uint16_t* comp_latent,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    uint8_t* index_k_cache,         // [max_batch, max_comp_len, 68] MXFP4
+    uint8_t* compress_kv_cache,     // [max_batch, max_comp_len, 288] FP4-E4M3
+    int max_comp_len,
+    int n_tokens,
+    int compress_ratio,
+    int head_dim,
+    int index_head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
 int ds_build_window_topk_idxs(
     const int32_t* pos_ids,
     int32_t* topk_idxs,        // [N, window_size]
@@ -310,6 +392,15 @@ int ds_build_window_topk_idxs_ring(
     int n_tokens,
     int window_size,
     int ring_cap,
+    ds_stream_t stream);
+
+int ds_mask_window_topk_before_pos(
+    const int32_t* pos_ids,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int row_stride,
+    int window_size,
+    int min_win_pos,
     ds_stream_t stream);
 
 int ds_indexer_score_topk_ring_bf16(
@@ -366,6 +457,56 @@ int ds_indexer_score_topk_candidates_ring_bf16(
     const uint16_t* q_idx_bf16,
     const float* w_idx_f32,
     const uint16_t* index_k_cache,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    float* score_scratch,
+    float* cand_block_scores,
+    int32_t* cand_blocks,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int window_size,
+    int ring_cap,
+    int index_topk,
+    int compress_ratio,
+    int max_comp_len,
+    int max_cand_blocks,
+    int cand_topk_blocks,
+    int cand_block_size,
+    int cand_mode,
+    int index_n_heads,
+    int index_head_dim,
+    ds_stream_t stream);
+
+int ds_indexer_score_topk_candidates_ring_strided_fp4(
+    const uint16_t* q_idx_bf16,
+    const float* w_idx_f32,
+    const uint8_t* index_k_cache,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    float* score_scratch,
+    float* cand_block_scores,
+    int32_t* cand_blocks,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int window_size,
+    int ring_cap,
+    int index_topk,
+    int compress_ratio,
+    int max_comp_len,
+    int score_stride,
+    int max_cand_blocks,
+    int cand_block_stride,
+    int cand_topk_blocks,
+    int cand_block_size,
+    int cand_mode,
+    int index_n_heads,
+    int index_head_dim,
+    ds_stream_t stream);
+
+int ds_indexer_score_topk_candidates_ring_fp4(
+    const uint16_t* q_idx_bf16,
+    const float* w_idx_f32,
+    const uint8_t* index_k_cache,
     const int32_t* pos_ids,
     const int32_t* seq_slots,
     float* score_scratch,
@@ -571,6 +712,84 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
     int max_comp_len,
     int topk,
     float softmax_scale,
+    ds_stream_t stream);
+
+// DeepInfer QKV Sparse MLA readers: win_kv = MXFP8 (528 B/tok), comp_kv = FP4-E4M3 (288 B/tok)
+int ds_sparse_mla_attn_rope_qkv_mxfp8(
+    const uint16_t* q_bf16,
+    const uint8_t* kv_mxfp8,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream);
+
+int ds_sparse_mla_attn_rope_dual_qkv_bf16(
+    const uint16_t* q_bf16,
+    const uint8_t* win_kv_base,
+    const uint8_t* comp_kv_base,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    uint16_t* o_bf16,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream);
+
+int ds_sparse_mla_attn_rope_dual_qkv_mxfp8(
+    const uint16_t* q_bf16,
+    const uint8_t* win_kv_base,
+    const uint8_t* comp_kv_base,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream);
+
+int ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8(
+    const uint16_t* q_bf16,
+    const uint8_t* win_kv_base,
+    const uint8_t* comp_kv_base,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    int min_win_pos,
     ds_stream_t stream);
 
 int ds_cublaslt_grouped_wo_a_mxfp8_prequant(
@@ -1158,6 +1377,53 @@ int ds_vision_inject_hc_bf16(
     uint16_t* h_hc, const uint16_t* aligner, const uint16_t* img_start, const uint16_t* img_end,
     const uint16_t* img_nl, const uint8_t* types, const int32_t* img_idxs,
     int chunk_offset, int span_len, int d, int hc_mult, ds_stream_t stream);
+
+int ds_dspark_confidence_hc_f32(
+    const uint16_t* x_hc,
+    const float* pre_mix,
+    const uint16_t* markov_embed,
+    const uint32_t* prev_tok_ids,
+    const uint16_t* conf_weight,
+    float* out_conf,
+    int k_steps,
+    int hidden,
+    int hc_mult,
+    int markov_rank,
+    int vocab,
+    float temperature,
+    ds_stream_t stream);
+
+// Certified-exact SM103 progressive Q8_0 coarse + exact BF16 refine LM head readout.
+int ds_progressive_lm_head_pack_bf16(
+    const uint16_t* w_bf16,      // [vocab, hidden] native BF16 weights (untouched)
+    uint8_t* w_q8,               // [vocab, hidden] biased u8 (s8 + 128) coarse codes
+    uint16_t* w_scale,           // [vocab, hidden / 32] FP16 per-32-group scales
+    float* w_row_rad,            // [vocab] certified Cauchy-Schwarz L2 residual norm
+    int vocab,
+    int hidden,
+    ds_stream_t stream);
+
+int ds_progressive_lm_head_select_bf16(
+    const uint16_t* x_bf16,      // [m, hidden] BF16 post-norm activations (m in 1..=8)
+    const uint16_t* w_bf16,      // [vocab, hidden] native BF16 weights
+    const uint8_t* w_q8,         // [vocab, hidden] biased u8 coarse weights
+    const uint16_t* w_scale,     // [vocab, hidden / 32] FP16 group scales
+    const float* w_row_rad,      // [vocab] certified L2 residual norms
+    float* ws_x_norm,            // [m] workspace: activation L2 norms
+    float* ws_x_scale,           // [m] workspace: unused (reserved, kept for ABI stability)
+    uint32_t* ws_floor_key,      // [m] workspace: ordered-float certified floor keys
+    float* ws_ub,                // [m, vocab] workspace: per-vocab certified upper bounds
+    uint32_t* ws_cand_ids,       // [m, max_cands] workspace: surviving vocab IDs
+    uint32_t* ws_cand_count,     // [m] workspace: surviving count per row
+    uint32_t* out_tokens,        // [m] exact argmax or exact Gumbel-max token IDs
+    float* out_logits,           // [m] exact BF16 dot-product logit of out_tokens[m]
+    int m,
+    int vocab,
+    int hidden,
+    int max_cands,
+    float temperature,
+    uint64_t rng_seed,
+    ds_stream_t stream);
 
 #ifdef __cplusplus
 }

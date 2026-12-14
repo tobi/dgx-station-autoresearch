@@ -30,6 +30,7 @@ const CU_STEMS = [
   "ds_moe",
   "ds_cublaslt",
   "ds_megakernel",
+  "ds_vision",
 ] as const;
 
 const COMMON_HEADERS = [
@@ -73,11 +74,14 @@ interface SassStats {
   stg: number;
   lds: number;
   lds128: number;
+  ldsm: number;
+  ldtm: number;
   sts: number;
   bar: number;
   shfl: number;
   mufu: number;
   mma: number;
+  tcgen05: number;
   ldgsts: number;
   tma: number;
   f2fpE2m1: number;
@@ -193,11 +197,14 @@ function parseSass(txt: string): Record<string, SassStats> {
         stg: 0,
         lds: 0,
         lds128: 0,
+        ldsm: 0,
+        ldtm: 0,
         sts: 0,
         bar: 0,
         shfl: 0,
         mufu: 0,
         mma: 0,
+        tcgen05: 0,
         ldgsts: 0,
         tma: 0,
         f2fpE2m1: 0,
@@ -226,27 +233,38 @@ function parseSass(txt: string): Record<string, SassStats> {
       const raw = im[1].trim();
       curEncodedWords.push(im[2].toLowerCase());
       expectHighWord = true;
-      const op = raw.replace(/^@!?U?P\d+\s+/, "").trim();
+      const op = raw.replace(/^@!?U?P(\d+|T)\s+/, "").trim();
       cur.insts++;
       if (/^LDL(\b|\.)/.test(op)) cur.ldl++;
       else if (/^STL(\b|\.)/.test(op)) cur.stl++;
       else if (/^LDGSTS(\b|\.)/.test(op)) cur.ldgsts++;
+      else if (/^LDGDEPBAR(\b|\.)/.test(op)) cur.bar++;
       else if (/^LDG(\b|\.)/.test(op)) cur.ldg++;
       else if (/^STG(\b|\.)/.test(op)) cur.stg++;
-      else if (/^LDS\.128\b/.test(op)) cur.lds128++;
+      else if (/^LDSM(\b|\.)/.test(op)) cur.ldsm++;
+      else if (/^(LDTM|STTM)(\b|\.)/.test(op)) {
+        cur.ldtm++;
+        cur.tcgen05++;
+      } else if (/^LDS\.128\b/.test(op)) cur.lds128++;
       else if (/^LDS(\b|\.)/.test(op)) cur.lds++;
       else if (/^STS(\b|\.)/.test(op)) cur.sts++;
-      else if (/^(BAR|BSYNC|MEMBAR|FENCE|SYNCS)\b/.test(op)) cur.bar++;
-      else if (/^SHFL\b/.test(op)) cur.shfl++;
-      else if (/^MUFU\b/.test(op)) cur.mufu++;
-      else if (/^(HMMA|IMMA|QMMA|OMMA|DMMA|BMMA|UTCMMA|UTCQMMA|UTCHMMA|UTCOMMA|TCGEN)/.test(op)) cur.mma++;
+      else if (/^(BAR|BSYNC|MEMBAR|FENCE|SYNCS|WARPSYNC|DEPBAR|UTCBAR)(\b|\.)/.test(op)) {
+        cur.bar++;
+        if (/^UTCBAR(\b|\.)/.test(op)) cur.tcgen05++;
+      } else if (/^SHFL(\b|\.)/.test(op)) cur.shfl++;
+      else if (/^MUFU(\b|\.)/.test(op)) cur.mufu++;
+      else if (/^(HMMA|IMMA|QMMA|OMMA|DMMA|BMMA)(\b|\.)/.test(op)) cur.mma++;
+      else if (/^(UTCMMA|UTCQMMA|UTCHMMA|UTCOMMA|TCGEN)(\b|\.)/.test(op)) {
+        cur.mma++;
+        cur.tcgen05++;
+      } else if (/^(UTCCP|UTCATOMSWS|UTCSHIFT)(\b|\.)/.test(op)) cur.tcgen05++;
       else if (/^(UTMA[A-Z0-9]*|TMA[A-Z0-9]*)(\b|\.)/.test(op)) cur.tma++;
       else if (/^F2FP\.F16\.E2M1/.test(op)) cur.f2fpE2m1++;
-      else if (/^HFMA2\b/.test(op)) cur.hfma2++;
+      else if (/^HFMA2(\b|\.)/.test(op)) cur.hfma2++;
       else if (/^SHF\./.test(op)) cur.shf++;
-      else if (/^LOP3\b/.test(op)) cur.lop3++;
-      else if (/^PRMT\b/.test(op)) cur.prmt++;
-      else if (/^BRA\b/.test(op)) cur.bra++;
+      else if (/^LOP3(\b|\.)/.test(op)) cur.lop3++;
+      else if (/^PRMT(\b|\.)/.test(op)) cur.prmt++;
+      else if (/^BRA(\b|\.)/.test(op)) cur.bra++;
       continue;
     }
     // Continuation line with high 64-bit scheduling/control word: /* 0x... */
@@ -270,21 +288,29 @@ function parseArgs(argv: string[]) {
   let outDir = "";
   let workDir = "target/sm103-audit-work";
   let compareLineinfo = true;
+  let maxSpillingKernels: number | null = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--out-dir") outDir = argv[++i] ?? "";
     else if (a === "--work-dir") workDir = argv[++i] ?? workDir;
     else if (a === "--no-lineinfo") compareLineinfo = false;
-    else throw new Error(`Unknown argument: ${a}`);
+    else if (a === "--max-spilling-kernels") {
+      const raw = argv[++i] ?? "";
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new Error(`Invalid --max-spilling-kernels value: ${raw}`);
+      }
+      maxSpillingKernels = parsed;
+    } else throw new Error(`Unknown argument: ${a}`);
   }
   if (!outDir) {
     throw new Error("Missing required --out-dir <path>");
   }
-  return { outDir: resolve(outDir), workDir: resolve(workDir), compareLineinfo };
+  return { outDir: resolve(outDir), workDir: resolve(workDir), compareLineinfo, maxSpillingKernels };
 }
 
 async function main() {
-  const { outDir, workDir, compareLineinfo } = parseArgs(process.argv.slice(2));
+  const { outDir, workDir, compareLineinfo, maxSpillingKernels } = parseArgs(process.argv.slice(2));
 
   // Capture git provenance and compiler/source metadata BEFORE creating any output files
   const gitSha = runCmdSync("git", ["rev-parse", "HEAD"]);
@@ -505,13 +531,13 @@ async function main() {
     "",
     "## Top Kernels (by spill, stack, registers, SASS insts)",
     "",
-    "| TU | Regs | Stack B | Spill S/L B | Smem B | Insts | LDL/STL | LDS/LDS128 | BAR | MMA | LDGSTS/TMA | F2FP.E2M1 | SHF/LOP3/PRMT | Kernel |",
+    "| TU | Regs | Stack B | Spill S/L B | Smem B | Insts | LDL/STL | LDS/LDS128/LDSM | BAR | MMA/TC5/TMEM | LDGSTS/TMA | F2FP.E2M1 | SHF/LOP3/PRMT | Kernel |",
     "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
   ];
 
   for (const k of kernels.slice(0, 35)) {
     mdLines.push(
-      `| \`${k.tu}\` | ${k.regs} | ${k.stackFrameBytes} | ${k.spillStoreBytes}/${k.spillLoadBytes} | ${k.smemBytes} | ${k.insts} | ${k.ldl}/${k.stl} | ${k.lds}/${k.lds128} | ${k.bar} | ${k.mma} | ${k.ldgsts}/${k.tma} | ${k.f2fpE2m1} | ${k.shf}/${k.lop3}/${k.prmt} | \`${k.name}\` |`,
+      `| \`${k.tu}\` | ${k.regs} | ${k.stackFrameBytes} | ${k.spillStoreBytes}/${k.spillLoadBytes} | ${k.smemBytes} | ${k.insts} | ${k.ldl}/${k.stl} | ${k.lds}/${k.lds128}/${k.ldsm} | ${k.bar} | ${k.mma}/${k.tcgen05}/${k.ldtm} | ${k.ldgsts}/${k.tma} | ${k.f2fpE2m1} | ${k.shf}/${k.lop3}/${k.prmt} | \`${k.name}\` |`,
     );
   }
   mdLines.push("");
@@ -522,6 +548,13 @@ async function main() {
       `${report.summary.kernels_with_stack_frame} with stack frame, ` +
       `lineinfo SASS diffs=${compareLineinfo ? lineinfoDiffs.length : "skipped"}. Output: ${outDir}`,
   );
+
+  if (maxSpillingKernels !== null && report.summary.kernels_with_spills > maxSpillingKernels) {
+    console.error(
+      `FAIL: ${report.summary.kernels_with_spills} kernels have static register spills (limit=${maxSpillingKernels}).`,
+    );
+    process.exit(1);
+  }
 }
 
 main().catch((err) => {

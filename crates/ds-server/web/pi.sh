@@ -27,13 +27,15 @@ main() {
     curl -fsSL --connect-timeout 15 --max-time 120 https://mise.run -o "$stage/mise-install.sh"
     MISE_INSTALL_PATH="$bin/mise" MISE_INSTALL_HELP=0 sh "$stage/mise-install.sh"
   fi
-  printf 'Setting up Bun @@BUN_VERSION@@ and Pi @@PI_VERSION@@…\n'
+  printf 'Setting up Bun @@BUN_VERSION@@ and the latest Pi…\n'
   # Explicit tool version: do not change the user's global mise configuration.
   (cd "$root" && mise install bun@@@BUN_VERSION@@)
   mkdir -p "$root/runtime"
   tee "$root/runtime/package.json" >/dev/null <<'PI_LOCAL_PACKAGE'
-{"private":true,"dependencies":{"@earendil-works/pi-coding-agent":"@@PI_VERSION@@"}}
+{"private":true,"dependencies":{"@earendil-works/pi-coding-agent":"latest"}}
 PI_LOCAL_PACKAGE
+  # Pi ships often: drop the old lock so every run resolves the current npm release.
+  rm -f "$root/runtime/bun.lock" "$root/runtime/bun.lockb"
   (cd "$root/runtime" && mise exec bun@@@BUN_VERSION@@ -- bun install --ignore-scripts)
   local cli="$root/runtime/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
   [[ -f "$cli" ]] || { printf 'Pi package is missing its CLI.\n' >&2; return 1; }

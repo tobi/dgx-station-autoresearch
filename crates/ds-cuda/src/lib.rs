@@ -9,6 +9,13 @@ use std::ptr::NonNull;
 use anyhow::{Result, bail};
 use ds_arena::BumpArena;
 
+/// `DeepInfer` `V41_FORMAT` SWA window KV byte width per token (`512` FP8 E4M3FN + `16` UE8M0 scales).
+pub const WIN_KV_BYTES: usize = 528;
+/// `DeepInfer` `V41_FP4_FORMAT` compressed main KV byte width per token (`512` FP4 E2M1 + `32` E4M3FN scales).
+pub const COMP_KV_BYTES: usize = 288;
+/// `DeepInfer` `FP4_INDEX_KV_FORMAT` indexer K byte width per token (`128` FP4 E2M1 + `4` UE8M0 scales).
+pub const INDEX_K_BYTES: usize = 68;
+
 /// Raw CUDA/SM103 FFI surfase used by the safe wrappers below.
 ///
 /// Every pointer here is a device (HBM or ATS-coherent Grace UVA) address handed to a kernel in
@@ -143,6 +150,10 @@ pub mod ffi {
         pub fn ds_cuda_malloc_uva_pinned(ptr: *mut *mut c_void, bytes: usize) -> i32;
         /// Releases an ATS-coherent Grace allocation obtained from `ds_cuda_malloc_uva_pinned`.
         pub fn ds_cuda_free_uva_pinned(ptr: *mut c_void) -> i32;
+        /// Registers an OS-allocated page-aligned Grace NUMA Node 0 mapping for DMA + GPU UVA access.
+        pub fn ds_cuda_host_register_mapped(ptr: *mut c_void, bytes: usize) -> i32;
+        /// Unregisters a mapping registered with `ds_cuda_host_register_mapped`.
+        pub fn ds_cuda_host_unregister(ptr: *mut c_void) -> i32;
         /// Queues a host-to-device copy on `stream` (asynchronous when the source is not cached-pinned).
         pub fn ds_cuda_memcpy_h2d(
             dst: *mut c_void,
@@ -453,6 +464,51 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// `DeepInfer` `V41_FORMAT` MXFP8 (`528` B/tok) KV norm + `RoPE` writer into current buffer and optional slot 0.
+        pub fn ds_kv_norm_rope_write_strided_mxfp8(
+            src_kv: *const u16,
+            in_stride: i32,
+            kv_norm_w: *const u16,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            dst_kv_cur: *mut u8,
+            window_kv_slot0: *mut u8,
+            n_tokens: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// `DeepInfer` `V41_FP4_FORMAT` (`288` B/tok) KV norm + `RoPE` writer (used by `DSpark` `self_kv`).
+        pub fn ds_kv_norm_rope_write_strided_fp4(
+            src_kv: *const u16,
+            in_stride: i32,
+            kv_norm_w: *const u16,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            dst_kv_cur: *mut u8,
+            n_tokens: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// `DeepInfer` `V41_FORMAT` MXFP8 (`528` B/tok) KV norm + `RoPE` scatter into per-sequence window rings.
+        pub fn ds_kv_norm_rope_scatter_strided_mxfp8(
+            src_kv: *const u16,
+            in_stride: i32,
+            kv_norm_w: *const u16,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            window_kv_layer: *mut u8,
+            window_size: i32,
+            n_tokens: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
         /// Compresses the KV pair by `compress_ratio`, pool-norms it and emits the BF16 compressed MLA latent.
         pub fn ds_compressor_pool_norm_bf16(
             comp_kv_f32: *const f32,
@@ -488,6 +544,25 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// `DeepInfer` FP4 KV appender: writes `index_k` as per-32 MXFP4 (`68` B/tok) and `compress_kv` as per-16 FP4-E4M3 (`288` B/tok).
+        pub fn ds_indexer_append_k_and_rope_latent_fp4(
+            idx_k_raw_f32: *const f32,
+            idx_k_norm_w: *const u16,
+            comp_latent: *const u16,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            index_k_cache: *mut u8,
+            compress_kv_cache: *mut u8,
+            max_comp_len: i32,
+            n_tokens: i32,
+            compress_ratio: i32,
+            head_dim: i32,
+            index_head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
         /// Fills the per-token top-k index list with the sliding-window positions only.
         pub fn ds_build_window_topk_idxs(
             pos_ids: *const i32,
@@ -503,6 +578,16 @@ pub mod ffi {
             n_tokens: i32,
             window_size: i32,
             ring_cap: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Masks sliding-window slots `< min_win_pos` to `-1` for SWA bounded replay.
+        pub fn ds_mask_window_topk_before_pos(
+            pos_ids: *const i32,
+            topk_idxs: *mut i32,
+            n_tokens: i32,
+            row_stride: i32,
+            window_size: i32,
+            min_win_pos: i32,
             stream: DsStream,
         ) -> i32;
         /// Scores the index keys against the query over the ring and selects the `index_topk` compressed latents.
@@ -557,6 +642,58 @@ pub mod ffi {
             q_idx_bf16: *const u16,
             w_idx_f32: *const f32,
             index_k_cache: *const u16,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            score_scratch: *mut f32,
+            cand_block_scores: *mut f32,
+            cand_blocks: *mut i32,
+            topk_idxs: *mut i32,
+            n_tokens: i32,
+            window_size: i32,
+            ring_cap: i32,
+            index_topk: i32,
+            compress_ratio: i32,
+            max_comp_len: i32,
+            max_cand_blocks: i32,
+            cand_topk_blocks: i32,
+            cand_block_size: i32,
+            cand_mode: i32,
+            index_n_heads: i32,
+            index_head_dim: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Two-level strided Lightning Indexer scoring over `DeepInfer` per-32 MXFP4 `index_k` (`68` B/tok).
+        pub fn ds_indexer_score_topk_candidates_ring_strided_fp4(
+            q_idx_bf16: *const u16,
+            w_idx_f32: *const f32,
+            index_k_cache: *const u8,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            score_scratch: *mut f32,
+            cand_block_scores: *mut f32,
+            cand_blocks: *mut i32,
+            topk_idxs: *mut i32,
+            n_tokens: i32,
+            window_size: i32,
+            ring_cap: i32,
+            index_topk: i32,
+            compress_ratio: i32,
+            max_comp_len: i32,
+            score_stride: i32,
+            max_cand_blocks: i32,
+            cand_block_stride: i32,
+            cand_topk_blocks: i32,
+            cand_block_size: i32,
+            cand_mode: i32,
+            index_n_heads: i32,
+            index_head_dim: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Two-level contiguous Lightning Indexer scoring over `DeepInfer` per-32 MXFP4 `index_k` (`68` B/tok).
+        pub fn ds_indexer_score_topk_candidates_ring_fp4(
+            q_idx_bf16: *const u16,
+            w_idx_f32: *const f32,
+            index_k_cache: *const u8,
             pos_ids: *const i32,
             seq_slots: *const i32,
             score_scratch: *mut f32,
@@ -775,6 +912,87 @@ pub mod ffi {
             max_comp_len: i32,
             topk: i32,
             softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Single-source Sparse MLA attention reading `DeepInfer` MXFP8 (`528` B/tok) KV into prequant MXFP8 output.
+        pub fn ds_sparse_mla_attn_rope_qkv_mxfp8(
+            q_bf16: *const u16,
+            kv_mxfp8: *const u8,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            o_groups: i32,
+            topk: i32,
+            softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Dual-source Sparse MLA attention reading `DeepInfer` MXFP8 window (`528` B/tok) + FP4-E4M3 main (`288` B/tok) KV into BF16 output.
+        pub fn ds_sparse_mla_attn_rope_dual_qkv_bf16(
+            q_bf16: *const u16,
+            win_kv_base: *const u8,
+            comp_kv_base: *const u8,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            o_bf16: *mut u16,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Dual-source Sparse MLA attention reading `DeepInfer` MXFP8 window (`528` B/tok) + FP4-E4M3 main (`288` B/tok) KV into prequant MXFP8 output.
+        pub fn ds_sparse_mla_attn_rope_dual_qkv_mxfp8(
+            q_bf16: *const u16,
+            win_kv_base: *const u8,
+            comp_kv_base: *const u8,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            o_groups: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Bounded-replay variant of `ds_sparse_mla_attn_rope_dual_qkv_mxfp8` clamping SWA attention to `>= min_win_pos`.
+        pub fn ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8(
+            q_bf16: *const u16,
+            win_kv_base: *const u8,
+            comp_kv_base: *const u8,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            o_groups: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            min_win_pos: i32,
             stream: DsStream,
         ) -> i32;
         /// cuBLASLt group output-LoRA A projection over prequantized MXFP8 weights (no per-step requant).
@@ -1060,6 +1278,26 @@ pub mod ffi {
             head_dim: i32,
             stream: DsStream,
         ) -> i32;
+        /// `DeepInfer` MXFP8 (`528` B/tok) version of `ds_prefill_window_kv_prepare_bf16`.
+        pub fn ds_prefill_window_kv_prepare_mxfp8(
+            src_ring_slot: *const u8,
+            dst_prefill_ring: *mut u8,
+            start_pos: i32,
+            copy_prev: i32,
+            src_ring_cap: i32,
+            dst_ring_cap: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// `DeepInfer` MXFP8 (`528` B/tok) version of `ds_prefill_window_kv_commit_bf16`.
+        pub fn ds_prefill_window_kv_commit_mxfp8(
+            src_prefill_ring: *const u8,
+            dst_ring_slot: *mut u8,
+            start_pos: i32,
+            n_tokens: i32,
+            src_ring_cap: i32,
+            dst_ring_cap: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Adss an FP32 partial into a BF16 destination in place (BF16 rounding happens once, at the end of the reduce).
         pub fn ds_add_f32_to_bf16_inplace(
             dst_bf16: *mut u16,
@@ -1295,6 +1533,58 @@ pub mod ffi {
         pub fn ds_dspark_stash_draft_meta(
             dst_base: i32,
             k_drafts: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// `DSpark` Confidence Head (`mtp.2.confidence_head.proj.weight`, `[hidden + markov_rank]` BF16):
+        /// computes per-draft-token acceptance probabilities `sigmoid(dot / temp)`.
+        pub fn ds_dspark_confidence_hc_f32(
+            x_hc: *const u16,
+            pre_mix: *const f32,
+            markov_embed: *const u16,
+            prev_tok_ids: *const u32,
+            conf_weight: *const u16,
+            out_conf: *mut f32,
+            k_steps: i32,
+            hidden: i32,
+            hc_mult: i32,
+            markov_rank: i32,
+            vocab: i32,
+            temperature: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Pack native BF16 `lm_head` weights into certified-exact SM103 E2M1 coarse planes +
+        /// FP16 per-32-group scales + exact Cauchy-Schwarz residual L2 norms.
+        pub fn ds_progressive_lm_head_pack_bf16(
+            w_bf16: *const u16,
+            w_q4: *mut u8,
+            w_scale: *mut u16,
+            w_row_rad: *mut f32,
+            vocab: i32,
+            hidden: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Certified-exact progressive E2M1 coarse + exact BF16 refine LM head selection
+        /// (`temperature <= 1e-4` -> bit-exact greedy argmax; `temperature > 1e-4` -> exact Gumbel-max).
+        pub fn ds_progressive_lm_head_select_bf16(
+            x_bf16: *const u16,
+            w_bf16: *const u16,
+            w_q4: *const u8,
+            w_scale: *const u16,
+            w_row_rad: *const f32,
+            ws_x_norm: *mut f32,
+            ws_x_scale: *mut f32,
+            ws_floor_key: *mut u32,
+            ws_ub: *mut f32,
+            ws_cand_ids: *mut u32,
+            ws_cand_count: *mut u32,
+            out_tokens: *mut u32,
+            out_logits: *mut f32,
+            m: i32,
+            vocab: i32,
+            hidden: i32,
+            max_cands: i32,
+            temperature: f32,
+            rng_seed: u64,
             stream: DsStream,
         ) -> i32;
         /// Rejection sample that reuses the stashed draft metadata instead of re-reading the draft logits.
@@ -2062,11 +2352,104 @@ impl<T: Copy> Drop for DeviceBuf<T> {
     }
 }
 
-/// RAII buffer in Grace `LPDDR5x` coherent NVLink-C2C UVA pinned memory (`cudaHostAllocMapped`).
+/// Snapshot of Linux NUMA node memory counters from `/sys/devices/system/node/node{N}/meminfo`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NumaNodeMemInfo {
+    /// Total memory on this NUMA node in bytes.
+    pub mem_total_bytes: u64,
+    /// Free memory on this NUMA node in bytes.
+    pub mem_free_bytes: u64,
+    /// File-backed page cache (`FilePages`, includes `Shmem`) on this NUMA node in bytes.
+    pub file_pages_bytes: u64,
+    /// Anonymous CPU heap/stack pages (`AnonPages`) on this NUMA node in bytes.
+    pub anon_pages_bytes: u64,
+    /// Shared memory / tmpfs / deleted `/dev/zero` pages (`Shmem`) on this NUMA node in bytes.
+    pub shmem_bytes: u64,
+    /// Mapped file/shmem pages (`Mapped`) on this NUMA node in bytes.
+    pub mapped_bytes: u64,
+}
+
+impl NumaNodeMemInfo {
+    /// Total non-CUDA Linux CPU pages (`FilePages + AnonPages`) resident on this NUMA node.
+    #[must_use]
+    pub const fn cpu_spill_bytes(&self) -> u64 {
+        self.file_pages_bytes.saturating_add(self.anon_pages_bytes)
+    }
+}
+
+/// Reads `/sys/devices/system/node/node{node}/meminfo` in `<0.1 ms` (best-effort; returns `None` if unavailable).
+#[must_use]
+pub fn read_numa_node_meminfo(node: u32) -> Option<NumaNodeMemInfo> {
+    let text = std::fs::read_to_string(format!("/sys/devices/system/node/node{node}/meminfo")).ok()?;
+    let mut info = NumaNodeMemInfo::default();
+    let mut saw_total = false;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let _node_word = parts.next()?;
+        let _node_num = parts.next()?;
+        let key = parts.next()?;
+        let val_kb: u64 = parts.next()?.parse().ok()?;
+        let bytes = val_kb.saturating_mul(1024);
+        match key {
+            "MemTotal:" => {
+                info.mem_total_bytes = bytes;
+                saw_total = true;
+            }
+            "MemFree:" => info.mem_free_bytes = bytes,
+            "FilePages:" => info.file_pages_bytes = bytes,
+            "AnonPages:" => info.anon_pages_bytes = bytes,
+            "Shmem:" => info.shmem_bytes = bytes,
+            "Mapped:" => info.mapped_bytes = bytes,
+            _ => {}
+        }
+    }
+    saw_total.then_some(info)
+}
+
+/// Binds this thread (and all future child threads) default Linux CPU allocations (`mmap`,
+/// safetensors page-cache reads, Rust heap) strictly to Grace NUMA Node 0 (`MPOL_BIND`).
+///
+/// On GB300, `HBM3e` is Linux NUMA Node 1: without `MPOL_BIND(Node 0)`, reading 475 GiB of
+/// safetensors shards when Node 0 is full of old file cache causes Linux to spill ~10+ GiB of
+/// CPU file cache, `Shmem`, and Rust heap onto `HBM3e` — stealing headroom from `cudaMalloc`,
+/// DSpark-5 HBM experts, and `M=8192` prefill scratch. `cudaMalloc` device allocations are
+/// unaffected and continue allocating directly on GB300 `HBM3e`.
+///
+/// # Errors
+///
+/// Fails when the kernel rejects `set_mempolicy(MPOL_BIND, node0)`.
+pub fn bind_cpu_allocations_to_grace_node0() -> Result<()> {
+    const MPOL_BIND: libc::c_int = 2;
+    let nodemask: libc::c_ulong = c_ulong_of(1u64);
+    // SAFETY: `nodemask` is a live stack word and `SYS_set_mempolicy` only updates this thread's
+    // default NUMA allocation policy for future CPU page faults.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_set_mempolicy,
+            MPOL_BIND,
+            &raw const nodemask,
+            c_ulong_of(64u64),
+        )
+    };
+    if ret != 0 {
+        bail!(
+            "set_mempolicy(MPOL_BIND, node0) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+/// RAII buffer in Grace `LPDDR5x` coherent NVLink-C2C UVA pinned memory.
 /// Directly accessible from both Grace Neoverse-V2 CPU cores AND GB300 SM103 GPU kernels!
+///
+/// Allocations `>= 1` OS page (`64 KiB` on Grace) are backed by `mmap`, `mbind(MPOL_BIND, Node 0)`,
+/// and `cudaHostRegisterMapped` so Linux never spills cold-expert slabs or staging buffers onto
+/// GB300 `HBM3e` (NUMA Node 1) under Node 0 file-cache pressure.
 pub struct UvaPinnedBuf<T: Copy> {
     ptr: *mut T,
     len: usize,
+    mmap_bytes: usize,
 }
 
 // SAFETY: the buffer owns its pinned Grace allocation until `Drop`, and `T: Send` makes the
@@ -2086,26 +2469,80 @@ impl<T: Copy> std::fmt::Debug for UvaPinnedBuf<T> {
 }
 
 impl<T: Copy> UvaPinnedBuf<T> {
-    /// Allocates `len` elements of ATS-coherent Grace memory (uninitialised bytes).
+    /// Allocates `len` elements of ATS-coherent Grace memory (strictly on Grace NUMA Node 0 for `>= 1` OS page).
     ///
     /// # Errors
     ///
     /// Fails when the element count overflows the byte size, or when CUDA cannot pin the page range.
     pub fn alloc(len: usize) -> Result<Self> {
+        const MPOL_BIND: libc::c_int = 2;
         let bytes = len
             .checked_mul(std::mem::size_of::<T>())
             .ok_or_else(|| anyhow::anyhow!("UvaPinnedBuf size overflow"))?;
-        let mut raw: *mut c_void = std::ptr::null_mut();
-        if bytes > 0 {
-            check_cuda(
-                // SAFETY: `raw` is a stack local the driver only writes on success.
-                unsafe { ffi::ds_cuda_malloc_uva_pinned(&raw mut raw, bytes) },
-                "cudaHostAllocMapped",
-            )?;
+        if bytes == 0 {
+            return Ok(Self {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+                mmap_bytes: 0,
+            });
         }
+        // SAFETY: `sysconf` reads this process' OS page size without touching user memory.
+        let page_sz = os_bytes(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096));
+        if bytes >= page_sz {
+            let aligned_bytes = bytes
+                .checked_add(page_sz - 1)
+                .map(|v| (v / page_sz) * page_sz)
+                .ok_or_else(|| anyhow::anyhow!("UvaPinnedBuf aligned size overflow"))?;
+            // SAFETY: fresh private anonymous mapping of `aligned_bytes` owned solely by this struct.
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    aligned_bytes,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw != libc::MAP_FAILED {
+                let nodemask: libc::c_ulong = c_ulong_of(1u64);
+                // SAFETY: `raw` is page-aligned and owned for `aligned_bytes`; bind strictly to Grace Node 0.
+                let _ = unsafe {
+                    libc::syscall(
+                        libc::SYS_mbind,
+                        raw,
+                        aligned_bytes,
+                        MPOL_BIND,
+                        &raw const nodemask,
+                        c_ulong_of(64u64),
+                        0u32,
+                    )
+                };
+                // SAFETY: `raw` is a valid host mapping of `aligned_bytes`; register for DMA + GPU UVA.
+                let rc = unsafe { ffi::ds_cuda_host_register_mapped(raw, aligned_bytes) };
+                if rc == 0 {
+                    return Ok(Self {
+                        ptr: raw.cast::<T>(),
+                        len,
+                        mmap_bytes: aligned_bytes,
+                    });
+                }
+                // SAFETY: `cudaHostRegisterMapped` failed; release the unused mapping before falling back.
+                unsafe {
+                    let _ = libc::munmap(raw, aligned_bytes);
+                }
+            }
+        }
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        check_cuda(
+            // SAFETY: `raw` is a stack local the driver only writes on success.
+            unsafe { ffi::ds_cuda_malloc_uva_pinned(&raw mut raw, bytes) },
+            "cudaHostAllocMapped",
+        )?;
         Ok(Self {
             ptr: raw.cast::<T>(),
             len,
+            mmap_bytes: 0,
         })
     }
 
@@ -2172,10 +2609,21 @@ impl<T: Copy> UvaPinnedBuf<T> {
 impl<T: Copy> Drop for UvaPinnedBuf<T> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            // SAFETY: `Drop` runs exactly once and this buffer still owns the pinned range, so no
-            // kernel and no Grace consumer can still reference the pages released here.
-            unsafe {
-                let _ = ffi::ds_cuda_free_uva_pinned(self.ptr.cast());
+            if self.mmap_bytes > 0 {
+                // SAFETY: `Drop` runs once; unregister the host mapping from CUDA then unmap the exact length.
+                unsafe {
+                    let _ = ffi::ds_cuda_host_unregister(self.ptr.cast());
+                }
+                // SAFETY: `self.ptr` was returned by `mmap(self.mmap_bytes)` and is no longer registered.
+                unsafe {
+                    let _ = libc::munmap(self.ptr.cast(), self.mmap_bytes);
+                }
+            } else {
+                // SAFETY: `Drop` runs exactly once and this buffer still owns the pinned range, so no
+                // kernel and no Grace consumer can still reference the pages released here.
+                unsafe {
+                    let _ = ffi::ds_cuda_free_uva_pinned(self.ptr.cast());
+                }
             }
         }
     }
@@ -2307,6 +2755,52 @@ impl<T: Copy> UvaAtsBuf<T> {
             );
         }
         Ok(bind_len)
+    }
+
+    /// Restores default NUMA placement (`MPOL_DEFAULT`) on `[elem_offset .. elem_offset + elem_count)`
+    /// so ATS GPU first-touch can place the hot prefix (`0..8192` tokens) in `HBM3e` even when the
+    /// process default policy is `MPOL_BIND(Node 0)`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the kernel refuses the NUMA policy reset on the page-aligned sub-range.
+    pub fn allow_gpu_first_touch_range(&self, elem_offset: usize, elem_count: usize) -> Result<usize> {
+        const MPOL_DEFAULT: libc::c_int = 0;
+        if self.ptr.is_null() || elem_count == 0 || elem_offset >= self.len {
+            return Ok(0);
+        }
+        let clamped_count = elem_count.min(self.len - elem_offset);
+        let elem_sz = std::mem::size_of::<T>();
+        // SAFETY: `sysconf` only reads this process' page size through a plain syscall.
+        let page_sz = os_bytes(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096));
+        let base_addr = dev_addr(self.ptr);
+        let raw_start = base_addr + elem_offset * elem_sz;
+        let raw_end = base_addr + (elem_offset + clamped_count) * elem_sz;
+        let aligned_start = (raw_start / page_sz) * page_sz;
+        let aligned_end = (raw_end / page_sz) * page_sz;
+        if aligned_end <= aligned_start {
+            return Ok(0);
+        }
+        let span_len = aligned_end - aligned_start;
+        // SAFETY: page-aligned range inside the live mapping owned by `self`.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_mbind,
+                page_addr(aligned_start),
+                span_len,
+                MPOL_DEFAULT,
+                std::ptr::null::<libc::c_ulong>(),
+                c_ulong_of(0u64),
+                0u32,
+            )
+        };
+        if ret != 0 {
+            bail!(
+                "UvaAtsBuf::allow_gpu_first_touch_range mbind({span_len} B) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(span_len)
     }
 
     /// Borrows the read-only UVA pointer handed to kernels and to the Grace cores.
@@ -4956,5 +5450,1416 @@ mod tests {
         }
         drop(hbm_keep);
         drop(uva_keep);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end differential parity check for all three DeepInfer quantized KV formats (SWA MXFP8, Main FP4-E4M3, Indexer MXFP4)"
+    )]
+    fn gb300_deepinfer_qkv_fp4_mxfp8_differential() {
+        let dev = Gb300Device::init().expect("init GB300 SM103");
+        let stream = dev.create_stream().expect("stream");
+        let mut rng = SplitMix64(0x41F1_A540_D3E9_1F04);
+
+        let head_dim = 512usize;
+        let idx_dim = 128usize;
+        let rope_dim = 64usize;
+        let n_heads = 64usize;
+        let n_idx_heads = 32usize;
+        let window_size = 64usize;
+        let max_comp_len = 640usize; // > index_topk (512) to test full Lightning Indexer scoring!
+        let cos_sin_host = precompute_yarn_cos_sin(rope_dim, 1024, 0, 10000.0, 1.0, 32.0, 1.0);
+        let cos_sin_dev = DeviceBuf::from_slice(&cos_sin_host, &stream).expect("cos_sin");
+
+        // 1. SWA Window KV MXFP8 (528 B/tok) writer + prepare/commit ring copy vs BF16 reference.
+        let n_win_toks = 40usize;
+        let src_kv_host: Vec<u16> = (0..n_win_toks * head_dim)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 2.0)).to_bits())
+            .collect();
+        let kv_norm_w: Vec<u16> = (0..head_dim)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.4 + 1.0)).to_bits())
+            .collect();
+        let win_pos: Vec<i32> = (0..n_win_toks).map(d32).collect();
+        let win_slots = vec![0i32; n_win_toks];
+        let src_kv_dev = DeviceBuf::from_slice(&src_kv_host, &stream).expect("src_kv");
+        let kv_nw_dev = DeviceBuf::from_slice(&kv_norm_w, &stream).expect("kv_nw");
+        let win_pos_dev = DeviceBuf::from_slice(&win_pos, &stream).expect("win_pos");
+        let win_slots_dev = DeviceBuf::from_slice(&win_slots, &stream).expect("win_slots");
+
+        let mut win_bf16_dev = DeviceBuf::<u16>::alloc(window_size * head_dim).expect("win_bf16");
+        win_bf16_dev.zero_async(&stream).expect("zero win_bf16");
+        let mut win_qkv_dev = DeviceBuf::<u8>::alloc(window_size * WIN_KV_BYTES).expect("win_qkv");
+        win_qkv_dev.zero_async(&stream).expect("zero win_qkv");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                    src_kv_dev.as_ptr(),
+                    d32(head_dim),
+                    kv_nw_dev.as_ptr(),
+                    cos_sin_dev.as_ptr(),
+                    win_pos_dev.as_ptr(),
+                    win_slots_dev.as_ptr(),
+                    win_bf16_dev.as_mut_ptr(),
+                    d32(window_size),
+                    d32(n_win_toks),
+                    d32(head_dim),
+                    d32(rope_dim),
+                    1e-20,
+                    stream.raw(),
+                )
+            },
+            "win_bf16_scatter",
+        )
+        .expect("win_bf16_scatter");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
+                    src_kv_dev.as_ptr(),
+                    d32(head_dim),
+                    kv_nw_dev.as_ptr(),
+                    cos_sin_dev.as_ptr(),
+                    win_pos_dev.as_ptr(),
+                    win_slots_dev.as_ptr(),
+                    win_qkv_dev.as_mut_ptr(),
+                    d32(window_size),
+                    d32(n_win_toks),
+                    d32(head_dim),
+                    d32(rope_dim),
+                    1e-20,
+                    stream.raw(),
+                )
+            },
+            "win_mxfp8_scatter",
+        )
+        .expect("win_mxfp8_scatter");
+
+        // Verify prepare/commit round-trip on MXFP8 ring (528 B/tok).
+        let mut pref_ring_dev = DeviceBuf::<u8>::alloc(128 * WIN_KV_BYTES).expect("pref_ring");
+        pref_ring_dev.zero_async(&stream).expect("zero pref_ring");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_prefill_window_kv_prepare_mxfp8(
+                    win_qkv_dev.as_ptr(),
+                    pref_ring_dev.as_mut_ptr(),
+                    d32(n_win_toks),
+                    d32(n_win_toks),
+                    d32(window_size),
+                    128,
+                    stream.raw(),
+                )
+            },
+            "prepare_mxfp8",
+        )
+        .expect("prepare_mxfp8");
+        let mut win_qkv_rt_dev = DeviceBuf::<u8>::alloc(window_size * WIN_KV_BYTES).expect("win_rt");
+        win_qkv_rt_dev.zero_async(&stream).expect("zero win_rt");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_prefill_window_kv_commit_mxfp8(
+                    pref_ring_dev.as_ptr(),
+                    win_qkv_rt_dev.as_mut_ptr(),
+                    0,
+                    d32(n_win_toks),
+                    128,
+                    d32(window_size),
+                    stream.raw(),
+                )
+            },
+            "commit_mxfp8",
+        )
+        .expect("commit_mxfp8");
+
+        let mut win_bf16_host = vec![0u16; window_size * head_dim];
+        let mut win_qkv_host = vec![0u8; window_size * WIN_KV_BYTES];
+        let mut win_qkv_rt_host = vec![0u8; window_size * WIN_KV_BYTES];
+        win_bf16_dev.copy_to_host(&mut win_bf16_host, &stream).expect("d2h win_bf16");
+        win_qkv_dev.copy_to_host(&mut win_qkv_host, &stream).expect("d2h win_qkv");
+        win_qkv_rt_dev.copy_to_host(&mut win_qkv_rt_host, &stream).expect("d2h win_rt");
+        stream.sync().expect("sync win");
+        assert_eq!(
+            &win_qkv_host[..n_win_toks * WIN_KV_BYTES],
+            &win_qkv_rt_host[..n_win_toks * WIN_KV_BYTES],
+            "MXFP8 prepare/commit ring copy mismatch"
+        );
+        // Check dequantized MXFP8 window KV closely matches BF16 window KV (cosine > 0.998).
+        let mut dot_win = 0.0f64;
+        let mut norm_win_q = 0.0f64;
+        let mut norm_win_ref = 0.0f64;
+        for t in 0..n_win_toks {
+            let row = &win_qkv_host[t * WIN_KV_BYTES..(t + 1) * WIN_KV_BYTES];
+            for d in 0..head_dim {
+                let b_val = f64::from(bf16::from_bits(win_bf16_host[t * head_dim + d]).to_f32());
+                let q_val = decode_e4m3fn(row[d]) * ue8m0_scale(row[512 + (d / 32)]);
+                dot_win += b_val * q_val;
+                norm_win_q += q_val * q_val;
+                norm_win_ref += b_val * b_val;
+            }
+        }
+        let cos_win = dot_win / (norm_win_q.sqrt() * norm_win_ref.sqrt());
+        assert!(cos_win > 0.998, "SWA MXFP8 cosine vs BF16 too low: {cos_win:.6}");
+
+        // 2. Compressed Main KV (FP4-E4M3, 288 B/tok) + Indexer K (MXFP4, 68 B/tok) append & scoring.
+        let n_comp = 580usize; // > 512 so full Lightning Indexer scoring triggers!
+        let idx_k_raw: Vec<f32> = (0..n_comp * idx_dim)
+            .map(|_| nar32(rng.next_f64_signed() * 1.5))
+            .collect();
+        let idx_k_nw: Vec<u16> = (0..idx_dim)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.3 + 1.0)).to_bits())
+            .collect();
+        let comp_latent_host: Vec<u16> = (0..n_comp * head_dim)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 1.5)).to_bits())
+            .collect();
+        let comp_pos: Vec<i32> = (0..n_comp).map(d32).collect();
+        let comp_slots = vec![0i32; n_comp];
+
+        let idx_k_raw_dev = DeviceBuf::from_slice(&idx_k_raw, &stream).expect("idx_k_raw");
+        let idx_k_nw_dev = DeviceBuf::from_slice(&idx_k_nw, &stream).expect("idx_k_nw");
+        let comp_lat_dev = DeviceBuf::from_slice(&comp_latent_host, &stream).expect("comp_lat");
+        let comp_pos_dev = DeviceBuf::from_slice(&comp_pos, &stream).expect("comp_pos");
+        let comp_slots_dev = DeviceBuf::from_slice(&comp_slots, &stream).expect("comp_slots");
+
+        let mut idx_bf16_dev = DeviceBuf::<u16>::alloc(max_comp_len * idx_dim).expect("idx_bf16");
+        let mut comp_bf16_dev = DeviceBuf::<u16>::alloc(max_comp_len * head_dim).expect("comp_bf16");
+        let mut idx_fp4_dev = DeviceBuf::<u8>::alloc(max_comp_len * INDEX_K_BYTES).expect("idx_fp4");
+        let mut comp_fp4_dev = DeviceBuf::<u8>::alloc(max_comp_len * COMP_KV_BYTES).expect("comp_fp4");
+        idx_bf16_dev.zero_async(&stream).expect("zero");
+        comp_bf16_dev.zero_async(&stream).expect("zero");
+        idx_fp4_dev.zero_async(&stream).expect("zero");
+        comp_fp4_dev.zero_async(&stream).expect("zero");
+
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_indexer_append_k_and_rope_latent_bf16(
+                    idx_k_raw_dev.as_ptr(),
+                    idx_k_nw_dev.as_ptr(),
+                    comp_lat_dev.as_ptr(),
+                    cos_sin_dev.as_ptr(),
+                    comp_pos_dev.as_ptr(),
+                    comp_slots_dev.as_ptr(),
+                    idx_bf16_dev.as_mut_ptr(),
+                    comp_bf16_dev.as_mut_ptr(),
+                    d32(max_comp_len),
+                    d32(n_comp),
+                    1,
+                    d32(head_dim),
+                    d32(idx_dim),
+                    d32(rope_dim),
+                    1e-20,
+                    stream.raw(),
+                )
+            },
+            "append_bf16",
+        )
+        .expect("append_bf16");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_indexer_append_k_and_rope_latent_fp4(
+                    idx_k_raw_dev.as_ptr(),
+                    idx_k_nw_dev.as_ptr(),
+                    comp_lat_dev.as_ptr(),
+                    cos_sin_dev.as_ptr(),
+                    comp_pos_dev.as_ptr(),
+                    comp_slots_dev.as_ptr(),
+                    idx_fp4_dev.as_mut_ptr(),
+                    comp_fp4_dev.as_mut_ptr(),
+                    d32(max_comp_len),
+                    d32(n_comp),
+                    1,
+                    d32(head_dim),
+                    d32(idx_dim),
+                    d32(rope_dim),
+                    1e-20,
+                    stream.raw(),
+                )
+            },
+            "append_fp4",
+        )
+        .expect("append_fp4");
+
+        // Verify dequantized FP4 compress_kv & MXFP4 index_k fidelity vs BF16 (cosine > 0.96).
+        let mut comp_bf16_host = vec![0u16; max_comp_len * head_dim];
+        let mut comp_fp4_host = vec![0u8; max_comp_len * COMP_KV_BYTES];
+        let mut idx_bf16_host = vec![0u16; max_comp_len * idx_dim];
+        let mut idx_fp4_host = vec![0u8; max_comp_len * INDEX_K_BYTES];
+        comp_bf16_dev.copy_to_host(&mut comp_bf16_host, &stream).expect("d2h");
+        comp_fp4_dev.copy_to_host(&mut comp_fp4_host, &stream).expect("d2h");
+        idx_bf16_dev.copy_to_host(&mut idx_bf16_host, &stream).expect("d2h");
+        idx_fp4_dev.copy_to_host(&mut idx_fp4_host, &stream).expect("d2h");
+        stream.sync().expect("sync append");
+
+        let (mut dot_comp, mut norm_comp_q, mut norm_comp_ref) = (0.0f64, 0.0f64, 0.0f64);
+        for t in 0..32 {
+            let row = &comp_fp4_host[t * COMP_KV_BYTES..(t + 1) * COMP_KV_BYTES];
+            for d in 0..head_dim {
+                let b_val = f64::from(bf16::from_bits(comp_bf16_host[t * head_dim + d]).to_f32());
+                let packed = row[d / 2];
+                let nib = if (d & 1) == 0 { packed & 0x0F } else { packed >> 4 };
+                let q_val = decode_e2m1(nib) * decode_e4m3fn(row[256 + (d / 16)]);
+                dot_comp += b_val * q_val;
+                norm_comp_q += q_val * q_val;
+                norm_comp_ref += b_val * b_val;
+            }
+        }
+        let cos_comp = dot_comp / (norm_comp_q.sqrt() * norm_comp_ref.sqrt());
+        assert!(cos_comp > 0.96, "Main KV FP4-E4M3 cosine vs BF16 too low: {cos_comp:.6}");
+
+        let (mut dot_idx, mut norm_idx_q, mut norm_idx_ref) = (0.0f64, 0.0f64, 0.0f64);
+        for t in 0..32 {
+            let row = &idx_fp4_host[t * INDEX_K_BYTES..(t + 1) * INDEX_K_BYTES];
+            for d in 0..idx_dim {
+                let b_val = f64::from(bf16::from_bits(idx_bf16_host[t * idx_dim + d]).to_f32());
+                let packed = row[d / 2];
+                let nib = if (d & 1) == 0 { packed & 0x0F } else { packed >> 4 };
+                let q_val = decode_e2m1(nib) * ue8m0_scale(row[64 + (d / 32)]);
+                dot_idx += b_val * q_val;
+                norm_idx_q += q_val * q_val;
+                norm_idx_ref += b_val * b_val;
+            }
+        }
+        let cos_idx = dot_idx / (norm_idx_q.sqrt() * norm_idx_ref.sqrt());
+        assert!(cos_idx > 0.94, "Indexer K MXFP4 cosine vs BF16 too low: {cos_idx:.6}");
+
+        // 3. Test Lightning Indexer scoring over MXFP4 index_k across M=1 (tc_32x128), M=4 (qtiled),
+        //    and M=32 (tc5_shared_m128n256) against exact FP64 reference on dequantized MXFP4 keys!
+        for &m_idx in &[1usize, 4, 32] {
+            let q_idx_host: Vec<u16> = (0..m_idx * n_idx_heads * idx_dim)
+                .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.5)).to_bits())
+                .collect();
+            let w_idx_host: Vec<f32> = (0..m_idx * n_idx_heads)
+                .map(|_| nar32(rng.next_f64_signed().abs() * 0.5 + 0.1))
+                .collect();
+            let q_pos: Vec<i32> = (0..m_idx).map(|t| d32(n_comp - 1 - (t % 8))).collect();
+            let q_slots = vec![0i32; m_idx];
+
+            let q_idx_dev = DeviceBuf::from_slice(&q_idx_host, &stream).expect("q_idx");
+            let w_idx_dev = DeviceBuf::from_slice(&w_idx_host, &stream).expect("w_idx");
+            let q_pos_dev = DeviceBuf::from_slice(&q_pos, &stream).expect("q_pos");
+            let q_slots_dev = DeviceBuf::from_slice(&q_slots, &stream).expect("q_slots");
+            let mut scores_dev = DeviceBuf::<f32>::alloc(m_idx * max_comp_len).expect("scores");
+            scores_dev.zero_async(&stream).expect("zero scores");
+            let mut topk_dev = DeviceBuf::<i32>::alloc(m_idx * (window_size + 512)).expect("topk");
+
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_indexer_score_topk_candidates_ring_fp4(
+                        q_idx_dev.as_ptr(),
+                        w_idx_dev.as_ptr(),
+                        idx_fp4_dev.as_ptr(),
+                        q_pos_dev.as_ptr(),
+                        q_slots_dev.as_ptr(),
+                        scores_dev.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        topk_dev.as_mut_ptr(),
+                        d32(m_idx),
+                        d32(window_size),
+                        d32(window_size),
+                        512,
+                        1,
+                        d32(max_comp_len),
+                        0,
+                        0,
+                        8,
+                        0,
+                        d32(n_idx_heads),
+                        d32(idx_dim),
+                        stream.raw(),
+                    )
+                },
+                "indexer_score_fp4",
+            )
+            .expect("indexer_score_fp4");
+
+            let mut gpu_scores = vec![0.0f32; m_idx * max_comp_len];
+            scores_dev.copy_to_host(&mut gpu_scores, &stream).expect("d2h scores");
+            stream.sync().expect("sync scores");
+
+            // Check token 0's first 32 compressed key scores against exact FP64 on dequantized MXFP4!
+            let scale = 1.0f64 / 64.0;
+            for key_t in 0..32 {
+                let row = &idx_fp4_host[key_t * INDEX_K_BYTES..(key_t + 1) * INDEX_K_BYTES];
+                let mut k_f64 = [0.0f64; 128];
+                for d in 0..idx_dim {
+                    let packed = row[d / 2];
+                    let nib = if (d & 1) == 0 { packed & 0x0F } else { packed >> 4 };
+                    k_f64[d] = decode_e2m1(nib) * ue8m0_scale(row[64 + (d / 32)]);
+                }
+                let mut expected_sc = 0.0f64;
+                for h in 0..n_idx_heads {
+                    let mut dot = 0.0f64;
+                    for d in 0..idx_dim {
+                        dot += f64::from(bf16::from_bits(q_idx_host[h * idx_dim + d]).to_f32()) * k_f64[d];
+                    }
+                    expected_sc += dot.max(0.0) * f64::from(w_idx_host[h]) * scale;
+                }
+                let got_sc = f64::from(gpu_scores[key_t]);
+                let err = (got_sc - expected_sc).abs();
+                assert!(
+                    err <= 2e-2 + 2e-2 * expected_sc.abs(),
+                    "indexer_fp4_m{m_idx} key {key_t}: got={got_sc:.5}, exp={expected_sc:.5}, err={err:.5}"
+                );
+            }
+        }
+
+        // 4. Test Dual-KV Sparse MLA Attention reading MXFP8 win_kv (528 B/tok) + FP4-E4M3 comp_kv (288 B/tok)
+        //    across split-KV (M=2), causal-window (M=35, comp=null), and fused prefill TC (M=35, dual),
+        //    verifying close parity against BF16 attention on the exact same unquantized KV!
+        let softmax_scale = 1.0f32 / (512.0f32).sqrt();
+        let sink_host: Vec<f32> = (0..n_heads)
+            .map(|h| if h % 4 == 0 { 0.25 } else { -2.0 })
+            .collect();
+        let sink_dev = DeviceBuf::from_slice(&sink_host, &stream).expect("sink");
+        for &(label, m, topk, use_comp) in &[
+            ("qkv_splitkv_dual", 2usize, 64usize, true),
+            ("qkv_causal_win", 35, 32, false),
+            ("qkv_fused_dual", 35, 64, true),
+        ] {
+            let q_host: Vec<u16> = (0..m * n_heads * head_dim)
+                .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.4)).to_bits())
+                .collect();
+            let seq_slots_host = vec![0i32; m];
+            let pos_ids_host: Vec<i32> = (0..m).map(|t| d32(t.min(n_win_toks - 1))).collect();
+            let mut idxs_host = vec![-1i32; m * topk];
+            for t in 0..m {
+                if use_comp {
+                    for j in 0..topk {
+                        if j % 11 == 0 {
+                            idxs_host[t * topk + j] = -1;
+                        } else if j % 2 == 0 {
+                            idxs_host[t * topk + j] = d32(j % n_win_toks);
+                        } else {
+                            idxs_host[t * topk + j] = d32(window_size + (j % 32));
+                        }
+                    }
+                } else {
+                    let p = uz(pos_ids_host[t]);
+                    let start = (p + 1).saturating_sub(topk);
+                    for (j, kp) in (start..=p).enumerate() {
+                        idxs_host[t * topk + j] = d32(kp % window_size);
+                    }
+                }
+            }
+            let q_dev = DeviceBuf::from_slice(&q_host, &stream).expect("q");
+            let slots_dev = DeviceBuf::from_slice(&seq_slots_host, &stream).expect("slots");
+            let pos_dev = DeviceBuf::from_slice(&pos_ids_host, &stream).expect("pos");
+            let idxs_dev = DeviceBuf::from_slice(&idxs_host, &stream).expect("idxs");
+            let mut o_bf16_dev = DeviceBuf::<u16>::alloc(m * n_heads * head_dim).expect("o_bf16");
+            let mut o_qkv_dev = DeviceBuf::<u16>::alloc(m * n_heads * head_dim).expect("o_qkv");
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_sparse_mla_attn_rope_dual_bf16(
+                        q_dev.as_ptr(),
+                        win_bf16_dev.as_ptr(),
+                        if use_comp { comp_bf16_dev.as_ptr() } else { std::ptr::null() },
+                        slots_dev.as_ptr(),
+                        sink_dev.as_ptr(),
+                        idxs_dev.as_ptr(),
+                        cos_sin_dev.as_ptr(),
+                        pos_dev.as_ptr(),
+                        o_bf16_dev.as_mut_ptr(),
+                        d32(m),
+                        d32(n_heads),
+                        d32(head_dim),
+                        d32(rope_dim),
+                        d32(window_size),
+                        d32(max_comp_len),
+                        d32(topk),
+                        softmax_scale,
+                        stream.raw(),
+                    )
+                },
+                label,
+            )
+            .expect("launch bf16 mla");
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_sparse_mla_attn_rope_dual_qkv_bf16(
+                        q_dev.as_ptr(),
+                        win_qkv_dev.as_ptr(),
+                        if use_comp { comp_fp4_dev.as_ptr() } else { std::ptr::null() },
+                        slots_dev.as_ptr(),
+                        sink_dev.as_ptr(),
+                        idxs_dev.as_ptr(),
+                        cos_sin_dev.as_ptr(),
+                        pos_dev.as_ptr(),
+                        o_qkv_dev.as_mut_ptr(),
+                        d32(m),
+                        d32(n_heads),
+                        d32(head_dim),
+                        d32(rope_dim),
+                        d32(window_size),
+                        d32(max_comp_len),
+                        d32(topk),
+                        softmax_scale,
+                        stream.raw(),
+                    )
+                },
+                label,
+            )
+            .expect("launch qkv mla");
+            let mut o_bf16 = vec![0u16; m * n_heads * head_dim];
+            let mut o_qkv = vec![0u16; m * n_heads * head_dim];
+            o_bf16_dev.copy_to_host(&mut o_bf16, &stream).expect("d2h");
+            o_qkv_dev.copy_to_host(&mut o_qkv, &stream).expect("d2h");
+            stream.sync().expect("sync mla");
+
+            let (mut dot_attn, mut norm_attn_q, mut norm_attn_ref) = (0.0f64, 0.0f64, 0.0f64);
+            for (&qb, &bb) in o_qkv.iter().zip(&o_bf16) {
+                let qf = f64::from(bf16::from_bits(qb).to_f32());
+                let bf = f64::from(bf16::from_bits(bb).to_f32());
+                assert!(qf.is_finite(), "{label}: non-finite QKV attention output");
+                dot_attn += qf * bf;
+                norm_attn_q += qf * qf;
+                norm_attn_ref += bf * bf;
+            }
+            let cos_o = dot_attn / (norm_attn_q.sqrt() * norm_attn_ref.sqrt());
+            let min_cos = if use_comp { 0.975 } else { 0.998 };
+            assert!(
+                cos_o > min_cos,
+                "{label}: QKV vs BF16 attention cosine too low: {cos_o:.6} <= {min_cos}"
+            );
+        }
+
+        // 5. Verify SWA bounded-replay window mask (`ds_mask_window_topk_before_pos`):
+        //    positions [100, 101, 102] with min_win_pos = 101 must mask every slot with (pos - t) < 101.
+        let b_pos = DeviceBuf::from_slice(&[100i32, 101, 102], &stream).expect("b_pos");
+        let b_row = 128usize;
+        let mut b_idxs = DeviceBuf::<i32>::alloc(3 * b_row).expect("b_idxs");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_build_window_topk_idxs_ring(
+                    b_pos.as_ptr(),
+                    b_idxs.as_mut_ptr(),
+                    3,
+                    128,
+                    256,
+                    stream.raw(),
+                )
+            },
+            "build_win_topk_bounded",
+        )
+        .expect("build_win_topk_bounded");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_mask_window_topk_before_pos(
+                    b_pos.as_ptr(),
+                    b_idxs.as_mut_ptr(),
+                    3,
+                    d32(b_row),
+                    128,
+                    101,
+                    stream.raw(),
+                )
+            },
+            "mask_win_topk_bounded",
+        )
+        .expect("mask_win_topk_bounded");
+        let mut b_got = vec![0i32; 3 * b_row];
+        b_idxs.copy_to_host(&mut b_got, &stream).expect("d2h b_idxs");
+        stream.sync().expect("sync b_idxs");
+        assert!(b_got[0..b_row].iter().all(|&x| x == -1), "pos=100 < min=101 must mask all window slots");
+        assert_eq!(b_got[b_row], 101, "pos=101 t=0 must remain valid");
+        assert!(b_got[b_row + 1..2 * b_row].iter().all(|&x| x == -1), "pos=101 t>=1 must be masked");
+        assert_eq!(b_got[2 * b_row], 102, "pos=102 t=0 must remain valid");
+        assert_eq!(b_got[2 * b_row + 1], 101, "pos=102 t=1 must remain valid");
+        assert!(b_got[2 * b_row + 2..3 * b_row].iter().all(|&x| x == -1), "pos=102 t>=2 must be masked");
+
+        // 6. Verify DSpark Confidence Head (`ds_dspark_confidence_hc_f32`) against exact FP64 CPU oracle.
+        let c_steps = 5usize;
+        let c_hidden = 512usize;
+        let c_hc = 4usize;
+        let c_rank = 256usize;
+        let c_vocab = 64usize;
+        let c_x: Vec<u16> = (0..c_steps * c_hc * c_hidden)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.4)).to_bits())
+            .collect();
+        let c_pm: Vec<f32> = (0..c_steps * c_hc)
+            .map(|_| nar32(rng.next_f64_signed() * 0.5 + 0.25))
+            .collect();
+        let c_me: Vec<u16> = (0..c_vocab * c_rank)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.4)).to_bits())
+            .collect();
+        let c_toks: Vec<u32> = (0..c_steps)
+            .map(|s| u32::try_from((s * 11 + 3) % c_vocab).expect("fits u32"))
+            .collect();
+        let c_w: Vec<u16> = (0..(c_hidden + c_rank))
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.25)).to_bits())
+            .collect();
+        let c_x_dev = DeviceBuf::from_slice(&c_x, &stream).expect("c_x");
+        let c_pm_dev = DeviceBuf::from_slice(&c_pm, &stream).expect("c_pm");
+        let c_me_dev = DeviceBuf::from_slice(&c_me, &stream).expect("c_me");
+        let c_toks_dev = DeviceBuf::from_slice(&c_toks, &stream).expect("c_toks");
+        let conf_w_dev = DeviceBuf::from_slice(&c_w, &stream).expect("conf_w");
+        let mut c_out_dev = DeviceBuf::<f32>::alloc(c_steps).expect("c_out");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_dspark_confidence_hc_f32(
+                    c_x_dev.as_ptr(),
+                    c_pm_dev.as_ptr(),
+                    c_me_dev.as_ptr(),
+                    c_toks_dev.as_ptr(),
+                    conf_w_dev.as_ptr(),
+                    c_out_dev.as_mut_ptr(),
+                    d32(c_steps),
+                    d32(c_hidden),
+                    d32(c_hc),
+                    d32(c_rank),
+                    d32(c_vocab),
+                    1.0,
+                    stream.raw(),
+                )
+            },
+            "dspark_confidence_hc",
+        )
+        .expect("dspark_confidence_hc");
+        let mut c_got = vec![0.0f32; c_steps];
+        c_out_dev.copy_to_host(&mut c_got, &stream).expect("d2h c_out");
+        stream.sync().expect("sync c_out");
+        for step in 0..c_steps {
+            let mut dot = 0.0f64;
+            for d in 0..c_hidden {
+                let mut h = 0.0f64;
+                for c in 0..c_hc {
+                    h += f64::from(bf16::from_bits(c_x[(step * c_hc + c) * c_hidden + d]).to_f32())
+                        * f64::from(c_pm[step * c_hc + c]);
+                }
+                dot += h * f64::from(bf16::from_bits(c_w[d]).to_f32());
+            }
+            let tok = z32(c_toks[step]);
+            for r in 0..c_rank {
+                dot += f64::from(bf16::from_bits(c_me[tok * c_rank + r]).to_f32())
+                    * f64::from(bf16::from_bits(c_w[c_hidden + r]).to_f32());
+            }
+            let exp_p = 1.0 / (1.0 + (-dot).exp());
+            let got_p = f64::from(c_got[step]);
+            assert!(
+                (got_p - exp_p).abs() < 2e-3,
+                "dspark_confidence step {step}: got={got_p:.6} vs exp={exp_p:.6}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single GPU numerical-reference gate covering greedy M=1/6, Gumbel-max T=0.6/1.0, and adversarial fallback"
+    )]
+    fn test_progressive_lm_head_bf16_exact() {
+        fn cpu_gumbel(seed: u64, row: u32, v: u32) -> f32 {
+            let mut z = seed
+                ^ u64::from(row).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ u64::from(v).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let top24 = u32::try_from(z >> 40).unwrap_or(0);
+            let u = (f64::from(top24) + 0.5) * (1.0 / 16_777_216.0);
+            nar32(-(-u.ln()).ln())
+        }
+
+        let dev = Gb300Device::init().expect("init GB300 SM103");
+        let stream = dev.create_stream().expect("stream");
+        let mut rng = SplitMix64(0x5EED_C0DE_103A_BEEF);
+
+        // Compact V=2,048 x D=5,120 runs cleanly under all 4 compute-sanitizer tools.
+        let vocab = 2_048usize;
+        let hidden = 5_120usize;
+        let max_m = 6usize;
+        let max_cands = 256usize;
+
+        let mut w_host: Vec<u16> = (0..vocab * hidden)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.04)).to_bits())
+            .collect();
+        let x_host: Vec<u16> = (0..max_m * hidden)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 1.4)).to_bits())
+            .collect();
+        let planted_winners = [421usize, 1_337, 1_901, 7, 1_024, 2_040];
+        for (m_idx, &win_v) in planted_winners.iter().enumerate() {
+            for k in 0..hidden {
+                let xv = bf16::from_bits(x_host[m_idx * hidden + k]).to_f32();
+                let cur = bf16::from_bits(w_host[win_v * hidden + k]).to_f32();
+                let boosted = cur + xv * 0.0065;
+                w_host[win_v * hidden + k] = bf16::from_f32(boosted).to_bits();
+            }
+        }
+
+        let w_dev = DeviceBuf::from_slice(&w_host, &stream).expect("w_dev");
+        let x_dev = DeviceBuf::from_slice(&x_host, &stream).expect("x_dev");
+        let mut w_q8_dev = DeviceBuf::<u8>::alloc(vocab * hidden).expect("w_q8");
+        let mut w_sc_dev = DeviceBuf::<u16>::alloc(vocab * (hidden / 32)).expect("w_sc");
+        let mut w_rad_dev = DeviceBuf::<f32>::alloc(vocab).expect("w_rad");
+
+        let mut ws_x_norm = DeviceBuf::<f32>::alloc(max_m).expect("ws_x_norm");
+        let mut ws_x_scale = DeviceBuf::<f32>::alloc(max_m).expect("ws_x_scale");
+        let mut ws_floor = DeviceBuf::<u32>::alloc(max_m).expect("ws_floor");
+        let mut ws_ub = DeviceBuf::<f32>::alloc(max_m * vocab).expect("ws_ub");
+        let mut ws_cands = DeviceBuf::<u32>::alloc(max_m * max_cands).expect("ws_cands");
+        let mut ws_cnt = DeviceBuf::from_slice(&vec![0u32; max_m], &stream).expect("ws_cnt");
+        let mut out_toks = DeviceBuf::from_slice(&vec![0u32; max_m], &stream).expect("out_toks");
+        let mut out_logits =
+            DeviceBuf::from_slice(&vec![0.0f32; max_m], &stream).expect("out_logits");
+        let mut ref_logits = DeviceBuf::<f32>::alloc(max_m * vocab).expect("ref_logits");
+
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_progressive_lm_head_pack_bf16(
+                    w_dev.as_ptr(),
+                    w_q8_dev.as_mut_ptr(),
+                    w_sc_dev.as_mut_ptr(),
+                    w_rad_dev.as_mut_ptr(),
+                    d32(vocab),
+                    d32(hidden),
+                    stream.raw(),
+                )
+            },
+            "pack_progressive",
+        )
+        .expect("pack_progressive");
+
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_bf16_gemm_f32(
+                    x_dev.as_ptr(),
+                    w_dev.as_ptr(),
+                    ref_logits.as_mut_ptr(),
+                    d32(max_m),
+                    d32(vocab),
+                    d32(hidden),
+                    stream.raw(),
+                )
+            },
+            "ref_bf16_gemm",
+        )
+        .expect("ref_bf16_gemm");
+        let mut ref_host = vec![0.0f32; max_m * vocab];
+        ref_logits
+            .copy_to_host(&mut ref_host, &stream)
+            .expect("d2h ref_logits");
+        stream.sync().expect("sync ref");
+
+        // 1. Greedy bit-exact parity at M=1 and M=6 + >99% pruning.
+        for &m_now in &[1usize, 6usize] {
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_progressive_lm_head_select_bf16(
+                        x_dev.as_ptr(),
+                        w_dev.as_ptr(),
+                        w_q8_dev.as_ptr(),
+                        w_sc_dev.as_ptr(),
+                        w_rad_dev.as_ptr(),
+                        ws_x_norm.as_mut_ptr(),
+                        ws_x_scale.as_mut_ptr(),
+                        ws_floor.as_mut_ptr(),
+                        ws_ub.as_mut_ptr(),
+                        ws_cands.as_mut_ptr(),
+                        ws_cnt.as_mut_ptr(),
+                        out_toks.as_mut_ptr(),
+                        out_logits.as_mut_ptr(),
+                        d32(m_now),
+                        d32(vocab),
+                        d32(hidden),
+                        d32(max_cands),
+                        0.0,
+                        0,
+                        stream.raw(),
+                    )
+                },
+                "prog_greedy",
+            )
+            .expect("prog_greedy");
+            let mut got_t = vec![0u32; max_m];
+            let mut got_l = vec![0.0f32; max_m];
+            let mut got_c = vec![0u32; max_m];
+            out_toks.copy_to_host(&mut got_t, &stream).expect("d2h toks");
+            out_logits.copy_to_host(&mut got_l, &stream).expect("d2h logits");
+            ws_cnt.copy_to_host(&mut got_c, &stream).expect("d2h cnt");
+            stream.sync().expect("sync greedy");
+
+            for row in 0..m_now {
+                let slice = &ref_host[row * vocab..(row + 1) * vocab];
+                let (exp_v, exp_l) = slice
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                    .expect("non-empty vocab");
+                assert_eq!(z32(got_t[row]), exp_v, "greedy M={m_now} row={row}");
+                assert!(
+                    (got_l[row] - exp_l).abs() <= 1e-4 * (exp_l.abs() + 1.0),
+                    "greedy logit M={m_now} row={row}"
+                );
+                assert!(got_c[row] <= 16, "expected tight pruning, got {}", got_c[row]);
+            }
+        }
+
+        // 2. Exact Gumbel-max sampling at T=0.6 and T=1.0.
+        for &temp in &[0.6f32, 1.0f32] {
+            let seed = 0xDEAD_BEEF_CAFE_1234u64;
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_progressive_lm_head_select_bf16(
+                        x_dev.as_ptr(),
+                        w_dev.as_ptr(),
+                        w_q8_dev.as_ptr(),
+                        w_sc_dev.as_ptr(),
+                        w_rad_dev.as_ptr(),
+                        ws_x_norm.as_mut_ptr(),
+                        ws_x_scale.as_mut_ptr(),
+                        ws_floor.as_mut_ptr(),
+                        ws_ub.as_mut_ptr(),
+                        ws_cands.as_mut_ptr(),
+                        ws_cnt.as_mut_ptr(),
+                        out_toks.as_mut_ptr(),
+                        out_logits.as_mut_ptr(),
+                        d32(max_m),
+                        d32(vocab),
+                        d32(hidden),
+                        d32(max_cands),
+                        temp,
+                        seed,
+                        stream.raw(),
+                    )
+                },
+                "prog_gumbel",
+            )
+            .expect("prog_gumbel");
+            let mut got_t = vec![0u32; max_m];
+            out_toks.copy_to_host(&mut got_t, &stream).expect("d2h gumbel");
+            stream.sync().expect("sync gumbel");
+            for row in 0..max_m {
+                let row_u32 = u32::try_from(row).expect("row fits u32");
+                let slice = &ref_host[row * vocab..(row + 1) * vocab];
+                let mut best_v = 0usize;
+                let mut best_sc = f32::NEG_INFINITY;
+                for (v, &lg) in slice.iter().enumerate() {
+                    let v_u32 = u32::try_from(v).expect("v fits u32");
+                    let sc = lg / temp + cpu_gumbel(seed, row_u32, v_u32);
+                    if sc > best_sc {
+                        best_sc = sc;
+                        best_v = v;
+                    }
+                }
+                assert_eq!(z32(got_t[row]), best_v, "Gumbel T={temp} row={row}");
+            }
+        }
+
+        // 3. Adversarial all-equal overflow fallback (zero host sync, exact tie-break).
+        let adv_w_host = vec![bf16::from_f32(0.05).to_bits(); vocab * hidden];
+        let adv_w_dev = DeviceBuf::from_slice(&adv_w_host, &stream).expect("adv_w");
+        let mut adv_q8 = DeviceBuf::<u8>::alloc(vocab * hidden).expect("adv_q8");
+        let mut adv_sc = DeviceBuf::<u16>::alloc(vocab * (hidden / 32)).expect("adv_sc");
+        let mut adv_rad = DeviceBuf::<f32>::alloc(vocab).expect("adv_rad");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_progressive_lm_head_pack_bf16(
+                    adv_w_dev.as_ptr(),
+                    adv_q8.as_mut_ptr(),
+                    adv_sc.as_mut_ptr(),
+                    adv_rad.as_mut_ptr(),
+                    d32(vocab),
+                    d32(hidden),
+                    stream.raw(),
+                )
+            },
+            "pack_adv",
+        )
+        .expect("pack_adv");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_progressive_lm_head_select_bf16(
+                    x_dev.as_ptr(),
+                    adv_w_dev.as_ptr(),
+                    adv_q8.as_ptr(),
+                    adv_sc.as_ptr(),
+                    adv_rad.as_ptr(),
+                    ws_x_norm.as_mut_ptr(),
+                    ws_x_scale.as_mut_ptr(),
+                    ws_floor.as_mut_ptr(),
+                    ws_ub.as_mut_ptr(),
+                    ws_cands.as_mut_ptr(),
+                    ws_cnt.as_mut_ptr(),
+                    out_toks.as_mut_ptr(),
+                    out_logits.as_mut_ptr(),
+                    1,
+                    d32(vocab),
+                    d32(hidden),
+                    64,
+                    0.0,
+                    0,
+                    stream.raw(),
+                )
+            },
+            "prog_adv",
+        )
+        .expect("prog_adv");
+        let mut adv_tok = vec![999u32; max_m];
+        let mut adv_cnt = vec![0u32; max_m];
+        out_toks.copy_to_host(&mut adv_tok, &stream).expect("d2h adv_tok");
+        ws_cnt.copy_to_host(&mut adv_cnt, &stream).expect("d2h adv_cnt");
+        stream.sync().expect("sync adv");
+        assert!(adv_cnt[0] > 64, "all-equal must trigger overflow fallback");
+        assert_eq!(adv_tok[0], 0, "deterministic lowest-index tie-break");
+    }
+
+    #[test]
+    #[ignore = "explicit GB300 SM103 throughput benchmark (run with --ignored --nocapture)"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single GPU benchmark comparing ungraphed & graphed progressive LM head vs cuBLASLt and BF16 GEMM"
+    )]
+    fn test_progressive_lm_head_bf16_exact_and_bench() {
+        fn cpu_gumbel(seed: u64, row: u32, v: u32) -> f32 {
+            let mut z = seed
+                ^ u64::from(row).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ u64::from(v).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let top24 = u32::try_from(z >> 40).unwrap_or(0);
+            let u = (f64::from(top24) + 0.5) * (1.0 / 16_777_216.0);
+            nar32(-(-u.ln()).ln())
+        }
+
+        let dev = Gb300Device::init().expect("init GB300 SM103");
+        let stream = dev.create_stream().expect("stream");
+        let mut rng = SplitMix64(0x5EED_C0DE_103A_BEEF);
+
+        // Realistic V=32,768 x D=5,120 fits safely (~430 MiB) beside a live GB300 server!
+        let vocab = 32_768usize;
+        let hidden = 5_120usize;
+        let max_m = 6usize;
+        let max_cands = 1024usize;
+
+        // Build realistic LLM lm_head weights (RMS ~0.025) and post-RMSNorm activations (RMS ~1.0),
+        // with realistic peaked winners per row (top-1 logit ~18..25 above mean, matching real decode).
+        let mut w_host: Vec<u16> = (0..vocab * hidden)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.04)).to_bits())
+            .collect();
+        let x_host: Vec<u16> = (0..max_m * hidden)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 1.4)).to_bits())
+            .collect();
+        let planted_winners = [421usize, 13_337, 29_001, 7, 18_432, 31_999];
+        for (m_idx, &win_v) in planted_winners.iter().enumerate() {
+            for k in 0..hidden {
+                let xv = bf16::from_bits(x_host[m_idx * hidden + k]).to_f32();
+                let cur = bf16::from_bits(w_host[win_v * hidden + k]).to_f32();
+                // Align row `win_v` slightly with `x[m_idx]` so exact logit lands around +22.
+                let boosted = cur + xv * 0.0065;
+                w_host[win_v * hidden + k] = bf16::from_f32(boosted).to_bits();
+            }
+        }
+
+        let w_dev = DeviceBuf::from_slice(&w_host, &stream).expect("w_dev");
+        let x_dev = DeviceBuf::from_slice(&x_host, &stream).expect("x_dev");
+        let mut w_q4_dev = DeviceBuf::<u8>::alloc(vocab * hidden).expect("w_q8");
+        let mut w_sc_dev = DeviceBuf::<u16>::alloc(vocab * (hidden / 32)).expect("w_sc");
+        let mut w_rad_dev = DeviceBuf::<f32>::alloc(vocab).expect("w_rad");
+
+        let mut ws_x_norm = DeviceBuf::<f32>::alloc(max_m).expect("ws_x_norm");
+        let mut ws_x_scale = DeviceBuf::<f32>::alloc(max_m).expect("ws_x_scale");
+        let mut ws_floor = DeviceBuf::<u32>::alloc(max_m).expect("ws_floor");
+        let mut ws_ub = DeviceBuf::<f32>::alloc(max_m * vocab).expect("ws_ub");
+        let mut ws_cands = DeviceBuf::<u32>::alloc(max_m * max_cands).expect("ws_cands");
+        let mut ws_cnt = DeviceBuf::from_slice(&vec![0u32; max_m], &stream).expect("ws_cnt");
+        let mut out_toks = DeviceBuf::from_slice(&vec![0u32; max_m], &stream).expect("out_toks");
+        let mut out_logits =
+            DeviceBuf::from_slice(&vec![0.0f32; max_m], &stream).expect("out_logits");
+        let mut ref_logits = DeviceBuf::<f32>::alloc(max_m * vocab).expect("ref_logits");
+
+        // 1. Pack E2M1 coarse plane + exact Cauchy-Schwarz radii on GPU.
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_progressive_lm_head_pack_bf16(
+                    w_dev.as_ptr(),
+                    w_q4_dev.as_mut_ptr(),
+                    w_sc_dev.as_mut_ptr(),
+                    w_rad_dev.as_mut_ptr(),
+                    d32(vocab),
+                    d32(hidden),
+                    stream.raw(),
+                )
+            },
+            "pack_progressive",
+        )
+        .expect("pack_progressive");
+
+        // 2. Compute exact reference logits via full BF16 GEMM (`ds_bf16_gemm_f32`).
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_bf16_gemm_f32(
+                    x_dev.as_ptr(),
+                    w_dev.as_ptr(),
+                    ref_logits.as_mut_ptr(),
+                    d32(max_m),
+                    d32(vocab),
+                    d32(hidden),
+                    stream.raw(),
+                )
+            },
+            "ref_bf16_gemm",
+        )
+        .expect("ref_bf16_gemm");
+        let mut ref_host = vec![0.0f32; max_m * vocab];
+        ref_logits
+            .copy_to_host(&mut ref_host, &stream)
+            .expect("d2h ref_logits");
+        stream.sync().expect("sync ref");
+
+        // 3. Verify bit-exact greedy argmax for M=1 and M=6 AND verify >99% pruning!
+        for &m_now in &[1usize, 6usize] {
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_progressive_lm_head_select_bf16(
+                        x_dev.as_ptr(),
+                        w_dev.as_ptr(),
+                        w_q4_dev.as_ptr(),
+                        w_sc_dev.as_ptr(),
+                        w_rad_dev.as_ptr(),
+                        ws_x_norm.as_mut_ptr(),
+                        ws_x_scale.as_mut_ptr(),
+                        ws_floor.as_mut_ptr(),
+                        ws_ub.as_mut_ptr(),
+                        ws_cands.as_mut_ptr(),
+                        ws_cnt.as_mut_ptr(),
+                        out_toks.as_mut_ptr(),
+                        out_logits.as_mut_ptr(),
+                        d32(m_now),
+                        d32(vocab),
+                        d32(hidden),
+                        d32(max_cands),
+                        0.0,
+                        0,
+                        stream.raw(),
+                    )
+                },
+                "prog_greedy",
+            )
+            .expect("prog_greedy");
+            let mut got_t = vec![0u32; max_m];
+            let mut got_l = vec![0.0f32; max_m];
+            let mut got_c = vec![0u32; max_m];
+            out_toks.copy_to_host(&mut got_t, &stream).expect("d2h toks");
+            out_logits.copy_to_host(&mut got_l, &stream).expect("d2h logits");
+            ws_cnt.copy_to_host(&mut got_c, &stream).expect("d2h cnt");
+            stream.sync().expect("sync greedy");
+
+            for row in 0..m_now {
+                let slice = &ref_host[row * vocab..(row + 1) * vocab];
+                let (exp_v, exp_l) = slice
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                    .expect("non-empty vocab");
+                assert_eq!(
+                    z32(got_t[row]),
+                    exp_v,
+                    "greedy M={m_now} row={row} argmax mismatch: got={} vs exp={exp_v}",
+                    got_t[row]
+                );
+                assert!(
+                    (got_l[row] - exp_l).abs() <= 1e-4 * (exp_l.abs() + 1.0),
+                    "greedy M={m_now} row={row} logit mismatch: got={} vs exp={exp_l}",
+                    got_l[row]
+                );
+                assert!(
+                    got_c[row] <= 128,
+                    "expected >99.6% pruning on peaked logits, got {} / {vocab} survivors",
+                    got_c[row]
+                );
+            }
+        }
+
+        // 4. Verify exact Gumbel-max sampling at T=0.6 and T=1.0!
+        for &temp in &[0.6f32, 1.0f32] {
+            let seed = 0xDEAD_BEEF_CAFE_1234u64;
+            check_cuda(
+                // SAFETY: owned buffers outlive stream sync.
+                unsafe {
+                    ffi::ds_progressive_lm_head_select_bf16(
+                        x_dev.as_ptr(),
+                        w_dev.as_ptr(),
+                        w_q4_dev.as_ptr(),
+                        w_sc_dev.as_ptr(),
+                        w_rad_dev.as_ptr(),
+                        ws_x_norm.as_mut_ptr(),
+                        ws_x_scale.as_mut_ptr(),
+                        ws_floor.as_mut_ptr(),
+                        ws_ub.as_mut_ptr(),
+                        ws_cands.as_mut_ptr(),
+                        ws_cnt.as_mut_ptr(),
+                        out_toks.as_mut_ptr(),
+                        out_logits.as_mut_ptr(),
+                        d32(max_m),
+                        d32(vocab),
+                        d32(hidden),
+                        d32(max_cands),
+                        temp,
+                        seed,
+                        stream.raw(),
+                    )
+                },
+                "prog_gumbel",
+            )
+            .expect("prog_gumbel");
+            let mut got_t = vec![0u32; max_m];
+            out_toks.copy_to_host(&mut got_t, &stream).expect("d2h gumbel");
+            stream.sync().expect("sync gumbel");
+
+            for row in 0..max_m {
+                let row_u32 = u32::try_from(row).expect("row fits u32");
+                let slice = &ref_host[row * vocab..(row + 1) * vocab];
+                let mut best_v = 0usize;
+                let mut best_sc = f32::NEG_INFINITY;
+                for (v, &lg) in slice.iter().enumerate() {
+                    let v_u32 = u32::try_from(v).expect("v fits u32");
+                    let sc = lg / temp + cpu_gumbel(seed, row_u32, v_u32);
+                    if sc > best_sc {
+                        best_sc = sc;
+                        best_v = v;
+                    }
+                }
+                assert_eq!(
+                    z32(got_t[row]),
+                    best_v,
+                    "Gumbel-max T={temp} row={row} mismatch: got={} vs exp={best_v}",
+                    got_t[row]
+                );
+            }
+        }
+
+        // 5. Verify adversarial all-equal weights trigger exact GPU fallback (zero host sync)!
+        let adv_v = 2_048usize;
+        let adv_w_host = vec![bf16::from_f32(0.05).to_bits(); adv_v * hidden];
+        let adv_w_dev = DeviceBuf::from_slice(&adv_w_host, &stream).expect("adv_w");
+        let mut adv_q4 = DeviceBuf::<u8>::alloc(adv_v * hidden).expect("adv_q8");
+        let mut adv_sc = DeviceBuf::<u16>::alloc(adv_v * (hidden / 32)).expect("adv_sc");
+        let mut adv_rad = DeviceBuf::<f32>::alloc(adv_v).expect("adv_rad");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_progressive_lm_head_pack_bf16(
+                    adv_w_dev.as_ptr(),
+                    adv_q4.as_mut_ptr(),
+                    adv_sc.as_mut_ptr(),
+                    adv_rad.as_mut_ptr(),
+                    d32(adv_v),
+                    d32(hidden),
+                    stream.raw(),
+                )
+            },
+            "pack_adv",
+        )
+        .expect("pack_adv");
+        check_cuda(
+            // SAFETY: owned buffers outlive stream sync.
+            unsafe {
+                ffi::ds_progressive_lm_head_select_bf16(
+                    x_dev.as_ptr(),
+                    adv_w_dev.as_ptr(),
+                    adv_q4.as_ptr(),
+                    adv_sc.as_ptr(),
+                    adv_rad.as_ptr(),
+                    ws_x_norm.as_mut_ptr(),
+                    ws_x_scale.as_mut_ptr(),
+                    ws_floor.as_mut_ptr(),
+                    ws_ub.as_mut_ptr(),
+                    ws_cands.as_mut_ptr(),
+                    ws_cnt.as_mut_ptr(),
+                    out_toks.as_mut_ptr(),
+                    out_logits.as_mut_ptr(),
+                    1,
+                    d32(adv_v),
+                    d32(hidden),
+                    64, // deliberately tiny max_cands to force overflow fallback!
+                    0.0,
+                    0,
+                    stream.raw(),
+                )
+            },
+            "prog_adv",
+        )
+        .expect("prog_adv");
+        let mut adv_tok = vec![999u32; max_m];
+        let mut adv_cnt = vec![0u32; max_m];
+        out_toks.copy_to_host(&mut adv_tok, &stream).expect("d2h adv_tok");
+        ws_cnt.copy_to_host(&mut adv_cnt, &stream).expect("d2h adv_cnt");
+        stream.sync().expect("sync adv");
+        assert!(adv_cnt[0] > 64, "adversarial all-equal must overflow max_cands");
+        assert_eq!(adv_tok[0], 0, "deterministic lowest-index tie-break on fallback");
+
+        // 6. Real GB300 SM103 wall-time benchmark (V=32,768, D=5,120; 50 iters) vs BF16 GEMM!
+        let mut dummy_argmax = DeviceBuf::<u32>::alloc(max_m).expect("dummy_argmax");
+        for &m_now in &[1usize, 6usize] {
+            let iters = 50usize;
+            for _ in 0..5 {
+                check_cuda(
+                    // SAFETY: owned buffers outlive sync.
+                    unsafe {
+                        ffi::ds_bf16_gemm_f32(
+                            x_dev.as_ptr(),
+                            w_dev.as_ptr(),
+                            ref_logits.as_mut_ptr(),
+                            d32(m_now),
+                            d32(vocab),
+                            d32(hidden),
+                            stream.raw(),
+                        )
+                    },
+                    "warm_bf16",
+                )
+                .expect("warm_bf16");
+                check_cuda(
+                    // SAFETY: owned buffers outlive sync.
+                    unsafe {
+                        ffi::ds_progressive_lm_head_select_bf16(
+                            x_dev.as_ptr(),
+                            w_dev.as_ptr(),
+                            w_q4_dev.as_ptr(),
+                            w_sc_dev.as_ptr(),
+                            w_rad_dev.as_ptr(),
+                            ws_x_norm.as_mut_ptr(),
+                            ws_x_scale.as_mut_ptr(),
+                            ws_floor.as_mut_ptr(),
+                            ws_ub.as_mut_ptr(),
+                            ws_cands.as_mut_ptr(),
+                            ws_cnt.as_mut_ptr(),
+                            out_toks.as_mut_ptr(),
+                            out_logits.as_mut_ptr(),
+                            d32(m_now),
+                            d32(vocab),
+                            d32(hidden),
+                            d32(max_cands),
+                            0.0,
+                            0,
+                            stream.raw(),
+                        )
+                    },
+                    "warm_prog",
+                )
+                .expect("warm_prog");
+            }
+            stream.sync().expect("warm sync");
+
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                check_cuda(
+                    // SAFETY: owned buffers outlive sync.
+                    unsafe {
+                        ffi::ds_bf16_gemm_f32(
+                            x_dev.as_ptr(),
+                            w_dev.as_ptr(),
+                            ref_logits.as_mut_ptr(),
+                            d32(m_now),
+                            d32(vocab),
+                            d32(hidden),
+                            stream.raw(),
+                        )
+                    },
+                    "bench_bf16",
+                )
+                .expect("bench_bf16");
+                check_cuda(
+                    // SAFETY: owned buffers outlive sync.
+                    unsafe {
+                        ffi::ds_argmax_f32(
+                            ref_logits.as_ptr(),
+                            dummy_argmax.as_mut_ptr(),
+                            d32(m_now),
+                            d32(vocab),
+                            stream.raw(),
+                        )
+                    },
+                    "bench_argmax",
+                )
+                .expect("bench_argmax");
+            }
+            stream.sync().expect("sync bf16");
+            let bf16_us = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                check_cuda(
+                    // SAFETY: owned buffers outlive sync.
+                    unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            x_dev.as_ptr(),
+                            w_dev.as_ptr(),
+                            ref_logits.as_mut_ptr(),
+                            d32(m_now),
+                            d32(vocab),
+                            d32(hidden),
+                            stream.raw(),
+                        )
+                    },
+                    "bench_lt",
+                )
+                .expect("bench_lt");
+                check_cuda(
+                    // SAFETY: owned buffers outlive sync.
+                    unsafe {
+                        ffi::ds_argmax_f32(
+                            ref_logits.as_ptr(),
+                            dummy_argmax.as_mut_ptr(),
+                            d32(m_now),
+                            d32(vocab),
+                            stream.raw(),
+                        )
+                    },
+                    "bench_lt_argmax",
+                )
+                .expect("bench_lt_argmax");
+            }
+            stream.sync().expect("sync lt");
+            let lt_us = t1.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+            let t2 = std::time::Instant::now();
+            for _ in 0..iters {
+                check_cuda(
+                    // SAFETY: owned buffers outlive sync.
+                    unsafe {
+                        ffi::ds_progressive_lm_head_select_bf16(
+                            x_dev.as_ptr(),
+                            w_dev.as_ptr(),
+                            w_q4_dev.as_ptr(),
+                            w_sc_dev.as_ptr(),
+                            w_rad_dev.as_ptr(),
+                            ws_x_norm.as_mut_ptr(),
+                            ws_x_scale.as_mut_ptr(),
+                            ws_floor.as_mut_ptr(),
+                            ws_ub.as_mut_ptr(),
+                            ws_cands.as_mut_ptr(),
+                            ws_cnt.as_mut_ptr(),
+                            out_toks.as_mut_ptr(),
+                            out_logits.as_mut_ptr(),
+                            d32(m_now),
+                            d32(vocab),
+                            d32(hidden),
+                            d32(max_cands),
+                            0.0,
+                            0,
+                            stream.raw(),
+                        )
+                    },
+                    "bench_prog",
+                )
+                .expect("bench_prog");
+            }
+            stream.sync().expect("sync prog");
+            let prog_us = t2.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+            let mut surv = vec![0u32; max_m];
+            ws_cnt.copy_to_host(&mut surv, &stream).expect("d2h surv");
+            stream.sync().expect("sync surv");
+
+            // Also measure inside a captured CUDA Graph (matching `ds serve` decode execution).
+            let g_bf16 = CudaGraphExec::capture(&stream, |st| {
+                check_cuda(
+                    // SAFETY: owned buffers outlive graph execution.
+                    unsafe {
+                        ffi::ds_bf16_gemm_f32(
+                            x_dev.as_ptr(),
+                            w_dev.as_ptr(),
+                            ref_logits.as_mut_ptr(),
+                            d32(m_now),
+                            d32(vocab),
+                            d32(hidden),
+                            st.raw(),
+                        )
+                    },
+                    "g_bf16",
+                )?;
+                check_cuda(
+                    // SAFETY: owned buffers outlive graph execution.
+                    unsafe {
+                        ffi::ds_argmax_f32(
+                            ref_logits.as_ptr(),
+                            dummy_argmax.as_mut_ptr(),
+                            d32(m_now),
+                            d32(vocab),
+                            st.raw(),
+                        )
+                    },
+                    "g_argmax",
+                )
+            })
+            .expect("capture bf16 graph");
+            let g_prog = CudaGraphExec::capture(&stream, |st| {
+                check_cuda(
+                    // SAFETY: owned buffers outlive graph execution.
+                    unsafe {
+                        ffi::ds_progressive_lm_head_select_bf16(
+                            x_dev.as_ptr(),
+                            w_dev.as_ptr(),
+                            w_q4_dev.as_ptr(),
+                            w_sc_dev.as_ptr(),
+                            w_rad_dev.as_ptr(),
+                            ws_x_norm.as_mut_ptr(),
+                            ws_x_scale.as_mut_ptr(),
+                            ws_floor.as_mut_ptr(),
+                            ws_ub.as_mut_ptr(),
+                            ws_cands.as_mut_ptr(),
+                            ws_cnt.as_mut_ptr(),
+                            out_toks.as_mut_ptr(),
+                            out_logits.as_mut_ptr(),
+                            d32(m_now),
+                            d32(vocab),
+                            d32(hidden),
+                            d32(max_cands),
+                            0.0,
+                            0,
+                            st.raw(),
+                        )
+                    },
+                    "g_prog",
+                )
+            })
+            .expect("capture prog graph");
+            for _ in 0..5 {
+                g_bf16.launch(&stream).expect("warm g_bf16");
+                g_prog.launch(&stream).expect("warm g_prog");
+            }
+            stream.sync().expect("warm g sync");
+            let tg0 = std::time::Instant::now();
+            for _ in 0..iters {
+                g_bf16.launch(&stream).expect("run g_bf16");
+            }
+            stream.sync().expect("sync g_bf16");
+            let g_bf16_us = tg0.elapsed().as_secs_f64() * 1e6 / 50.0;
+            let tg1 = std::time::Instant::now();
+            for _ in 0..iters {
+                g_prog.launch(&stream).expect("run g_prog");
+            }
+            stream.sync().expect("sync g_prog");
+            let g_prog_us = tg1.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+            println!(
+                "PROGRESSIVE_LM_HEAD_BENCH V={vocab} D={hidden} M={m_now}: cublaslt+argmax={lt_us:.1}us bf16_gemm+argmax={bf16_us:.1}us (graph={g_bf16_us:.1}us) progressive={prog_us:.1}us (graph={g_prog_us:.1}us) graph_speedup_vs_bf16={:.2}x survivors={:?}",
+                g_bf16_us / g_prog_us,
+                &surv[..m_now]
+            );
+        }
     }
 }

@@ -19,7 +19,7 @@ try {
   const models = {providers:{'ds-local':{baseUrl:'https://gb300.example.ts.net:8443/v1',api:'openai-responses',apiKey:'ds-local',models:[{id:'current',contextWindow:8192,maxTokens:4096}]}}};
   const defaults = {defaultProvider:'ds-local',defaultModel:'current',enabledModels:['ds-local/current']};
   const script = readFileSync(join(repo, 'crates/ds-server/web/pi.sh'), 'utf8')
-    .replaceAll('@@PI_VERSION@@', '1.6.1').replaceAll('@@BUN_VERSION@@', '1.4.5')
+    .replaceAll('@@BUN_VERSION@@', '1.4.5')
     .replace('@@MODELS_JSON@@', JSON.stringify(models, null, 2)).replace('@@SETTINGS_JSON@@', JSON.stringify(defaults, null, 2));
   const installer = join(temp, 'pi.sh'); writeFileSync(installer, script);
   // Fake only external installation; execute settings merging with the real Bun.

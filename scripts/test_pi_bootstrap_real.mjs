@@ -15,7 +15,7 @@ try {
   const defaults = {defaultProvider:'ds-local',defaultModel:'current',enabledModels:['ds-local/current']};
   const installer = join(temp,'pi.sh');
   writeFileSync(installer,readFileSync(join(repo,'crates/ds-server/web/pi.sh'),'utf8')
-    .replaceAll('@@PI_VERSION@@','1.6.1').replaceAll('@@BUN_VERSION@@','1.4.5')
+    .replaceAll('@@BUN_VERSION@@','1.4.5')
     .replace('@@MODELS_JSON@@',JSON.stringify(models,null,2)).replace('@@SETTINGS_JSON@@',JSON.stringify(defaults,null,2)));
   const run = (command,args,timeout=90000) => {
     const result = spawnSync(command,args,{env,cwd:temp,encoding:'utf8',timeout});
@@ -23,6 +23,10 @@ try {
     assert.equal(result.status,0,`${command}: ${result.error || result.stderr}`);
     return result.stdout;
   };
+  // Seed a stale install with a lockfile: rerunning the installer must upgrade it.
+  const runtime = join(home,'.pi-local/runtime'); mkdirSync(runtime,{recursive:true});
+  writeFileSync(join(runtime,'package.json'),JSON.stringify({private:true,dependencies:{'@earendil-works/pi-coding-agent':'1.6.1'}}));
+  run('mise',['exec','bun@1.4.5','--','bun','install','--ignore-scripts','--cwd',runtime]);
   run('/bin/bash',[installer]);
   const launcher = join(home,'.local/bin/pi-local');
   const catalog = run(launcher,['--list-models']);
@@ -32,7 +36,10 @@ try {
   // --version makes this bounded and non-generative while exercising tty handoff.
   const output = run('/usr/bin/script',['-q','-e','-c',`${quote('/bin/bash')} ${quote(installer)} --version < /dev/null`,'/dev/null']);
   assert(!output.includes('No interactive terminal;'), 'Installer must reconnect to /dev/tty');
-  assert(output.includes('1.6.1'));
+  const installed = JSON.parse(readFileSync(join(home,'.pi-local/runtime/node_modules/@earendil-works/pi-coding-agent/package.json'),'utf8')).version;
+  const latest = (await (await fetch('https://registry.npmjs.org/@earendil-works/pi-coding-agent/latest')).json()).version;
+  assert.equal(installed,latest,'Installer must install the current npm release, not a pinned one');
+  assert(output.includes(installed));
   assert(!existsSync(join(home,'.pi')), 'Default Pi directory must not be touched');
-  console.log(JSON.stringify({suite:'pi_bootstrap_real',status:'pass',pi:'1.6.1',bun:'1.4.5',package_install:'real',rerun:'pass',model_catalog:'pass',pty_handoff:'pass (--version)',real_inference:'not tested; no live server'}));
+  console.log(JSON.stringify({suite:'pi_bootstrap_real',status:'pass',pi:installed,bun:'1.4.5',package_install:'real',rerun:'pass',model_catalog:'pass',pty_handoff:'pass (--version)',real_inference:'not tested; no live server'}));
 } finally { rmSync(temp,{recursive:true,force:true}); }

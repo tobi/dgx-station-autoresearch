@@ -9,6 +9,7 @@
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
 
 use anyhow::{Context, Result, anyhow};
 use ds_config::ds41;
@@ -122,6 +123,116 @@ impl StructuredFactory {
             matcher,
             mask_buf: vec![u32::MAX; LOGIT_MASK_WORDS],
         })
+    }
+}
+
+/// Handle to an off-thread `llguidance` JSON-schema compilation in flight.
+pub struct PendingConstraint {
+    rx: flume::Receiver<Result<StructuredConstraint>>,
+}
+
+impl fmt::Debug for PendingConstraint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingConstraint").finish_non_exhaustive()
+    }
+}
+
+impl PendingConstraint {
+    /// Non-blocking poll: returns `Some(res)` when background compilation finished, `None` if still running.
+    #[must_use]
+    pub fn try_take(&self) -> Option<Result<StructuredConstraint>> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Blocks until the off-thread grammar compilation completes (used only if still running when decode starts).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the compiler worker exited or rejected the schema.
+    pub fn wait(self) -> Result<StructuredConstraint> {
+        self.rx
+            .recv()
+            .map_err(|_| anyhow!("async grammar compiler worker shut down"))?
+    }
+}
+
+struct CompileJob {
+    spec: StructuredOutputSpec,
+    thinking: ThinkingMode,
+    reply: flume::Sender<Result<StructuredConstraint>>,
+}
+
+/// Dedicated off-thread `llguidance` grammar compilation worker pool so complex JSON schemas
+/// compile in parallel with queueing/prefill and NEVER stall the GPU engine/scheduler thread.
+pub struct AsyncGrammarCompiler {
+    tx: Option<flume::Sender<CompileJob>>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl fmt::Debug for AsyncGrammarCompiler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncGrammarCompiler")
+            .field("workers", &self.workers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncGrammarCompiler {
+    /// Spawns `n_workers` (clamped to `1..=4`) background compiler threads sharing `factory`.
+    #[must_use]
+    pub fn new(factory: StructuredFactory, n_workers: usize) -> Self {
+        let factory = Arc::new(factory);
+        let (tx, rx) = flume::unbounded::<CompileJob>();
+        let count = n_workers.clamp(1, 4);
+        let mut workers = Vec::with_capacity(count);
+        for i in 0..count {
+            let rx_w = rx.clone();
+            let sf = Arc::clone(&factory);
+            if let Ok(handle) = thread::Builder::new()
+                .name(format!("ds-grammar-{i}"))
+                .spawn(move || {
+                    while let Ok(job) = rx_w.recv() {
+                        let res = sf.build_constraint(&job.spec, job.thinking);
+                        let _ = job.reply.send(res);
+                    }
+                })
+            {
+                workers.push(handle);
+            }
+        }
+        Self {
+            tx: Some(tx),
+            workers,
+        }
+    }
+
+    /// Enqueues a JSON-schema compilation onto the background pool and returns immediately.
+    #[must_use]
+    pub fn compile_async(
+        &self,
+        spec: StructuredOutputSpec,
+        thinking: ThinkingMode,
+    ) -> PendingConstraint {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(CompileJob {
+                spec,
+                thinking,
+                reply: reply_tx,
+            });
+        }
+        PendingConstraint { rx: reply_rx }
+    }
+}
+
+impl Drop for AsyncGrammarCompiler {
+    fn drop(&mut self) {
+        self.tx.take();
+        for w in self.workers.drain(..) {
+            if w.thread().id() != thread::current().id() {
+                let _ = w.join();
+            }
+        }
     }
 }
 
@@ -289,6 +400,34 @@ mod tests {
             "StructuredOutput conform failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn async_grammar_compiler_compiles_off_hot_thread() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tok_path = root.join("models/deepseek-4.1-flash-1017/tokenizer.json");
+        if !tok_path.exists() {
+            return;
+        }
+        let factory = StructuredFactory::from_tokenizer_file(&tok_path, Some(128_822))
+            .expect("load StructuredFactory");
+        let compiler = AsyncGrammarCompiler::new(factory, 2);
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" }, "count": { "type": "integer" } },
+            "required": ["name", "count"],
+            "additionalProperties": false
+        });
+        let pending = compiler.compile_async(
+            StructuredOutputSpec::JsonSchema(schema),
+            ThinkingMode::Disabled,
+        );
+        let mut constraint = pending.wait().expect("async grammar compile succeeded");
+        assert_eq!(constraint.phase(), ConstraintPhase::Active);
+        assert!(
+            constraint.compute_mask().expect("mask").is_some(),
+            "compiled async constraint produces valid active bitmask"
         );
     }
 }

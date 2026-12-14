@@ -101,11 +101,11 @@ __device__ __forceinline__ size_t mla_swizzle_sf_idx(int r, int c, int padded_co
 // Only ONE shared-memory log-sum-exp merge runs across the 8 warps at the end + learned attn_sink.
 static constexpr int MLA_WARPS = 8;
 
-template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV = false, int N_WARPS = MLA_WARPS>
+template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV = false, int N_WARPS = MLA_WARPS, bool QKV = false>
 __global__ void sparse_mla_attn_bf16_warp_split_kernel(
     const uint16_t* __restrict__ q_bf16,       // [M, n_heads, 512]
-    const uint16_t* __restrict__ kv_bf16,      // [kv_len, 512] or [max_batch, window_size, 512]
-    const uint16_t* __restrict__ comp_kv_base, // [max_batch, max_comp_len, 512] (when DUAL_KV)
+    const void* __restrict__ kv_bf16_raw,      // BF16 or DeepInfer MXFP8 (528 B/tok)
+    const void* __restrict__ comp_kv_base_raw, // BF16 or DeepInfer FP4-E4M3 (288 B/tok)
     const int32_t* __restrict__ seq_slots,     // [M] (when DUAL_KV)
     const float* __restrict__ attn_sink,       // [n_heads]
     const int32_t* __restrict__ topk_idxs,     // [M, topk]
@@ -181,13 +181,21 @@ __global__ void sparse_mla_attn_bf16_warp_split_kernel(
     float max_s = -1e30f;
     float sum_exp = 0.0f;
 
+    const uint16_t* kv_bf16 = reinterpret_cast<const uint16_t*>(kv_bf16_raw);
+    const uint16_t* comp_kv_base = reinterpret_cast<const uint16_t*>(comp_kv_base_raw);
+    const uint8_t* kv_u8 = reinterpret_cast<const uint8_t*>(kv_bf16_raw);
+    const uint8_t* comp_u8 = reinterpret_cast<const uint8_t*>(comp_kv_base_raw);
     const uint16_t* win_kv_seq = kv_bf16;
     const uint16_t* comp_kv_seq = comp_kv_base;
+    const uint8_t* win_u8_seq = kv_u8;
+    const uint8_t* comp_u8_seq = comp_u8;
     if constexpr (DUAL_KV) {
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * head_dim;
+        win_u8_seq = kv_u8 + static_cast<size_t>(seq_slot) * window_size * DS_WIN_KV_BYTES;
         if (comp_kv_base != nullptr) {
             comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * head_dim;
+            comp_u8_seq = comp_u8 + static_cast<size_t>(seq_slot) * max_comp_len * DS_COMP_KV_BYTES;
         }
     }
 
@@ -196,19 +204,38 @@ __global__ void sparse_mla_attn_bf16_warp_split_kernel(
         int32_t kv_idx = __ldg(idx_row + t);
         if (kv_idx < 0) continue;
 
-        const uint16_t* kv_ptr;
-        if constexpr (DUAL_KV) {
-            if (kv_idx < window_size) {
-                kv_ptr = win_kv_seq + static_cast<size_t>(kv_idx) * head_dim;
+        uint4 kvv0, kvv1;
+        if constexpr (QKV) {
+            if constexpr (DUAL_KV) {
+                if (kv_idx < window_size) {
+                    const uint8_t* row = win_u8_seq + static_cast<size_t>(kv_idx) * DS_WIN_KV_BYTES;
+                    kvv0 = ds_load_win_mxfp8_as_bf16x8(row, lane);
+                    kvv1 = ds_load_win_mxfp8_as_bf16x8(row, lane + 32);
+                } else {
+                    const uint8_t* row = comp_u8_seq + static_cast<size_t>(kv_idx - window_size) * DS_COMP_KV_BYTES;
+                    kvv0 = ds_load_comp_fp4_as_bf16x8(row, lane);
+                    kvv1 = ds_load_comp_fp4_as_bf16x8(row, lane + 32);
+                }
             } else {
-                kv_ptr = comp_kv_seq + static_cast<size_t>(kv_idx - window_size) * head_dim;
+                const uint8_t* row = kv_u8 + static_cast<size_t>(kv_idx) * DS_WIN_KV_BYTES;
+                kvv0 = ds_load_win_mxfp8_as_bf16x8(row, lane);
+                kvv1 = ds_load_win_mxfp8_as_bf16x8(row, lane + 32);
             }
         } else {
-            kv_ptr = kv_bf16 + static_cast<size_t>(kv_idx) * head_dim;
+            const uint16_t* kv_ptr;
+            if constexpr (DUAL_KV) {
+                if (kv_idx < window_size) {
+                    kv_ptr = win_kv_seq + static_cast<size_t>(kv_idx) * head_dim;
+                } else {
+                    kv_ptr = comp_kv_seq + static_cast<size_t>(kv_idx - window_size) * head_dim;
+                }
+            } else {
+                kv_ptr = kv_bf16 + static_cast<size_t>(kv_idx) * head_dim;
+            }
+            const uint4* kv4 = reinterpret_cast<const uint4*>(kv_ptr);
+            kvv0 = __ldg(kv4 + lane);
+            kvv1 = __ldg(kv4 + lane + 32);
         }
-        const uint4* kv4 = reinterpret_cast<const uint4*>(kv_ptr);
-        uint4 kvv0 = __ldg(kv4 + lane);
-        uint4 kvv1 = __ldg(kv4 + lane + 32);
         const __nv_bfloat162* k2_0 = reinterpret_cast<const __nv_bfloat162*>(&kvv0);
         const __nv_bfloat162* k2_1 = reinterpret_cast<const __nv_bfloat162*>(&kvv1);
 
@@ -377,11 +404,11 @@ __global__ void sparse_mla_attn_bf16_warp_split_kernel(
 
 // Ultra-fast 1-warp-per-head (4 heads/block = 128 threads, 0B SMEM, 0 __syncthreads(), 8x fewer Q loads!)
 // for short-window Sparse MLA (topk <= 16)! Eliminates 16KB SMEM merge + 8x redundant Q loads (~2us vs 9.3us!).
-template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV = false>
+template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV = false, bool QKV = false>
 __global__ void sparse_mla_attn_bf16_1warp_kernel(
     const uint16_t* __restrict__ q_bf16,
-    const uint16_t* __restrict__ kv_bf16,
-    const uint16_t* __restrict__ comp_kv_base,
+    const void* __restrict__ kv_bf16_raw,
+    const void* __restrict__ comp_kv_base_raw,
     const int32_t* __restrict__ seq_slots,
     const float* __restrict__ attn_sink,
     const int32_t* __restrict__ topk_idxs,
@@ -456,13 +483,21 @@ __global__ void sparse_mla_attn_bf16_1warp_kernel(
     float max_s = -1e30f;
     float sum_exp = 0.0f;
 
+    const uint16_t* kv_bf16 = reinterpret_cast<const uint16_t*>(kv_bf16_raw);
+    const uint16_t* comp_kv_base = reinterpret_cast<const uint16_t*>(comp_kv_base_raw);
+    const uint8_t* kv_u8 = reinterpret_cast<const uint8_t*>(kv_bf16_raw);
+    const uint8_t* comp_u8 = reinterpret_cast<const uint8_t*>(comp_kv_base_raw);
     const uint16_t* win_kv_seq = kv_bf16;
     const uint16_t* comp_kv_seq = comp_kv_base;
+    const uint8_t* win_u8_seq = kv_u8;
+    const uint8_t* comp_u8_seq = comp_u8;
     if constexpr (DUAL_KV) {
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * head_dim;
+        win_u8_seq = kv_u8 + static_cast<size_t>(seq_slot) * window_size * DS_WIN_KV_BYTES;
         if (comp_kv_base != nullptr) {
             comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * head_dim;
+            comp_u8_seq = comp_u8 + static_cast<size_t>(seq_slot) * max_comp_len * DS_COMP_KV_BYTES;
         }
     }
 
@@ -470,17 +505,36 @@ __global__ void sparse_mla_attn_bf16_1warp_kernel(
         int32_t kv_idx = __ldg(idx_row + t);
         if (kv_idx < 0) continue;
 
-        const uint16_t* kv_ptr;
-        if constexpr (DUAL_KV) {
-            kv_ptr = (kv_idx < window_size)
-                ? (win_kv_seq + static_cast<size_t>(kv_idx) * head_dim)
-                : (comp_kv_seq + static_cast<size_t>(kv_idx - window_size) * head_dim);
+        uint4 kvv0, kvv1;
+        if constexpr (QKV) {
+            if constexpr (DUAL_KV) {
+                if (kv_idx < window_size) {
+                    const uint8_t* row = win_u8_seq + static_cast<size_t>(kv_idx) * DS_WIN_KV_BYTES;
+                    kvv0 = ds_load_win_mxfp8_as_bf16x8(row, lane);
+                    kvv1 = ds_load_win_mxfp8_as_bf16x8(row, lane + 32);
+                } else {
+                    const uint8_t* row = comp_u8_seq + static_cast<size_t>(kv_idx - window_size) * DS_COMP_KV_BYTES;
+                    kvv0 = ds_load_comp_fp4_as_bf16x8(row, lane);
+                    kvv1 = ds_load_comp_fp4_as_bf16x8(row, lane + 32);
+                }
+            } else {
+                const uint8_t* row = kv_u8 + static_cast<size_t>(kv_idx) * DS_WIN_KV_BYTES;
+                kvv0 = ds_load_win_mxfp8_as_bf16x8(row, lane);
+                kvv1 = ds_load_win_mxfp8_as_bf16x8(row, lane + 32);
+            }
         } else {
-            kv_ptr = kv_bf16 + static_cast<size_t>(kv_idx) * head_dim;
+            const uint16_t* kv_ptr;
+            if constexpr (DUAL_KV) {
+                kv_ptr = (kv_idx < window_size)
+                    ? (win_kv_seq + static_cast<size_t>(kv_idx) * head_dim)
+                    : (comp_kv_seq + static_cast<size_t>(kv_idx - window_size) * head_dim);
+            } else {
+                kv_ptr = kv_bf16 + static_cast<size_t>(kv_idx) * head_dim;
+            }
+            const uint4* kv4 = reinterpret_cast<const uint4*>(kv_ptr);
+            kvv0 = __ldg(kv4 + lane);
+            kvv1 = __ldg(kv4 + lane + 32);
         }
-        const uint4* kv4 = reinterpret_cast<const uint4*>(kv_ptr);
-        uint4 kvv0 = __ldg(kv4 + lane);
-        uint4 kvv1 = __ldg(kv4 + lane + 32);
         const __nv_bfloat162* k2_0 = reinterpret_cast<const __nv_bfloat162*>(&kvv0);
         const __nv_bfloat162* k2_1 = reinterpret_cast<const __nv_bfloat162*>(&kvv1);
 
@@ -622,11 +676,11 @@ __device__ __forceinline__ void mla_ldmatrix_x4_trans(
 // SM103 Tensor Core Split-KV FlashMLA (H=64 in 4x16 head-groups, D=512 split 4x128)
 // cp.async double-buffered KV tiles overlap HBM3e loads with Q load and Tensor Core QK^T/PV!
 // ============================================================================
-template <bool FUSED_ROPE, bool DUAL_KV>
+template <bool FUSED_ROPE, bool DUAL_KV, bool QKV = false>
 __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
     const uint16_t* __restrict__ q_bf16,
-    const uint16_t* __restrict__ kv_bf16,
-    const uint16_t* __restrict__ comp_kv_base,
+    const void* __restrict__ kv_bf16_raw,
+    const void* __restrict__ comp_kv_base_raw,
     const int32_t* __restrict__ seq_slots,
     const int32_t* __restrict__ topk_idxs,
     const float* __restrict__ cos_sin,
@@ -673,13 +727,21 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
     }
 
     const int32_t* idx_row = topk_idxs + static_cast<size_t>(m_idx) * topk;
+    const uint16_t* kv_bf16 = reinterpret_cast<const uint16_t*>(kv_bf16_raw);
+    const uint16_t* comp_kv_base = reinterpret_cast<const uint16_t*>(comp_kv_base_raw);
+    const uint8_t* kv_u8 = reinterpret_cast<const uint8_t*>(kv_bf16_raw);
+    const uint8_t* comp_u8 = reinterpret_cast<const uint8_t*>(comp_kv_base_raw);
     const uint16_t* win_kv_seq = kv_bf16;
     const uint16_t* comp_kv_seq = comp_kv_base;
+    const uint8_t* win_u8_seq = kv_u8;
+    const uint8_t* comp_u8_seq = comp_u8;
     if constexpr (DUAL_KV) {
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * 512;
+        win_u8_seq = kv_u8 + static_cast<size_t>(seq_slot) * window_size * DS_WIN_KV_BYTES;
         if (comp_kv_base != nullptr) {
             comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * 512;
+            comp_u8_seq = comp_u8 + static_cast<size_t>(seq_slot) * max_comp_len * DS_COMP_KV_BYTES;
         }
     }
 
@@ -705,21 +767,38 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
                 int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
                 uint4* dst4 = reinterpret_cast<uint4*>(s_kv[buf][r]);
                 if (kv_i >= 0) {
-                    const uint16_t* kv_ptr;
-                    if constexpr (DUAL_KV) {
-                        kv_ptr = (kv_i < window_size)
-                            ? (win_kv_seq + static_cast<size_t>(kv_i) * 512)
-                            : (comp_kv_seq + static_cast<size_t>(kv_i - window_size) * 512);
+                    if constexpr (QKV) {
+                        if constexpr (DUAL_KV) {
+                            if (kv_i < window_size) {
+                                dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
+                                    win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
+                            } else {
+                                dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
+                                    comp_u8_seq + static_cast<size_t>(kv_i - window_size) * DS_COMP_KV_BYTES, load_c4);
+                            }
+                        } else {
+                            dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
+                                kv_u8 + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
+                        }
                     } else {
-                        kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
+                        const uint16_t* kv_ptr;
+                        if constexpr (DUAL_KV) {
+                            kv_ptr = (kv_i < window_size)
+                                ? (win_kv_seq + static_cast<size_t>(kv_i) * 512)
+                                : (comp_kv_seq + static_cast<size_t>(kv_i - window_size) * 512);
+                        } else {
+                            kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
+                        }
+                        mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
                     }
-                    mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
                 } else {
                     dst4[load_c4] = zero4;
                 }
             }
         }
-        mla_cp_async_commit();
+        if constexpr (!QKV) {
+            mla_cp_async_commit();
+        }
     };
 
     // Kick off async prefetch of tile 0 BEFORE loading Q so KV latency overlaps Q load!
@@ -795,9 +874,9 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
             // Ensure previous iteration finished reading s_kv[nxt_buf] before overwriting it.
             if (tile > tile_begin) __syncthreads();
             prefetch_tile(tile + 1, nxt_buf);
-            mla_cp_async_wait<1>();
+            if constexpr (!QKV) mla_cp_async_wait<1>();
         } else {
-            mla_cp_async_wait<0>();
+            if constexpr (!QKV) mla_cp_async_wait<0>();
         }
         __syncthreads();
 
@@ -1259,10 +1338,10 @@ __device__ __forceinline__ void mla_emit_warp_128d(
 // Shares each window_kv tile across up to 16 consecutive Q tokens (14.3x KV reuse), eliminates
 // split_o and Stage-2 merge, and falls back dynamically per-CTA if seq_slots/pos_ids are non-contiguous
 // (100% CUDA Graph safe for both prefill and concurrent decode!).
-template <bool FUSED_ROPE, bool WRITE_MXFP8>
+template <bool FUSED_ROPE, bool WRITE_MXFP8, bool QKV = false>
 __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
     const uint16_t* __restrict__ q_bf16,
-    const uint16_t* __restrict__ win_kv_base,
+    const void* __restrict__ win_kv_base_raw,
     const int32_t* __restrict__ seq_slots,
     const float* __restrict__ attn_sink,
     const int32_t* __restrict__ topk_idxs,
@@ -1277,7 +1356,8 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
     int o_groups,
     int ring_cap,
     int sw_len,
-    float softmax_scale) {
+    float softmax_scale,
+    int min_win_pos = 0) {
     const int h_idx = blockIdx.x;
     const int q_base = static_cast<int>(blockIdx.y) * 16;
     const int q_count = min(16, m - q_base);
@@ -1324,10 +1404,13 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
     if (s_fast_causal != 0) {
         const int p0 = s_pos[0];
         const int slot = s_slot[0];
-        const int k_start = max(0, p0 - (sw_len - 1));
+        const int k_start = max(min_win_pos, p0 - (sw_len - 1));
         const int k_end = p0 + q_count;
         const int n_tiles = (k_end - k_start + 15) >> 4;
-        const uint16_t* win_kv_seq = win_kv_base + static_cast<size_t>(slot) * ring_cap * 512;
+        const uint16_t* win_kv_seq = reinterpret_cast<const uint16_t*>(win_kv_base_raw)
+            + static_cast<size_t>(slot) * ring_cap * 512;
+        const uint8_t* win_u8_seq = reinterpret_cast<const uint8_t*>(win_kv_base_raw)
+            + static_cast<size_t>(slot) * ring_cap * DS_WIN_KV_BYTES;
 
         const int load_r_sub = tid >> 6;
         const int load_c4 = tid & 63;
@@ -1342,14 +1425,19 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
                 uint4* dst4 = reinterpret_cast<uint4*>(s_kv[buf][r]);
                 if (kp < k_end) {
                     int kv_slot = kp % ring_cap;
-                    const uint4* src4 = reinterpret_cast<const uint4*>(
-                        win_kv_seq + static_cast<size_t>(kv_slot) * 512);
-                    mla_cp_async_16(dst4 + load_c4, src4 + load_c4);
+                    if constexpr (QKV) {
+                        dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
+                            win_u8_seq + static_cast<size_t>(kv_slot) * DS_WIN_KV_BYTES, load_c4);
+                    } else {
+                        const uint4* src4 = reinterpret_cast<const uint4*>(
+                            win_kv_seq + static_cast<size_t>(kv_slot) * 512);
+                        mla_cp_async_16(dst4 + load_c4, src4 + load_c4);
+                    }
                 } else {
                     dst4[load_c4] = zero4;
                 }
             }
-            mla_cp_async_commit();
+            if constexpr (!QKV) mla_cp_async_commit();
         };
 
         if (n_tiles > 0) prefetch_tile(0, 0);
@@ -1440,9 +1528,9 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
             if (has_next) {
                 if (tile > 0) __syncthreads();
                 prefetch_tile(tile + 1, nxt_buf);
-                mla_cp_async_wait<1>();
+                if constexpr (!QKV) mla_cp_async_wait<1>();
             } else {
-                mla_cp_async_wait<0>();
+                if constexpr (!QKV) mla_cp_async_wait<0>();
             }
             __syncthreads();
 
@@ -1648,15 +1736,25 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
 
         float max_s = -1e30f;
         float sum_exp = 0.0f;
-        const uint16_t* win_kv_seq = win_kv_base + static_cast<size_t>(seq_slot) * ring_cap * 512;
+        const uint16_t* win_kv_seq = reinterpret_cast<const uint16_t*>(win_kv_base_raw)
+            + static_cast<size_t>(seq_slot) * ring_cap * 512;
+        const uint8_t* win_u8_seq = reinterpret_cast<const uint8_t*>(win_kv_base_raw)
+            + static_cast<size_t>(seq_slot) * ring_cap * DS_WIN_KV_BYTES;
 
         for (int t = 0; t < sw_len; ++t) {
             int32_t kv_idx = __ldg(idx_row + t);
             if (kv_idx < 0) continue;
-            const uint4* kv4 = reinterpret_cast<const uint4*>(
-                win_kv_seq + static_cast<size_t>(kv_idx) * 512);
-            uint4 kvv0 = __ldg(kv4 + lane);
-            uint4 kvv1 = __ldg(kv4 + lane + 32);
+            uint4 kvv0, kvv1;
+            if constexpr (QKV) {
+                const uint8_t* row = win_u8_seq + static_cast<size_t>(kv_idx) * DS_WIN_KV_BYTES;
+                kvv0 = ds_load_win_mxfp8_as_bf16x8(row, lane);
+                kvv1 = ds_load_win_mxfp8_as_bf16x8(row, lane + 32);
+            } else {
+                const uint4* kv4 = reinterpret_cast<const uint4*>(
+                    win_kv_seq + static_cast<size_t>(kv_idx) * 512);
+                kvv0 = __ldg(kv4 + lane);
+                kvv1 = __ldg(kv4 + lane + 32);
+            }
             const __nv_bfloat162* k2_0 = reinterpret_cast<const __nv_bfloat162*>(&kvv0);
             const __nv_bfloat162* k2_1 = reinterpret_cast<const __nv_bfloat162*>(&kvv1);
 
@@ -1774,11 +1872,11 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_causal_window_kernel(
 // 64-Head Shared-KV Split-KV Stage 1 (512 threads = 4 warp-groups = ALL 64 heads in 1 CTA!).
 // Loads each 16-key KV tile ONCE from Grace-ATS UVA into shared s_kv[2][16][260] (4x less KV
 // traffic than 16-head Stage 1, 2 cp.async instructions per thread!). Feeds existing Stage-2 merge.
-template <bool FUSED_ROPE, bool DUAL_KV>
+template <bool FUSED_ROPE, bool DUAL_KV, bool QKV = false>
 __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kernel(
     const uint16_t* __restrict__ q_bf16,
-    const uint16_t* __restrict__ kv_bf16,
-    const uint16_t* __restrict__ comp_kv_base,
+    const void* __restrict__ kv_bf16_raw,
+    const void* __restrict__ comp_kv_base_raw,
     const int32_t* __restrict__ seq_slots,
     const int32_t* __restrict__ topk_idxs,
     const float* __restrict__ cos_sin,
@@ -1818,13 +1916,21 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
     }
 
     const int32_t* idx_row = topk_idxs + static_cast<size_t>(m_idx) * topk;
+    const uint16_t* kv_bf16 = reinterpret_cast<const uint16_t*>(kv_bf16_raw);
+    const uint16_t* comp_kv_base = reinterpret_cast<const uint16_t*>(comp_kv_base_raw);
+    const uint8_t* kv_u8 = reinterpret_cast<const uint8_t*>(kv_bf16_raw);
+    const uint8_t* comp_u8 = reinterpret_cast<const uint8_t*>(comp_kv_base_raw);
     const uint16_t* win_kv_seq = kv_bf16;
     const uint16_t* comp_kv_seq = comp_kv_base;
+    const uint8_t* win_u8_seq = kv_u8;
+    const uint8_t* comp_u8_seq = comp_u8;
     if constexpr (DUAL_KV) {
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * 512;
+        win_u8_seq = kv_u8 + static_cast<size_t>(seq_slot) * window_size * DS_WIN_KV_BYTES;
         if (comp_kv_base != nullptr) {
             comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * 512;
+            comp_u8_seq = comp_u8 + static_cast<size_t>(seq_slot) * max_comp_len * DS_COMP_KV_BYTES;
         }
     }
 
@@ -1845,21 +1951,36 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
                 int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
                 uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
                 if (kv_i >= 0) {
-                    const uint16_t* kv_ptr;
-                    if constexpr (DUAL_KV) {
-                        kv_ptr = (kv_i < window_size)
-                            ? (win_kv_seq + static_cast<size_t>(kv_i) * 512)
-                            : (comp_kv_seq + static_cast<size_t>(kv_i - window_size) * 512);
+                    if constexpr (QKV) {
+                        if constexpr (DUAL_KV) {
+                            if (kv_i < window_size) {
+                                dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
+                                    win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
+                            } else {
+                                dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
+                                    comp_u8_seq + static_cast<size_t>(kv_i - window_size) * DS_COMP_KV_BYTES, load_c4);
+                            }
+                        } else {
+                            dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
+                                kv_u8 + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
+                        }
                     } else {
-                        kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
+                        const uint16_t* kv_ptr;
+                        if constexpr (DUAL_KV) {
+                            kv_ptr = (kv_i < window_size)
+                                ? (win_kv_seq + static_cast<size_t>(kv_i) * 512)
+                                : (comp_kv_seq + static_cast<size_t>(kv_i - window_size) * 512);
+                        } else {
+                            kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
+                        }
+                        mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
                     }
-                    mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
                 } else {
                     dst4[load_c4] = zero4;
                 }
             }
         }
-        mla_cp_async_commit();
+        if constexpr (!QKV) mla_cp_async_commit();
     };
 
     if (tile_begin < tile_end) prefetch_tile(tile_begin, 0);
@@ -1932,9 +2053,9 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
         if (has_next) {
             if (tile > tile_begin) __syncthreads();
             prefetch_tile(tile + 1, nxt_buf);
-            mla_cp_async_wait<1>();
+            if constexpr (!QKV) mla_cp_async_wait<1>();
         } else {
-            mla_cp_async_wait<0>();
+            if constexpr (!QKV) mla_cp_async_wait<0>();
         }
         __syncthreads();
 
@@ -2055,10 +2176,10 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
 
 // 4-Head Q-batched Causal Sliding-Window SM103 Tensor Core FlashMLA (4 heads x 16 Q-tokens = 64 Q-vectors/CTA!).
 // Shares each window_kv tile across 64 Q vectors (57x fewer KV loads than per-token, 2 cp.async/thread!).
-template <bool FUSED_ROPE, bool WRITE_MXFP8>
+template <bool FUSED_ROPE, bool WRITE_MXFP8, bool QKV = false>
 __global__ void __launch_bounds__(512, 1) sparse_mla_tc_causal_window_4h_kernel(
     const uint16_t* __restrict__ q_bf16,
-    const uint16_t* __restrict__ win_kv_base,
+    const void* __restrict__ win_kv_base_raw,
     const int32_t* __restrict__ seq_slots,
     const float* __restrict__ attn_sink,
     const int32_t* __restrict__ topk_idxs,
@@ -2073,7 +2194,8 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_causal_window_4h_kernel(
     int o_groups,
     int ring_cap,
     int sw_len,
-    float softmax_scale) {
+    float softmax_scale,
+    int min_win_pos = 0) {
     extern __shared__ __align__(16) uint8_t smem_raw[];
     auto& sm = *reinterpret_cast<MlaCausal4hSmem*>(smem_raw);
 
@@ -2115,10 +2237,13 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_causal_window_4h_kernel(
     if (sm.s_fast_causal != 0) {
         const int p0 = sm.s_pos[0];
         const int slot = sm.s_slot[0];
-        const int k_start = max(0, p0 - (sw_len - 1));
+        const int k_start = max(min_win_pos, p0 - (sw_len - 1));
         const int k_end = p0 + q_count;
         const int n_tiles = (k_end - k_start + 15) >> 4;
-        const uint16_t* win_kv_seq = win_kv_base + static_cast<size_t>(slot) * ring_cap * 512;
+        const uint16_t* win_kv_seq = reinterpret_cast<const uint16_t*>(win_kv_base_raw)
+            + static_cast<size_t>(slot) * ring_cap * 512;
+        const uint8_t* win_u8_seq = reinterpret_cast<const uint8_t*>(win_kv_base_raw)
+            + static_cast<size_t>(slot) * ring_cap * DS_WIN_KV_BYTES;
 
         const int load_r_sub = tid >> 6; // 0..7
         const int load_c4 = tid & 63;    // 0..63
@@ -2133,14 +2258,19 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_causal_window_4h_kernel(
                 uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
                 if (kp < k_end) {
                     int kv_slot = kp % ring_cap;
-                    const uint4* src4 = reinterpret_cast<const uint4*>(
-                        win_kv_seq + static_cast<size_t>(kv_slot) * 512);
-                    mla_cp_async_16(dst4 + load_c4, src4 + load_c4);
+                    if constexpr (QKV) {
+                        dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
+                            win_u8_seq + static_cast<size_t>(kv_slot) * DS_WIN_KV_BYTES, load_c4);
+                    } else {
+                        const uint4* src4 = reinterpret_cast<const uint4*>(
+                            win_kv_seq + static_cast<size_t>(kv_slot) * 512);
+                        mla_cp_async_16(dst4 + load_c4, src4 + load_c4);
+                    }
                 } else {
                     dst4[load_c4] = zero4;
                 }
             }
-            mla_cp_async_commit();
+            if constexpr (!QKV) mla_cp_async_commit();
         };
 
         if (n_tiles > 0) prefetch_tile(0, 0);
@@ -2229,9 +2359,9 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_causal_window_4h_kernel(
             if (has_next) {
                 if (tile > 0) __syncthreads();
                 prefetch_tile(tile + 1, nxt_buf);
-                mla_cp_async_wait<1>();
+                if constexpr (!QKV) mla_cp_async_wait<1>();
             } else {
-                mla_cp_async_wait<0>();
+                if constexpr (!QKV) mla_cp_async_wait<0>();
             }
             __syncthreads();
 
@@ -2415,13 +2545,23 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_causal_window_4h_kernel(
         }
 
         float max_s = -1e30f, sum_exp = 0.0f;
-        const uint16_t* win_kv_seq = win_kv_base + static_cast<size_t>(seq_slot) * ring_cap * 512;
+        const uint16_t* win_kv_seq = reinterpret_cast<const uint16_t*>(win_kv_base_raw)
+            + static_cast<size_t>(seq_slot) * ring_cap * 512;
+        const uint8_t* win_u8_seq = reinterpret_cast<const uint8_t*>(win_kv_base_raw)
+            + static_cast<size_t>(seq_slot) * ring_cap * DS_WIN_KV_BYTES;
         for (int t = 0; t < sw_len; ++t) {
             int32_t kv_idx = __ldg(idx_row + t);
             if (kv_idx < 0) continue;
-            const uint4* kv4 = reinterpret_cast<const uint4*>(win_kv_seq + static_cast<size_t>(kv_idx) * 512);
-            uint4 kvv0 = __ldg(kv4 + lane);
-            uint4 kvv1 = __ldg(kv4 + lane + 32);
+            uint4 kvv0, kvv1;
+            if constexpr (QKV) {
+                const uint8_t* row = win_u8_seq + static_cast<size_t>(kv_idx) * DS_WIN_KV_BYTES;
+                kvv0 = ds_load_win_mxfp8_as_bf16x8(row, lane);
+                kvv1 = ds_load_win_mxfp8_as_bf16x8(row, lane + 32);
+            } else {
+                const uint4* kv4 = reinterpret_cast<const uint4*>(win_kv_seq + static_cast<size_t>(kv_idx) * 512);
+                kvv0 = __ldg(kv4 + lane);
+                kvv1 = __ldg(kv4 + lane + 32);
+            }
             const __nv_bfloat162* k2_0 = reinterpret_cast<const __nv_bfloat162*>(&kvv0);
             const __nv_bfloat162* k2_1 = reinterpret_cast<const __nv_bfloat162*>(&kvv1);
             float2 kv_reg[8];
@@ -2527,12 +2667,12 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_causal_window_4h_kernel(
 // Eliminates split_o HBM traffic, Stage-2 merge kernel launch, and the MLA_MAX_TOTAL_SPLITS cap while
 // sharing each KV tile across WG_PER_CTA * 16 heads (16 / 32 / 64 heads per CTA) with 2- or 4-stage
 // cp.async prefetching (4-stage hides Grace-C2C compress_kv latency at 0 occupancy loss on WG=4!).
-template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV, int WG_PER_CTA, int KV_STAGES = 2>
+template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV, int WG_PER_CTA, int KV_STAGES = 2, bool QKV = false>
 __global__ void __launch_bounds__(WG_PER_CTA * 128, (WG_PER_CTA == 1 ? 4 : (WG_PER_CTA == 2 ? 2 : 1)))
 sparse_mla_tc_fused_kernel(
     const uint16_t* __restrict__ q_bf16,
-    const uint16_t* __restrict__ kv_bf16,
-    const uint16_t* __restrict__ comp_kv_base,
+    const void* __restrict__ kv_bf16_raw,
+    const void* __restrict__ comp_kv_base_raw,
     const int32_t* __restrict__ seq_slots,
     const float* __restrict__ attn_sink,
     const int32_t* __restrict__ topk_idxs,
@@ -2571,13 +2711,21 @@ sparse_mla_tc_fused_kernel(
     }
 
     const int32_t* idx_row = topk_idxs + static_cast<size_t>(m_idx) * topk;
+    const uint16_t* kv_bf16 = reinterpret_cast<const uint16_t*>(kv_bf16_raw);
+    const uint16_t* comp_kv_base = reinterpret_cast<const uint16_t*>(comp_kv_base_raw);
+    const uint8_t* kv_u8 = reinterpret_cast<const uint8_t*>(kv_bf16_raw);
+    const uint8_t* comp_u8 = reinterpret_cast<const uint8_t*>(comp_kv_base_raw);
     const uint16_t* win_kv_seq = kv_bf16;
     const uint16_t* comp_kv_seq = comp_kv_base;
+    const uint8_t* win_u8_seq = kv_u8;
+    const uint8_t* comp_u8_seq = comp_u8;
     if constexpr (DUAL_KV) {
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * 512;
+        win_u8_seq = kv_u8 + static_cast<size_t>(seq_slot) * window_size * DS_WIN_KV_BYTES;
         if (comp_kv_base != nullptr) {
             comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * 512;
+            comp_u8_seq = comp_u8 + static_cast<size_t>(seq_slot) * max_comp_len * DS_COMP_KV_BYTES;
         }
     }
 
@@ -2598,21 +2746,36 @@ sparse_mla_tc_fused_kernel(
                 int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
                 uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
                 if (kv_i >= 0) {
-                    const uint16_t* kv_ptr;
-                    if constexpr (DUAL_KV) {
-                        kv_ptr = (kv_i < window_size)
-                            ? (win_kv_seq + static_cast<size_t>(kv_i) * 512)
-                            : (comp_kv_seq + static_cast<size_t>(kv_i - window_size) * 512);
+                    if constexpr (QKV) {
+                        if constexpr (DUAL_KV) {
+                            if (kv_i < window_size) {
+                                dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
+                                    win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
+                            } else {
+                                dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
+                                    comp_u8_seq + static_cast<size_t>(kv_i - window_size) * DS_COMP_KV_BYTES, load_c4);
+                            }
+                        } else {
+                            dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
+                                kv_u8 + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
+                        }
                     } else {
-                        kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
+                        const uint16_t* kv_ptr;
+                        if constexpr (DUAL_KV) {
+                            kv_ptr = (kv_i < window_size)
+                                ? (win_kv_seq + static_cast<size_t>(kv_i) * 512)
+                                : (comp_kv_seq + static_cast<size_t>(kv_i - window_size) * 512);
+                        } else {
+                            kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
+                        }
+                        mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
                     }
-                    mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
                 } else {
                     dst4[load_c4] = zero4;
                 }
             }
         }
-        mla_cp_async_commit();
+        if constexpr (!QKV) mla_cp_async_commit();
     };
 
     if (n_tiles > 0) prefetch_tile(0, 0);
@@ -2701,13 +2864,13 @@ sparse_mla_tc_fused_kernel(
             if (tile + 3 < n_tiles) {
                 if (tile > 0) __syncthreads();
                 prefetch_tile(tile + 3, (tile + 3) & 3);
-                mla_cp_async_wait<3>();
+                if constexpr (!QKV) mla_cp_async_wait<3>();
             } else if (tile + 2 < n_tiles) {
-                mla_cp_async_wait<2>();
+                if constexpr (!QKV) mla_cp_async_wait<2>();
             } else if (tile + 1 < n_tiles) {
-                mla_cp_async_wait<1>();
+                if constexpr (!QKV) mla_cp_async_wait<1>();
             } else {
-                mla_cp_async_wait<0>();
+                if constexpr (!QKV) mla_cp_async_wait<0>();
             }
         } else {
             int nxt_buf = cur_buf ^ 1;
@@ -2715,9 +2878,9 @@ sparse_mla_tc_fused_kernel(
             if (has_next) {
                 if (tile > 0) __syncthreads();
                 prefetch_tile(tile + 1, nxt_buf);
-                mla_cp_async_wait<1>();
+                if constexpr (!QKV) mla_cp_async_wait<1>();
             } else {
-                mla_cp_async_wait<0>();
+                if constexpr (!QKV) mla_cp_async_wait<0>();
             }
         }
         __syncthreads();
@@ -2878,12 +3041,12 @@ struct alignas(16) MlaWgKv32Smem {
     int      s_any_valid[3];
 };
 
-template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV>
+template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV, bool QKV = false>
 __global__ void __launch_bounds__(512, 1)
 sparse_mla_tc_fused_kv32_kernel(
     const uint16_t* __restrict__ q_bf16,
-    const uint16_t* __restrict__ kv_bf16,
-    const uint16_t* __restrict__ comp_kv_base,
+    const void* __restrict__ kv_bf16_raw,
+    const void* __restrict__ comp_kv_base_raw,
     const int32_t* __restrict__ seq_slots,
     const float* __restrict__ attn_sink,
     const int32_t* __restrict__ topk_idxs,
@@ -2922,13 +3085,21 @@ sparse_mla_tc_fused_kv32_kernel(
     }
 
     const int32_t* idx_row = topk_idxs + static_cast<size_t>(m_idx) * topk;
+    const uint16_t* kv_bf16 = reinterpret_cast<const uint16_t*>(kv_bf16_raw);
+    const uint16_t* comp_kv_base = reinterpret_cast<const uint16_t*>(comp_kv_base_raw);
+    const uint8_t* kv_u8 = reinterpret_cast<const uint8_t*>(kv_bf16_raw);
+    const uint8_t* comp_u8 = reinterpret_cast<const uint8_t*>(comp_kv_base_raw);
     const uint16_t* win_kv_seq = kv_bf16;
     const uint16_t* comp_kv_seq = comp_kv_base;
+    const uint8_t* win_u8_seq = kv_u8;
+    const uint8_t* comp_u8_seq = comp_u8;
     if constexpr (DUAL_KV) {
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * 512;
+        win_u8_seq = kv_u8 + static_cast<size_t>(seq_slot) * window_size * DS_WIN_KV_BYTES;
         if (comp_kv_base != nullptr) {
             comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * 512;
+            comp_u8_seq = comp_u8 + static_cast<size_t>(seq_slot) * max_comp_len * DS_COMP_KV_BYTES;
         }
     }
 
@@ -2949,21 +3120,36 @@ sparse_mla_tc_fused_kv32_kernel(
                 int32_t kv_i = __shfl_sync(0xFFFFFFFFu, my_kv, r);
                 uint4* dst4 = reinterpret_cast<uint4*>(sm.s_kv[buf][r]);
                 if (kv_i >= 0) {
-                    const uint16_t* kv_ptr;
-                    if constexpr (DUAL_KV) {
-                        kv_ptr = (kv_i < window_size)
-                            ? (win_kv_seq + static_cast<size_t>(kv_i) * 512)
-                            : (comp_kv_seq + static_cast<size_t>(kv_i - window_size) * 512);
+                    if constexpr (QKV) {
+                        if constexpr (DUAL_KV) {
+                            if (kv_i < window_size) {
+                                dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
+                                    win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
+                            } else {
+                                dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
+                                    comp_u8_seq + static_cast<size_t>(kv_i - window_size) * DS_COMP_KV_BYTES, load_c4);
+                            }
+                        } else {
+                            dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
+                                kv_u8 + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
+                        }
                     } else {
-                        kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
+                        const uint16_t* kv_ptr;
+                        if constexpr (DUAL_KV) {
+                            kv_ptr = (kv_i < window_size)
+                                ? (win_kv_seq + static_cast<size_t>(kv_i) * 512)
+                                : (comp_kv_seq + static_cast<size_t>(kv_i - window_size) * 512);
+                        } else {
+                            kv_ptr = kv_bf16 + static_cast<size_t>(kv_i) * 512;
+                        }
+                        mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
                     }
-                    mla_cp_async_16(dst4 + load_c4, reinterpret_cast<const uint4*>(kv_ptr) + load_c4);
                 } else {
                     dst4[load_c4] = zero4;
                 }
             }
         }
-        mla_cp_async_commit();
+        if constexpr (!QKV) mla_cp_async_commit();
     };
 
     if (n_tiles > 0) prefetch_tile(0, 0);
@@ -3043,11 +3229,11 @@ sparse_mla_tc_fused_kv32_kernel(
         if (tile + 2 < n_tiles) {
             if (tile > 0) __syncthreads();
             prefetch_tile(tile + 2, (tile + 2) % 3);
-            mla_cp_async_wait<2>();
+            if constexpr (!QKV) mla_cp_async_wait<2>();
         } else if (tile + 1 < n_tiles) {
-            mla_cp_async_wait<1>();
+            if constexpr (!QKV) mla_cp_async_wait<1>();
         } else {
-            mla_cp_async_wait<0>();
+            if constexpr (!QKV) mla_cp_async_wait<0>();
         }
         __syncthreads();
 
@@ -3358,8 +3544,8 @@ struct alignas(128) MlaTc5Kv128Smem {
     uint16_t s_q[64][65][8];       // 66,560 B
     uint16_t s_kv[64][129][8];     // 132,096 B
     uint16_t s_p[16][65][8];       // 16,640 B
-    const uint16_t* s_ptr[128];    // 1,024 B
-    uint8_t  s_valid[2][128];      // 256 B (double-buffered, race-free)
+    const void* s_ptr[128];        // 1,024 B
+    uint8_t  s_valid[2][128];      // 256 B (0=invalid, 1=win_kv, 2=comp_kv; double-buffered)
     float    s_lw_max[4][64];      // 1,024 B
     float    s_lw_sum[4][64];      // 1,024 B
     float    s_max[64];            // 256 B
@@ -3373,11 +3559,12 @@ struct alignas(128) MlaTc5Kv128Smem {
     uint32_t tmem_base;
 };
 
+template <bool QKV = false>
 __global__ void __launch_bounds__(512, 1)
 sparse_mla_tc5_kv128_m128_kernel(
     const uint16_t* __restrict__ q_bf16,
-    const uint16_t* __restrict__ kv_bf16,
-    const uint16_t* __restrict__ comp_kv_base,
+    const void* __restrict__ kv_bf16_raw,
+    const void* __restrict__ comp_kv_base_raw,
     const int32_t* __restrict__ seq_slots,
     const float* __restrict__ attn_sink,
     const int32_t* __restrict__ topk_idxs,
@@ -3404,21 +3591,37 @@ sparse_mla_tc5_kv128_m128_kernel(
     if (tid < 64) { sm.s_max[tid] = -1e30f; sm.s_sum[tid] = 0.0f; }
 
     int seq_slot = seq_slots[m_idx];
-    const uint16_t* win_seq = kv_bf16 + (size_t)seq_slot * window_size * 512;
-    const uint16_t* comp_seq = comp_kv_base ? (comp_kv_base + (size_t)seq_slot * max_comp_len * 512) : nullptr;
+    const uint16_t* win_seq = reinterpret_cast<const uint16_t*>(kv_bf16_raw) + (size_t)seq_slot * window_size * 512;
+    const uint16_t* comp_seq = comp_kv_base_raw ? (reinterpret_cast<const uint16_t*>(comp_kv_base_raw) + (size_t)seq_slot * max_comp_len * 512) : nullptr;
+    const uint8_t* win_u8_seq = reinterpret_cast<const uint8_t*>(kv_bf16_raw) + (size_t)seq_slot * window_size * DS_WIN_KV_BYTES;
+    const uint8_t* comp_u8_seq = comp_kv_base_raw ? (reinterpret_cast<const uint8_t*>(comp_kv_base_raw) + (size_t)seq_slot * max_comp_len * DS_COMP_KV_BYTES) : nullptr;
     const int32_t* idx_row = topk_idxs + (size_t)m_idx * topk;
     const int n_tiles = (topk + 127) >> 7;
 
+    auto resolve_kv_ptr = [&](int32_t kv_i, const void*& out_p, uint8_t& out_tag) {
+        if (kv_i < 0) {
+            out_p = nullptr;
+            out_tag = 0;
+        } else if (kv_i < window_size) {
+            out_p = QKV
+                ? static_cast<const void*>(win_u8_seq + (size_t)kv_i * DS_WIN_KV_BYTES)
+                : static_cast<const void*>(win_seq + (size_t)kv_i * 512);
+            out_tag = 1;
+        } else {
+            out_p = QKV
+                ? static_cast<const void*>(comp_u8_seq + (size_t)(kv_i - window_size) * DS_COMP_KV_BYTES)
+                : static_cast<const void*>(comp_seq + (size_t)(kv_i - window_size) * 512);
+            out_tag = 2;
+        }
+    };
+
     if (tid < 128) {
         int32_t kv_i = (tid < topk) ? __ldg(idx_row + tid) : -1;
-        const uint16_t* p = nullptr;
-        if (kv_i >= 0) {
-            p = (kv_i < window_size)
-                ? (win_seq + (size_t)kv_i * 512)
-                : (comp_seq + (size_t)(kv_i - window_size) * 512);
-        }
+        const void* p = nullptr;
+        uint8_t tag = 0;
+        resolve_kv_ptr(kv_i, p, tag);
         sm.s_ptr[tid] = p;
-        sm.s_valid[0][tid] = (kv_i >= 0) ? 1 : 0;
+        sm.s_valid[0][tid] = tag;
         uint32_t any_w = __any_sync(0xFFFFFFFFu, kv_i >= 0);
         if (lane == 0) sm.s_any_valid[0][warp] = any_w;
     }
@@ -3442,32 +3645,42 @@ sparse_mla_tc5_kv128_m128_kernel(
     const int q_d = tid & 15;
     const int q_r = tid >> 4;
     const uint4 zero4 = make_uint4(0, 0, 0, 0);
-    auto load_dc = [&](int dc) {
+    auto load_dc = [&](int dc, int buf_idx) {
         int db = dc * 16 + q_d;
         int dof = db * 8;
         #pragma unroll
         for (int rb = 0; rb < 128; rb += 32) {
             int r = rb + q_r;
-            const uint16_t* p = sm.s_ptr[r];
+            const void* p = sm.s_ptr[r];
             if (p != nullptr) {
-                mla_tc5_cp16(&sm.s_kv[db][r][0], p + dof);
+                if constexpr (QKV) {
+                    uint8_t tag = sm.s_valid[buf_idx][r];
+                    const uint8_t* pu8 = reinterpret_cast<const uint8_t*>(p);
+                    *reinterpret_cast<uint4*>(&sm.s_kv[db][r][0]) = (tag == 1)
+                        ? ds_load_win_mxfp8_as_bf16x8(pu8, db)
+                        : ds_load_comp_fp4_as_bf16x8(pu8, db);
+                } else {
+                    mla_tc5_cp16(&sm.s_kv[db][r][0], reinterpret_cast<const uint16_t*>(p) + dof);
+                }
             } else {
                 *reinterpret_cast<uint4*>(&sm.s_kv[db][r][0]) = zero4;
             }
         }
-        mla_cp_async_commit();
+        if constexpr (!QKV) mla_cp_async_commit();
     };
 
     uint32_t cur_any = (n_tiles > 0)
         ? (sm.s_any_valid[0][0] | sm.s_any_valid[0][1] | sm.s_any_valid[0][2] | sm.s_any_valid[0][3])
         : 0u;
     if (cur_any) {
-        load_dc(0);
-        load_dc(1);
-        load_dc(2);
-        load_dc(3);
+        load_dc(0, 0);
+        load_dc(1, 0);
+        load_dc(2, 0);
+        load_dc(3, 0);
     }
-    if (cur_any) {
+    if constexpr (QKV) {
+        mla_cp_async_wait<0>(); // wait for s_q cp.async
+    } else if (cur_any) {
         mla_cp_async_wait<4>();
     } else {
         mla_cp_async_wait<0>();
@@ -3518,12 +3731,11 @@ sparse_mla_tc5_kv128_m128_kernel(
                 if (tid < 128) {
                     int nt = ((tile + 1) << 7) + tid;
                     int32_t kv_i = (nt < topk) ? __ldg(idx_row + nt) : -1;
-                    sm.s_ptr[tid] = (kv_i >= 0)
-                        ? ((kv_i < window_size)
-                            ? (win_seq + (size_t)kv_i * 512)
-                            : (comp_seq + (size_t)(kv_i - window_size) * 512))
-                        : nullptr;
-                    sm.s_valid[nxt_b][tid] = (kv_i >= 0) ? 1 : 0;
+                    const void* p = nullptr;
+                    uint8_t tag = 0;
+                    resolve_kv_ptr(kv_i, p, tag);
+                    sm.s_ptr[tid] = p;
+                    sm.s_valid[nxt_b][tid] = tag;
                     uint32_t any_w = __any_sync(0xFFFFFFFFu, kv_i >= 0);
                     if (lane == 0) sm.s_any_valid[nxt_b][warp] = any_w;
                 }
@@ -3531,15 +3743,15 @@ sparse_mla_tc5_kv128_m128_kernel(
                 cur_any = sm.s_any_valid[nxt_b][0] | sm.s_any_valid[nxt_b][1]
                         | sm.s_any_valid[nxt_b][2] | sm.s_any_valid[nxt_b][3];
                 if (cur_any) {
-                    load_dc(0);
-                    load_dc(1);
-                    load_dc(2);
-                    load_dc(3);
+                    load_dc(0, nxt_b);
+                    load_dc(1, nxt_b);
+                    load_dc(2, nxt_b);
+                    load_dc(3, nxt_b);
                 }
             }
             continue;
         }
-        mla_cp_async_wait<0>();
+        if constexpr (!QKV) mla_cp_async_wait<0>();
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         __syncthreads();
 
@@ -3559,14 +3771,11 @@ sparse_mla_tc5_kv128_m128_kernel(
             int k_i = (warp - 4) * 32 + lane;
             int nt = ((tile + 1) << 7) + k_i;
             int32_t kv_i = (nt < topk) ? __ldg(idx_row + nt) : -1;
-            const uint16_t* p = nullptr;
-            if (kv_i >= 0) {
-                p = (kv_i < window_size)
-                    ? (win_seq + (size_t)kv_i * 512)
-                    : (comp_seq + (size_t)(kv_i - window_size) * 512);
-            }
+            const void* p = nullptr;
+            uint8_t tag = 0;
+            resolve_kv_ptr(kv_i, p, tag);
             sm.s_ptr[k_i] = p;
-            sm.s_valid[nxt_b][k_i] = (kv_i >= 0) ? 1 : 0;
+            sm.s_valid[nxt_b][k_i] = tag;
             uint32_t any_w = __any_sync(0xFFFFFFFFu, kv_i >= 0);
             if (lane == 0) sm.s_any_valid[nxt_b][warp - 4] = any_w;
         }
@@ -3715,7 +3924,7 @@ sparse_mla_tc5_kv128_m128_kernel(
             for (int dc = 0; dc < 4; ++dc) {
                 mla_tc5_mbar_wait(mla_tc5_u32(&sm.mbar_dc[dc]), ph_dc[dc]);
                 ph_dc[dc] ^= 1u;
-                load_dc(dc);
+                load_dc(dc, nxt_b);
             }
         } else {
             mla_tc5_mbar_wait(mla_tc5_u32(&sm.mbar_dc[3]), ph_dc[3]);
@@ -3828,11 +4037,11 @@ sparse_mla_tc5_kv128_m128_kernel(
     }
 }
 
-template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV>
+template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV, bool QKV = false>
 static inline int launch_mla_fused_dispatch(
     const uint16_t* q_bf16,
-    const uint16_t* kv_bf16,
-    const uint16_t* comp_kv_base,
+    const void* kv_bf16,
+    const void* comp_kv_base,
     const int32_t* seq_slots,
     const float* attn_sink,
     const int32_t* topk_idxs,
@@ -3852,9 +4061,10 @@ static inline int launch_mla_fused_dispatch(
     cudaStream_t st) {
     if constexpr (FUSED_ROPE && WRITE_MXFP8 && DUAL_KV) {
         if (m >= 128 && (n_heads & 63) == 0 && o_groups * 8 == n_heads && rope_dim == 64 && topk >= 128) {
-            ensure_mla_smem_attr(reinterpret_cast<const void*>(sparse_mla_tc5_kv128_m128_kernel), sizeof(MlaTc5Kv128Smem));
+            auto ktc5 = sparse_mla_tc5_kv128_m128_kernel<QKV>;
+            ensure_mla_smem_attr(reinterpret_cast<const void*>(ktc5), sizeof(MlaTc5Kv128Smem));
             dim3 g(n_heads >> 6, m);
-            sparse_mla_tc5_kv128_m128_kernel<<<g, 512, sizeof(MlaTc5Kv128Smem), st>>>(
+            ktc5<<<g, 512, sizeof(MlaTc5Kv128Smem), st>>>(
                 q_bf16, kv_bf16, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_fp8_grouped, o_sf_grouped, m, n_heads, rope_dim, o_groups,
                 window_size, max_comp_len, topk, softmax_scale);
@@ -3862,7 +4072,7 @@ static inline int launch_mla_fused_dispatch(
         }
     }
     if (m >= 160 && (n_heads & 63) == 0) {
-        auto k = sparse_mla_tc_fused_kv32_kernel<FUSED_ROPE, WRITE_MXFP8, DUAL_KV>;
+        auto k = sparse_mla_tc_fused_kv32_kernel<FUSED_ROPE, WRITE_MXFP8, DUAL_KV, QKV>;
         ensure_mla_smem_attr(reinterpret_cast<const void*>(k), sizeof(MlaWgKv32Smem));
         dim3 g(n_heads >> 6, m);
         k<<<g, 512, sizeof(MlaWgKv32Smem), st>>>(
@@ -3871,18 +4081,193 @@ static inline int launch_mla_fused_dispatch(
             window_size, max_comp_len, topk, softmax_scale);
     } else if (m >= 64 && (n_heads & 31) == 0) {
         dim3 g(n_heads >> 5, m);
-        sparse_mla_tc_fused_kernel<FUSED_ROPE, WRITE_MXFP8, DUAL_KV, 2, 2>
+        sparse_mla_tc_fused_kernel<FUSED_ROPE, WRITE_MXFP8, DUAL_KV, 2, 2, QKV>
             <<<g, 256, sizeof(MlaWgSmem<2, 2>), st>>>(
                 q_bf16, kv_bf16, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_bf16, o_fp8_grouped, o_sf_grouped, m, n_heads, rope_dim, o_groups,
                 window_size, max_comp_len, topk, softmax_scale);
     } else {
         dim3 g(n_heads >> 4, m);
-        sparse_mla_tc_fused_kernel<FUSED_ROPE, WRITE_MXFP8, DUAL_KV, 1, 2>
+        sparse_mla_tc_fused_kernel<FUSED_ROPE, WRITE_MXFP8, DUAL_KV, 1, 2, QKV>
             <<<g, 128, sizeof(MlaWgSmem<1, 2>), st>>>(
                 q_bf16, kv_bf16, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_bf16, o_fp8_grouped, o_sf_grouped, m, n_heads, rope_dim, o_groups,
                 window_size, max_comp_len, topk, softmax_scale);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+template <bool QKV>
+static inline int sparse_mla_attn_rope_dual_bf16_impl(
+    const uint16_t* q_bf16,
+    const void* win_kv_base,
+    const void* comp_kv_base,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    uint16_t* o_bf16,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream) {
+    if (m <= 0 || n_heads <= 0) return 0;
+    auto st = static_cast<cudaStream_t>(stream);
+    if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
+        if (comp_kv_base == nullptr && m >= 128 && (n_heads & 3) == 0) {
+            auto k = sparse_mla_tc_causal_window_4h_kernel<true, false, QKV>;
+            ensure_mla_smem_attr(reinterpret_cast<const void*>(k), 65536);
+            dim3 g(n_heads >> 2, (m + 15) / 16);
+            k<<<g, 512, sizeof(MlaCausal4hSmem), st>>>(
+                q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+                o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, topk, softmax_scale, 0);
+            return static_cast<int>(cudaGetLastError());
+        }
+        if (comp_kv_base == nullptr && m >= 32) {
+            dim3 g(n_heads, (m + 15) / 16);
+            sparse_mla_tc_causal_window_kernel<true, false, QKV><<<g, 128, 0, st>>>(
+                q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+                o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, topk, softmax_scale);
+            return static_cast<int>(cudaGetLastError());
+        }
+        if (m >= 32) {
+            return launch_mla_fused_dispatch<true, false, true, QKV>(
+                q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+                o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale, st);
+        }
+        ensure_mla_split_ws();
+        for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
+            int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
+            int sp = choose_mla_splits(sub_m, n_heads, topk);
+            dim3 g1(sp, n_heads >> 4, sub_m);
+            sparse_mla_tc_splitkv_stage1_kernel<true, true, QKV><<<g1, 128, 0, st>>>(
+                q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                win_kv_base, comp_kv_base, seq_slots + m0,
+                topk_idxs + static_cast<size_t>(m0) * topk,
+                cos_sin, pos_ids + m0,
+                g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+            dim3 g2(sub_m, n_heads, 2);
+            sparse_mla_tc_splitkv_merge_kernel<true, false><<<g2, 64, 0, st>>>(
+                g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, o_bf16,
+                nullptr, nullptr, m, m0, n_heads, rope_dim, 1, sp);
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+    dim3 grid(m, n_heads);
+    sparse_mla_attn_bf16_warp_split_kernel<true, false, true, MLA_WARPS, QKV><<<grid, MLA_WARPS * 32, 0, st>>>(
+        q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, o_bf16,
+        nullptr, nullptr, m, n_heads, head_dim, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale);
+    return static_cast<int>(cudaGetLastError());
+}
+
+template <bool QKV>
+static inline int sparse_mla_attn_rope_dual_mxfp8_impl(
+    const uint16_t* q_bf16,
+    const void* win_kv_base,
+    const void* comp_kv_base,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream,
+    int min_win_pos = 0) {
+    if (m <= 0 || n_heads <= 0) return 0;
+    auto st = static_cast<cudaStream_t>(stream);
+    uint8_t *dst_fp8 = nullptr, *dst_sf = nullptr;
+    ds_cublaslt_get_main_act_ptrs(&dst_fp8, &dst_sf);
+    if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
+        if (comp_kv_base == nullptr && m >= 128 && (n_heads & 63) == 0 && o_groups * 8 == n_heads && topk >= 128) {
+            return launch_mla_fused_dispatch<true, true, true, QKV>(
+                q_bf16, win_kv_base, nullptr, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, st);
+        }
+        if (comp_kv_base == nullptr && m >= 128 && (n_heads & 3) == 0) {
+            auto k = sparse_mla_tc_causal_window_4h_kernel<true, true, QKV>;
+            ensure_mla_smem_attr(reinterpret_cast<const void*>(k), 65536);
+            dim3 g(n_heads >> 2, (m + 15) / 16);
+            k<<<g, 512, sizeof(MlaCausal4hSmem), st>>>(
+                q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, topk, softmax_scale, min_win_pos);
+            return static_cast<int>(cudaGetLastError());
+        }
+        if (comp_kv_base == nullptr && m >= 32) {
+            dim3 g(n_heads, (m + 15) / 16);
+            sparse_mla_tc_causal_window_kernel<true, true, QKV><<<g, 128, 0, st>>>(
+                q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, topk, softmax_scale, min_win_pos);
+            return static_cast<int>(cudaGetLastError());
+        }
+        if (m >= 32) {
+            return launch_mla_fused_dispatch<true, true, true, QKV>(
+                q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, st);
+        }
+        ensure_mla_split_ws();
+        for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
+            int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
+            int n_tiles = (topk + 15) >> 4;
+            int sp;
+            if (n_heads == 64 && sub_m <= 8 && comp_kv_base != nullptr && n_tiles >= 8) {
+                int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, sub_m));
+                sp = max(1, min(n_tiles, min(max_sp, (160 + sub_m - 1) / sub_m)));
+                if (sub_m == 6 && n_tiles == 40) sp = 20;
+                auto k64 = sparse_mla_tc_splitkv_64h_stage1_kernel<true, true, QKV>;
+                ensure_mla_smem_attr(reinterpret_cast<const void*>(k64), sizeof(MlaWgSmem<4>));
+                dim3 g1(sp, sub_m);
+                k64<<<g1, 512, sizeof(MlaWgSmem<4>), st>>>(
+                    q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                    win_kv_base, comp_kv_base, seq_slots + m0,
+                    topk_idxs + static_cast<size_t>(m0) * topk,
+                    cos_sin, pos_ids + m0,
+                    g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+            } else {
+                sp = choose_mla_splits(sub_m, n_heads, topk);
+                dim3 g1(sp, n_heads >> 4, sub_m);
+                sparse_mla_tc_splitkv_stage1_kernel<true, true, QKV><<<g1, 128, 0, st>>>(
+                    q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                    win_kv_base, comp_kv_base, seq_slots + m0,
+                    topk_idxs + static_cast<size_t>(m0) * topk,
+                    cos_sin, pos_ids + m0,
+                    g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+            }
+            dim3 g2(sub_m, n_heads, 2);
+            sparse_mla_tc_splitkv_merge_kernel<true, true><<<g2, 64, 0, st>>>(
+                g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, nullptr,
+                dst_fp8, dst_sf, m, m0, n_heads, rope_dim, o_groups, sp);
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+    if (topk <= 16 && head_dim == 512 && m > 8) {
+        dim3 grid(m, (n_heads + 3) / 4);
+        sparse_mla_attn_bf16_1warp_kernel<true, true, true, QKV><<<grid, 4 * 32, 0, st>>>(
+            q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale);
+    } else if (topk <= 16 && head_dim == 512) {
+        dim3 grid(m, n_heads);
+        sparse_mla_attn_bf16_warp_split_kernel<true, true, true, 4, QKV><<<grid, 4 * 32, 0, st>>>(
+            q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale);
+    } else {
+        dim3 grid(m, n_heads);
+        sparse_mla_attn_bf16_warp_split_kernel<true, true, true, MLA_WARPS, QKV><<<grid, MLA_WARPS * 32, 0, st>>>(
+            q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale);
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -3988,6 +4373,43 @@ int ds_sparse_mla_attn_rope_mxfp8(
     return static_cast<int>(cudaGetLastError());
 }
 
+int ds_sparse_mla_attn_rope_qkv_mxfp8(
+    const uint16_t* q_bf16,
+    const uint8_t* kv_mxfp8,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream) {
+    if (m <= 0 || n_heads <= 0) return 0;
+    uint8_t *dst_fp8 = nullptr, *dst_sf = nullptr;
+    ds_cublaslt_get_main_act_ptrs(&dst_fp8, &dst_sf);
+    if (topk <= 16 && head_dim == 512 && m > 8) {
+        dim3 grid(m, (n_heads + 3) / 4);
+        sparse_mla_attn_bf16_1warp_kernel<true, true, false, true><<<grid, 4 * 32, 0, static_cast<cudaStream_t>(stream)>>>(
+            q_bf16, kv_mxfp8, nullptr, nullptr, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, 0, 0, topk, softmax_scale);
+    } else if (topk <= 16 && head_dim == 512) {
+        dim3 grid(m, n_heads);
+        sparse_mla_attn_bf16_warp_split_kernel<true, true, false, 4, true><<<grid, 4 * 32, 0, static_cast<cudaStream_t>(stream)>>>(
+            q_bf16, kv_mxfp8, nullptr, nullptr, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, 0, 0, topk, softmax_scale);
+    } else {
+        dim3 grid(m, n_heads);
+        sparse_mla_attn_bf16_warp_split_kernel<true, true, false, MLA_WARPS, true><<<grid, MLA_WARPS * 32, 0, static_cast<cudaStream_t>(stream)>>>(
+            q_bf16, kv_mxfp8, nullptr, nullptr, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, 0, 0, topk, softmax_scale);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
 int ds_sparse_mla_attn_rope_dual_bf16(
     const uint16_t* q_bf16,
     const uint16_t* win_kv_base,
@@ -4007,53 +4429,33 @@ int ds_sparse_mla_attn_rope_dual_bf16(
     int topk,
     float softmax_scale,
     ds_stream_t stream) {
-    if (m <= 0 || n_heads <= 0) return 0;
-    auto st = static_cast<cudaStream_t>(stream);
-    if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
-        if (comp_kv_base == nullptr && m >= 128 && (n_heads & 3) == 0) {
-            auto k = sparse_mla_tc_causal_window_4h_kernel<true, false>;
-            ensure_mla_smem_attr(reinterpret_cast<const void*>(k), 65536);
-            dim3 g(n_heads >> 2, (m + 15) / 16);
-            k<<<g, 512, sizeof(MlaCausal4hSmem), st>>>(
-                q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, topk, softmax_scale);
-            return static_cast<int>(cudaGetLastError());
-        }
-        if (comp_kv_base == nullptr && m >= 32) {
-            dim3 g(n_heads, (m + 15) / 16);
-            sparse_mla_tc_causal_window_kernel<true, false><<<g, 128, 0, st>>>(
-                q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, topk, softmax_scale);
-            return static_cast<int>(cudaGetLastError());
-        }
-        if (m >= 32) {
-            return launch_mla_fused_dispatch<true, false, true>(
-                q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale, st);
-        }
-        ensure_mla_split_ws();
-        for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
-            int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
-            int sp = choose_mla_splits(sub_m, n_heads, topk);
-            dim3 g1(sp, n_heads >> 4, sub_m);
-            sparse_mla_tc_splitkv_stage1_kernel<true, true><<<g1, 128, 0, st>>>(
-                q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
-                win_kv_base, comp_kv_base, seq_slots + m0,
-                topk_idxs + static_cast<size_t>(m0) * topk,
-                cos_sin, pos_ids + m0,
-                g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
-            dim3 g2(sub_m, n_heads, 2);
-            sparse_mla_tc_splitkv_merge_kernel<true, false><<<g2, 64, 0, st>>>(
-                g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, o_bf16,
-                nullptr, nullptr, m, m0, n_heads, rope_dim, 1, sp);
-        }
-        return static_cast<int>(cudaGetLastError());
-    }
-    dim3 grid(m, n_heads);
-    sparse_mla_attn_bf16_warp_split_kernel<true, false, true, MLA_WARPS><<<grid, MLA_WARPS * 32, 0, st>>>(
+    return sparse_mla_attn_rope_dual_bf16_impl<false>(
         q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, o_bf16,
-        nullptr, nullptr, m, n_heads, head_dim, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale);
-    return static_cast<int>(cudaGetLastError());
+        m, n_heads, head_dim, rope_dim, window_size, max_comp_len, topk, softmax_scale, stream);
+}
+
+int ds_sparse_mla_attn_rope_dual_qkv_bf16(
+    const uint16_t* q_bf16,
+    const uint8_t* win_kv_base,
+    const uint8_t* comp_kv_base,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    uint16_t* o_bf16,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream) {
+    return sparse_mla_attn_rope_dual_bf16_impl<true>(
+        q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, o_bf16,
+        m, n_heads, head_dim, rope_dim, window_size, max_comp_len, topk, softmax_scale, stream);
 }
 
 int ds_sparse_mla_attn_rope_dual_mxfp8(
@@ -4075,91 +4477,58 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
     int topk,
     float softmax_scale,
     ds_stream_t stream) {
-    if (m <= 0 || n_heads <= 0) return 0;
-    auto st = static_cast<cudaStream_t>(stream);
-    uint8_t *dst_fp8 = nullptr, *dst_sf = nullptr;
-    ds_cublaslt_get_main_act_ptrs(&dst_fp8, &dst_sf);
-    if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
-        if (comp_kv_base == nullptr && m >= 128 && (n_heads & 63) == 0 && o_groups * 8 == n_heads && topk >= 128) {
-            return launch_mla_fused_dispatch<true, true, true>(
-                q_bf16, win_kv_base, nullptr, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, st);
-        }
-        if (comp_kv_base == nullptr && m >= 128 && (n_heads & 3) == 0) {
-            auto k = sparse_mla_tc_causal_window_4h_kernel<true, true>;
-            ensure_mla_smem_attr(reinterpret_cast<const void*>(k), 65536);
-            dim3 g(n_heads >> 2, (m + 15) / 16);
-            k<<<g, 512, sizeof(MlaCausal4hSmem), st>>>(
-                q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, topk, softmax_scale);
-            return static_cast<int>(cudaGetLastError());
-        }
-        if (comp_kv_base == nullptr && m >= 32) {
-            dim3 g(n_heads, (m + 15) / 16);
-            sparse_mla_tc_causal_window_kernel<true, true><<<g, 128, 0, st>>>(
-                q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, topk, softmax_scale);
-            return static_cast<int>(cudaGetLastError());
-        }
-        if (m >= 32) {
-            return launch_mla_fused_dispatch<true, true, true>(
-                q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, st);
-        }
-        ensure_mla_split_ws();
-        for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
-            int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
-            int n_tiles = (topk + 15) >> 4;
-            int sp;
-            if (n_heads == 64 && sub_m <= 8 && comp_kv_base != nullptr && n_tiles >= 8) {
-                // 64-head shared-KV Stage 1: loads each KV tile ONCE across all 64 heads (4x less KV
-                // HBM + >32k Grace-C2C traffic!) with 120 CTAs (sp=20, 2 tiles/CTA) at B=6!
-                int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, sub_m));
-                sp = max(1, min(n_tiles, min(max_sp, (160 + sub_m - 1) / sub_m)));
-                if (sub_m == 6 && n_tiles == 40) sp = 20;
-                auto k64 = sparse_mla_tc_splitkv_64h_stage1_kernel<true, true>;
-                ensure_mla_smem_attr(reinterpret_cast<const void*>(k64), sizeof(MlaWgSmem<4>));
-                dim3 g1(sp, sub_m);
-                k64<<<g1, 512, sizeof(MlaWgSmem<4>), st>>>(
-                    q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
-                    win_kv_base, comp_kv_base, seq_slots + m0,
-                    topk_idxs + static_cast<size_t>(m0) * topk,
-                    cos_sin, pos_ids + m0,
-                    g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
-            } else {
-                sp = choose_mla_splits(sub_m, n_heads, topk);
-                dim3 g1(sp, n_heads >> 4, sub_m);
-                sparse_mla_tc_splitkv_stage1_kernel<true, true><<<g1, 128, 0, st>>>(
-                    q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
-                    win_kv_base, comp_kv_base, seq_slots + m0,
-                    topk_idxs + static_cast<size_t>(m0) * topk,
-                    cos_sin, pos_ids + m0,
-                    g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
-            }
-            dim3 g2(sub_m, n_heads, 2);
-            sparse_mla_tc_splitkv_merge_kernel<true, true><<<g2, 64, 0, st>>>(
-                g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, nullptr,
-                dst_fp8, dst_sf, m, m0, n_heads, rope_dim, o_groups, sp);
-        }
-        return static_cast<int>(cudaGetLastError());
-    }
-    if (topk <= 16 && head_dim == 512 && m > 8) {
-        dim3 grid(m, (n_heads + 3) / 4);
-        sparse_mla_attn_bf16_1warp_kernel<true, true, true><<<grid, 4 * 32, 0, st>>>(
-            q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
-            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale);
-    } else if (topk <= 16 && head_dim == 512) {
-        dim3 grid(m, n_heads);
-        sparse_mla_attn_bf16_warp_split_kernel<true, true, true, 4><<<grid, 4 * 32, 0, st>>>(
-            q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
-            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale);
-    } else {
-        dim3 grid(m, n_heads);
-        sparse_mla_attn_bf16_warp_split_kernel<true, true, true, MLA_WARPS><<<grid, MLA_WARPS * 32, 0, st>>>(
-            q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
-            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale);
-    }
-    return static_cast<int>(cudaGetLastError());
+    return sparse_mla_attn_rope_dual_mxfp8_impl<false>(
+        q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+        m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, stream);
+}
+
+int ds_sparse_mla_attn_rope_dual_qkv_mxfp8(
+    const uint16_t* q_bf16,
+    const uint8_t* win_kv_base,
+    const uint8_t* comp_kv_base,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream) {
+    return sparse_mla_attn_rope_dual_mxfp8_impl<true>(
+        q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+        m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, stream, 0);
+}
+
+int ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8(
+    const uint16_t* q_bf16,
+    const uint8_t* win_kv_base,
+    const uint8_t* comp_kv_base,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    int min_win_pos,
+    ds_stream_t stream) {
+    return sparse_mla_attn_rope_dual_mxfp8_impl<true>(
+        q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+        m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, stream, min_win_pos);
 }
 
 } // extern "C"

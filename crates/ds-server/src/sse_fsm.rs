@@ -125,6 +125,19 @@ pub enum OpenItem {
         /// Text accumulated for this item so far.
         text: String,
     },
+    /// A `function_call` output item is open and streaming JSON argument deltas.
+    FunctionCall {
+        /// `output_index` the open function-call item occupies.
+        output_index: u32,
+        /// Stable `fc_...` id of the open function-call item.
+        item_id: String,
+        /// `OpenAI` `call_id` of the function call.
+        call_id: String,
+        /// Function name.
+        name: String,
+        /// JSON argument fragments accumulated so far.
+        arguments: String,
+    },
 }
 
 /// Pure input events driving `SseMachine`.
@@ -153,6 +166,17 @@ pub enum SseInput {
         /// JSON-encoded argument string exactly as the model produced it.
         arguments: String,
     },
+    /// Open a streaming function-call item (`response.output_item.added`).
+    ToolCallStart {
+        /// `OpenAI` `call_id` of the function call.
+        call_id: String,
+        /// Function name.
+        name: String,
+    },
+    /// Append an incremental JSON argument delta to the currently open function-call item.
+    ToolCallArgsDelta(String),
+    /// Close the currently open streaming function-call item (`arguments.done` + `output_item.done`).
+    ToolCallDone,
     /// Emit the terminal event, closing any open item first.
     Finish {
         /// Terminal status selecting the terminal event type.
@@ -359,6 +383,10 @@ impl SseMachine {
         });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single exhaustive closing dispatch for the three OpenItem variants (Reasoning, Message, FunctionCall)"
+    )]
     fn close_open_item(&mut self, out: &mut Vec<SseEffect>) {
         match std::mem::replace(&mut self.open_item, OpenItem::None) {
             OpenItem::None => {}
@@ -435,6 +463,38 @@ impl SseMachine {
                 self.output_items.push(item);
                 self.closed_count += 1;
             }
+            OpenItem::FunctionCall {
+                output_index,
+                item_id,
+                call_id,
+                name,
+                arguments,
+            } => {
+                self.push_event(
+                    out,
+                    "response.function_call_arguments.done",
+                    json!({
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "name": name,
+                        "arguments": arguments,
+                    }),
+                );
+                let done_item = ResponseOutputItem::FunctionCall {
+                    id: item_id,
+                    status: "completed",
+                    call_id,
+                    name,
+                    arguments,
+                };
+                self.push_event(
+                    out,
+                    "response.output_item.done",
+                    json!({"output_index": output_index, "item": done_item}),
+                );
+                self.output_items.push(done_item);
+                self.closed_count += 1;
+            }
         }
     }
 
@@ -456,7 +516,16 @@ impl SseMachine {
                 name,
                 arguments,
             } => {
-                self.on_tool_call(&mut out, call_id, name, arguments);
+                self.on_tool_call(&mut out, call_id, name, &arguments);
+            }
+            SseInput::ToolCallStart { call_id, name } => {
+                self.on_tool_call_start(&mut out, call_id, name);
+            }
+            SseInput::ToolCallArgsDelta(delta) => {
+                self.on_tool_call_args_delta(&mut out, &delta);
+            }
+            SseInput::ToolCallDone => {
+                self.on_tool_call_done(&mut out);
             }
             SseInput::Finish {
                 status,
@@ -614,8 +683,8 @@ impl SseMachine {
         }
     }
 
-    /// Emit one complete function-call item: added, arguments delda, done.
-    fn on_tool_call(&mut self, out: &mut Vec<SseEffect>, call_id: String, name: String, arguments: String) {
+    /// Open a streaming function-call item (`SingleOpenItem` closes any prior item first).
+    fn on_tool_call_start(&mut self, out: &mut Vec<SseEffect>, call_id: String, name: String) {
         if self.lifecycle != Lifecycle::InProgress {
             return;
         }
@@ -635,39 +704,59 @@ impl SseMachine {
             "response.output_item.added",
             json!({"output_index": output_index, "item": added}),
         );
-        self.push_event(
-            out,
-            "response.function_call_arguments.delta",
-            json!({
-                "item_id": item_id,
-                "output_index": output_index,
-                "delta": arguments,
-            }),
-        );
-        self.push_event(
-            out,
-            "response.function_call_arguments.done",
-            json!({
-                "item_id": item_id,
-                "output_index": output_index,
-                "name": name,
-                "arguments": arguments,
-            }),
-        );
-        let done_item = ResponseOutputItem::FunctionCall {
-            id: item_id,
-            status: "completed",
+        self.open_item = OpenItem::FunctionCall {
+            output_index,
+            item_id,
             call_id,
             name,
-            arguments,
+            arguments: String::new(),
         };
-        self.push_event(
-            out,
-            "response.output_item.done",
-            json!({"output_index": output_index, "item": done_item}),
-        );
-        self.output_items.push(done_item);
-        self.closed_count += 1;
+    }
+
+    /// Stream one JSON argument fragment for the currently open function-call item.
+    fn on_tool_call_args_delta(&mut self, out: &mut Vec<SseEffect>, delta: &str) {
+        if self.lifecycle != Lifecycle::InProgress || delta.is_empty() {
+            return;
+        }
+        if let OpenItem::FunctionCall {
+            output_index,
+            ref item_id,
+            ref mut arguments,
+            ..
+        } = self.open_item
+        {
+            arguments.push_str(delta);
+            let iid = item_id.clone();
+            self.push_event(
+                out,
+                "response.function_call_arguments.delta",
+                json!({
+                    "item_id": iid,
+                    "output_index": output_index,
+                    "delta": delta,
+                }),
+            );
+        }
+    }
+
+    /// Close the currently open streaming function-call item.
+    fn on_tool_call_done(&mut self, out: &mut Vec<SseEffect>) {
+        if self.lifecycle != Lifecycle::InProgress {
+            return;
+        }
+        if matches!(self.open_item, OpenItem::FunctionCall { .. }) {
+            self.close_open_item(out);
+        }
+    }
+
+    /// Emit one complete function-call item: added, arguments delda, done.
+    fn on_tool_call(&mut self, out: &mut Vec<SseEffect>, call_id: String, name: String, arguments: &str) {
+        if self.lifecycle != Lifecycle::InProgress {
+            return;
+        }
+        self.on_tool_call_start(out, call_id, name);
+        self.on_tool_call_args_delta(out, arguments);
+        self.on_tool_call_done(out);
     }
 
     /// Close any open item, then emit the terminal event for `status`.

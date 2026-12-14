@@ -277,6 +277,24 @@ the script.
 output budgets (Terminus model info, eval harness); those are external harness
 workload settings, not server restrictions.
 
+### Lifetime usage ledger
+
+Real-model servers (`ds serve`, `ds-bench` with gb300) append one JSON line per completed
+request to `~/.local/state/ds/usage.jsonl` (`$DS_USAGE_LEDGER` overrides; `off` disables).
+`GET /pi-stats` tails that file and returns lifetime totals: tokens, prefix-cache hits,
+speculative acceptance, per-stream and peak aggregate tok/s, exact concurrency, hourly history,
+and 1k-token prompt buckets. The landing page prices these against the newest GPT Astra,
+Claude Fable/Opus and Gemini models, plus DeepSeek's hosted price for the same model, using
+live models.dev prices. Backfill history from logs (idempotent; skips anything recorded live):
+
+```bash
+journalctl --user -u ds-serve -o cat --no-pager | ds usage import-journal
+ds usage show   # same JSON as /pi-stats
+```
+
+The landing page also has a copyable setup prompt for any harness (endpoint, model ID,
+context, and a link to the Responses protocol docs).
+
 ### Zero-to-Pi bootstrap
 
 The Rust server also serves `/`: a small model-status page with a copyable install
@@ -295,8 +313,9 @@ Windows installer. No sudo or local GPU is needed. Only run installers from a
 trusted server; HTTPS is recommended. Prompts and attached code go to this server.
 
 The installer reuses mise when available, installs **Bun 1.4.5** without changing
-any global mise tool selection, and installs **Pi 1.6.1** into
-`~/.pi-local/runtime`. `~/.local/bin/pi-local` uses `mise exec bun@1.4.5` to run
+any global mise tool selection, and installs the **latest Pi** release from npm into
+`~/.pi-local/runtime` (rerunning upgrades it; the landing page shows the current
+npm version). `~/.local/bin/pi-local` uses `mise exec bun@1.4.5` to run
 Pi under Bun, with `PI_CODING_AGENT_DIR=~/.pi-local`. Configuration and sessions
 are isolated from the normal `~/.pi` installation. Bash/zsh login and interactive
 startup files and fish's `conf.d/pi-local.fish` gain idempotent PATH setup. A child

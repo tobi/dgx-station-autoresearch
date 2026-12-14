@@ -101,6 +101,8 @@ pub struct GenerationRequest {
     pub images: Vec<ds_frontend::PreparedImage>,
     /// Optional JSON / JSON-Schema structured-output constraint (`response_format` / `text.format` / `guided_json`).
     pub structured_output: Option<ds_frontend::StructuredOutputSpec>,
+    /// Optional prefix-cache partition salt (`None` shares only with `None`).
+    pub cache_salt: Option<String>,
 }
 
 /// Native checkpoint context window (`config.json` `max_position_embeddings`).
@@ -278,6 +280,26 @@ struct PendingJob {
     req: GenerationRequest,
     tx: flume::Sender<StreamEvent>,
     queued_at: Instant,
+    pending_constraint: Option<crate::structured::PendingConstraint>,
+}
+
+/// Token delivery deferred by one step so CPU channel send + metrics overlap behind the next GPU forward!
+struct DeferredTokenSend {
+    tx: flume::Sender<StreamEvent>,
+    token_id: u32,
+    itl_s: Option<f64>,
+}
+
+fn flush_deferred_sends(pending: &mut Vec<DeferredTokenSend>, metrics: &EngineMetrics) {
+    for d in pending.drain(..) {
+        if let Some(itl) = d.itl_s {
+            metrics.itl_seconds.observe(itl);
+        }
+        let _ = d.tx.send(StreamEvent::Token {
+            token_id: d.token_id,
+            text_override: None,
+        });
+    }
 }
 
 struct ActiveSeq {
@@ -301,12 +323,45 @@ struct ActiveSeq {
     scripted_chunks: Option<VecDeque<String>>,
     encoded_images: Vec<crate::vision::EncodedImage>,
     constraint: Option<crate::structured::StructuredConstraint>,
+    pending_constraint: Option<crate::structured::PendingConstraint>,
+}
+
+impl ActiveSeq {
+    /// Non-blocking poll for an off-thread compiled grammar constraint.
+    fn poll_constraint_nonblocking(&mut self) {
+        if self.constraint.is_some() {
+            return;
+        }
+        if let Some(ref pc) = self.pending_constraint
+            && let Some(res) = pc.try_take()
+        {
+            self.pending_constraint = None;
+            match res {
+                Ok(c) => self.constraint = Some(c),
+                Err(e) => tracing::warn!(error = %e, "async structured output compile failed"),
+            }
+        }
+    }
+
+    /// Resolve an off-thread compiled grammar constraint (blocks only if still compiling when needed).
+    fn resolve_constraint(&mut self) {
+        self.poll_constraint_nonblocking();
+        if self.constraint.is_none()
+            && let Some(pc) = self.pending_constraint.take()
+        {
+            match pc.wait() {
+                Ok(c) => self.constraint = Some(c),
+                Err(e) => tracing::warn!(error = %e, "async structured output compile failed"),
+            }
+        }
+    }
 }
 
 struct EngineCore {
     submit_tx: Option<flume::Sender<PendingJob>>,
     stats_tx: StatsBus,
     metrics: Arc<EngineMetrics>,
+    grammar_compiler: Option<Arc<crate::structured::AsyncGrammarCompiler>>,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -542,11 +597,24 @@ impl EngineHandle {
             .as_ref()
             .and_then(|t| t.encode("</think>").ok())
             .and_then(|ids| ids.last().copied());
-        let structured_factory = crate::structured::StructuredFactory::from_tokenizer_file(
+        let grammar_compiler = crate::structured::StructuredFactory::from_tokenizer_file(
             &model_dir.join("tokenizer.json"),
             think_close_id,
         )
-        .ok();
+        .ok()
+        .map(|sf| Arc::new(crate::structured::AsyncGrammarCompiler::new(sf, 2)));
+        let grammar_compiler_for_thread = grammar_compiler.clone();
+        let mode_label = format!("{mode:?}");
+        let mut boot_diag = if let Some(ref r) = runner {
+            r.boot_diagnostics(&mode_label)
+        } else {
+            crate::metrics::BootDiagnostics {
+                engine_mode: mode_label,
+                ..Default::default()
+            }
+        };
+        boot_diag.grammar_compiler_enabled = grammar_compiler.is_some();
+        metrics.set_boot_diagnostics(boot_diag);
 
         let join = thread::Builder::new()
             .name("ds-engine-core".to_string())
@@ -564,6 +632,8 @@ impl EngineHandle {
                 let mut slot_dspark_accepted = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_us = [[0u64; 3]; MAX_RUNNER_TOKENS];
                 let mut lane_state = lane::State::new();
+                let mut deferred_sends: Vec<DeferredTokenSend> = Vec::with_capacity(max_batch);
+                let _keep_gc = grammar_compiler_for_thread;
                 let pad_cid = engram_hasher_for_thread
                     .as_ref()
                     .map_or(2, |h| h.pad_compressed_id());
@@ -583,6 +653,9 @@ impl EngineHandle {
                     // When idle with deferred post-boot CUDA Graphs still queued, warm ONE graph
                     // per tick (immediately preempted if a request arrives in `submit_rx`!).
                     if active.is_empty() && waiting.is_empty() {
+                        if !deferred_sends.is_empty() {
+                            flush_deferred_sends(&mut deferred_sends, &metrics_thread);
+                        }
                         if let Ok(job) = submit_rx.try_recv() {
                             waiting.push_back(job);
                         } else if let Some(ref mut r) = runner {
@@ -689,7 +762,11 @@ impl EngineHandle {
                                         None
                                     };
                                     if let Ok(Some((restored_len, hist, dspark_restored))) =
-                                        r.restore_prefix_snapshot(seq.seq_slot, &seq.req.prompt_tokens)
+                                        r.restore_prefix_snapshot(
+                                            seq.seq_slot,
+                                            &seq.req.prompt_tokens,
+                                            seq.req.cache_salt.as_deref(),
+                                        )
                                     {
                                         seq.prefill_idx = restored_len;
                                         seq.pos = restored_len;
@@ -736,20 +813,22 @@ impl EngineHandle {
                             lane_state = lane::step(lane_state, lane::Event { has_prefill, has_decode });
 
                             if lane_state.chosen == Lane::Prefill {
-                                // Prefer advancing a sequence already mid-prefill so shared prefix
-                                // snapshots become available to waiting peers as quickly as possible.
-                                let p_idx = active
+                                let lane_t0 = Instant::now();
+                                // Coalesce same-salt peers onto active in-flight producers so
+                                // concurrent requests sharing a prefix never duplicate prefill
+                                // (`specs/PrefixCoalesceEvict.tla`).
+                                let peers: Vec<crate::prefix_policy::PrefillPeer<'_>> = active
                                     .iter()
-                                    .enumerate()
-                                    .filter(|(_, s)| {
-                                        seq_phase(s.prefill_idx, s.req.prompt_tokens.len())
-                                            == SeqPhase::Prefilling
+                                    .map(|s| crate::prefix_policy::PrefillPeer {
+                                        prefill_idx: s.prefill_idx,
+                                        prompt_tokens: &s.req.prompt_tokens,
+                                        cache_salt: s.req.cache_salt.as_deref(),
                                     })
-                                    .max_by_key(|(_, s)| s.prefill_idx)
+                                    .collect();
+                                let p_idx = crate::prefix_policy::select_prefill_candidate(&peers)
                                     // `Lane::Prefill` can only be chosen off a Prefilling sequence,
-                                    // so the filter is never empty; row 0 is the neutural answer if
-                                    // the lane state ever disagrees with the active list.
-                                    .map_or(0, |(i, _)| i);
+                                    // and strict total order guarantees at least one non-waiting peer.
+                                    .unwrap_or(0);
                                 let target = compute_shared_prefix_target(p_idx, &active, &waiting);
                                 if active[p_idx].encoded_images.is_empty()
                                     && !active[p_idx].req.images.is_empty()
@@ -764,24 +843,23 @@ impl EngineHandle {
                                         }
                                     }
                                 }
-                                if active[p_idx].constraint.is_none()
-                                    && let Some(ref spec) = active[p_idx].req.structured_output
-                                    && let Some(ref sf) = structured_factory
-                                {
-                                    let tmode = if active[p_idx].req.thinking_enabled {
-                                        crate::structured::ThinkingMode::Enabled
-                                    } else {
-                                        crate::structured::ThinkingMode::Disabled
-                                    };
-                                    if let Ok(c) = sf.build_constraint(spec, tmode) {
-                                        active[p_idx].constraint = Some(c);
-                                    }
+                                if !deferred_sends.is_empty() {
+                                    flush_deferred_sends(&mut deferred_sends, &metrics_thread);
                                 }
-                                let prefill_mask: Option<Vec<u32>> = active[p_idx]
-                                    .constraint
-                                    .as_mut()
-                                    .and_then(|c| c.compute_mask().ok().flatten())
-                                    .map(<[u32]>::to_vec);
+                                active[p_idx].poll_constraint_nonblocking();
+                                let prefill_mask: Option<Vec<u32>> = if active[p_idx].prefill_idx
+                                    + r.max_prefill_chunk()
+                                    >= active[p_idx].req.prompt_tokens.len()
+                                {
+                                    active[p_idx].resolve_constraint();
+                                    active[p_idx]
+                                        .constraint
+                                        .as_mut()
+                                        .and_then(|c| c.compute_mask().ok().flatten())
+                                        .map(<[u32]>::to_vec)
+                                } else {
+                                    None
+                                };
                                 r.set_batch_logit_masks(&[prefill_mask.as_deref()]);
                                 let seq = &active[p_idx];
                                 let plen = seq.req.prompt_tokens.len();
@@ -904,11 +982,21 @@ impl EngineHandle {
                                             } else {
                                                 None
                                             };
+                                            let snap_kind = if snap_len < plen.saturating_sub(1)
+                                                || (active[p_idx].req.has_tools
+                                                    && active[p_idx].cached_tokens == 0)
+                                            {
+                                                crate::prefix_policy::PrefixSnapshotKind::UserBranch
+                                            } else {
+                                                crate::prefix_policy::PrefixSnapshotKind::TurnTail
+                                            };
                                             let _ = r.save_prefix_snapshot(
                                                 slot_u,
                                                 &active[p_idx].req.prompt_tokens[..snap_len],
                                                 new_hist,
                                                 save_mtp,
+                                                active[p_idx].req.cache_salt.as_deref(),
+                                                snap_kind,
                                             );
                                             if let Some(t0) = trace_ps_t0 {
                                                 crate::trace_dump::record_engine_step(&
@@ -938,7 +1026,9 @@ impl EngineHandle {
                                                 if j == p_idx {
                                                     continue;
                                                 }
-                                                let can_upgrade = active[j].prefill_idx < snap_len
+                                                let can_upgrade = active[j].req.cache_salt
+                                                    == active[p_idx].req.cache_salt
+                                                    && active[j].prefill_idx < snap_len
                                                     && active[j].req.prompt_tokens.len() > snap_len
                                                     && active[j].req.prompt_tokens[..snap_len]
                                                         == active[p_idx].req.prompt_tokens[..snap_len];
@@ -948,6 +1038,7 @@ impl EngineHandle {
                                                         r.restore_prefix_snapshot(
                                                             o_slot,
                                                             &active[j].req.prompt_tokens,
+                                                            active[j].req.cache_salt.as_deref(),
                                                         )
                                                     {
                                                         active[j].prefill_idx = rlen;
@@ -997,10 +1088,15 @@ impl EngineHandle {
                                         }
                                     }
                                 }
+                                lane_state = lane::record_elapsed(
+                                    lane_state,
+                                    total_u64(lane_t0.elapsed().as_micros()),
+                                );
                                 continue;
                             }
 
                             if lane_state.chosen == Lane::Decode {
+                                let lane_t0 = Instant::now();
                                 let decode_indices: Vec<usize> = active
                                     .iter()
                                     .enumerate()
@@ -1014,29 +1110,21 @@ impl EngineHandle {
                                 // Exact distribution-preserving DSpark-5 fast path for single decoding stream
                                 // (greedy when temperature <= 1e-4; probabilistic drafting + exact rejection
                                 // sampling when temperature > 1e-4 per J-M-Recipes Card BR4!).
-                                // Lazily compile any structured-output constraint before checking DSpark eligibility.
+                                // Resolve any off-thread compiled structured-output constraint before DSpark check.
                                 for &d_idx in &decode_indices {
-                                    if active[d_idx].constraint.is_none()
-                                        && let Some(ref spec) = active[d_idx].req.structured_output
-                                        && let Some(ref sf) = structured_factory
-                                    {
-                                        let tmode = if active[d_idx].req.thinking_enabled {
-                                            crate::structured::ThinkingMode::Enabled
-                                        } else {
-                                            crate::structured::ThinkingMode::Disabled
-                                        };
-                                        match sf.build_constraint(spec, tmode) {
-                                            Ok(c) => active[d_idx].constraint = Some(c),
-                                            Err(e) => {
-                                                tracing::warn!(error = %e, "structured output compile failed");
-                                            }
-                                        }
-                                    }
+                                    active[d_idx].resolve_constraint();
                                 }
                                 let any_constrained = decode_indices
                                     .iter()
                                     .any(|&i| active[i].constraint.is_some());
-                                if !any_constrained && decode_indices.len() == 1 && r.has_dspark() && max_batch >= 6 {
+                                if !any_constrained
+                                    && decode_indices.len() == 1
+                                    && r.has_dspark()
+                                    && r.scratch_max_batch() >= 6
+                                {
+                                    if !deferred_sends.is_empty() {
+                                        flush_deferred_sends(&mut deferred_sends, &metrics_thread);
+                                    }
                                     let d_idx = decode_indices[0];
                                     let seq = &active[d_idx];
                                     let max_emit =
@@ -1129,33 +1217,34 @@ impl EngineHandle {
                                                 }
                                             }
                                         }
+                                        lane_state = lane::record_elapsed(
+                                            lane_state,
+                                            total_u64(lane_t0.elapsed().as_micros()),
+                                        );
                                         continue;
                                     }
                                 }
 
-                                // Batched multi-stream exact DSpark speculative decode for `B in 2..=6`
-                                // (B=2 -> k=5 [12]; B=3 -> k=4 [15]; B=4 -> k=3 [16];
-                                //  B=5 -> k=2 [15]; B=6 -> k=1 [12]) so C=1..6 coding agents stay inside DSpark!
+                                // Batched multi-stream confidence-scheduled dynamic varlen DSpark decode
+                                // for `B in 2..=4` (budget: B=2 -> 12, B=3 -> 15, B=4 -> 16 verify tokens,
+                                // >= 4 tokens/stream). At B >= 5, serial drafting (~4.5ms) + B=16 verify
+                                // (~17.6ms) gives <2.7 tok/stream and loses to fast B=5/6 AR=1 (~9.7ms).
                                 if !any_constrained
-                                    && (2..=6).contains(&decode_indices.len())
+                                    && (2..=4).contains(&decode_indices.len())
                                     && r.has_dspark()
-                                    && max_batch >= 16
+                                    && r.scratch_max_batch() >= 16
                                 {
+                                    if !deferred_sends.is_empty() {
+                                        flush_deferred_sends(&mut deferred_sends, &metrics_thread);
+                                    }
                                     let nb = decode_indices.len();
-                                    let k_drafts = match nb {
-                                        2 => 5usize,
-                                        3 => 4,
-                                        4 => 3,
-                                        5 => 2,
-                                        _ => 1,
-                                    };
                                     let all_eligible = decode_indices.iter().all(|&idx| {
                                         let s = &active[idx];
                                         let me = s.req.max_output_tokens.saturating_sub(s.generated);
                                         slot_dspark_synced[s.seq_slot]
                                             && me >= 2
                                             && s.pos > 0
-                                            && s.pos + k_drafts + 1 < GB300_ACTUAL_MAX_CONTEXT_TOKENS
+                                            && s.pos + 6 < GB300_ACTUAL_MAX_CONTEXT_TOKENS
                                     });
                                     if all_eligible {
                                         let mut batch_items: Vec<DsparkBatchItem> = decode_indices
@@ -1275,6 +1364,10 @@ impl EngineHandle {
                                                 }
                                             }
                                         }
+                                        lane_state = lane::record_elapsed(
+                                            lane_state,
+                                            total_u64(lane_t0.elapsed().as_micros()),
+                                        );
                                         continue;
                                     }
                                 }
@@ -1337,7 +1430,8 @@ impl EngineHandle {
                                 let mask_refs: Vec<Option<&[u32]>> =
                                     owned_masks.iter().map(|o| o.as_deref()).collect();
                                 r.set_batch_logit_masks(&mask_refs);
-                                let res = r.forward_real_step_per_seq_rng(
+                                let mut prev_deferred = std::mem::take(&mut deferred_sends);
+                                let res = r.forward_real_step_with_overlap(
                                     &batch_tids,
                                     &batch_pos,
                                     &batch_slots,
@@ -1345,7 +1439,15 @@ impl EngineHandle {
                                     &batch_temps,
                                     &batch_top_ps,
                                     &mut batch_rngs,
+                                    || {
+                                        if !prev_deferred.is_empty() {
+                                            flush_deferred_sends(&mut prev_deferred, &metrics_thread);
+                                        }
+                                    },
                                 );
+                                if !prev_deferred.is_empty() {
+                                    flush_deferred_sends(&mut prev_deferred, &metrics_thread);
+                                }
                                 if let Some(t0) = trace_t0 {
                                     crate::trace_dump::record_engine_step(&
                                         crate::trace_dump::StepTraceEvent {
@@ -1393,36 +1495,76 @@ impl EngineHandle {
                                         drop(batch_top_ps);
                                         drop(batch_rngs);
                                         step_arena.reset();
-                                        // Emit & retire in reverse active index order so swap_remove is safe!
-                                        for (bi, &idx) in decode_indices.iter().enumerate().rev() {
-                                            let tok = toks[bi];
-                                            let mut forced_eos = false;
-                                            if let Some(ref mut c) = active[idx].constraint {
-                                                let _ = c.on_token(tok);
-                                                if c.phase() == crate::structured::ConstraintPhase::Done
-                                                    && tok != ds41::EOS_TOKEN_ID
-                                                {
-                                                    forced_eos = true;
+                                        // Zero-overhead async decode overlap: when all sequences continue
+                                        // without retiring/constrained-EOS and no prefill is waiting, defer
+                                        // channel sends + metrics into next step's GPU execution window!
+                                        let can_defer_all = !any_constrained
+                                            && active.len() == decode_indices.len()
+                                            && waiting.is_empty()
+                                            && decode_indices.iter().enumerate().all(|(bi, &idx)| {
+                                                let seq = &active[idx];
+                                                let tok = toks[bi];
+                                                let is_eos = !seq.req.ignore_eos && tok == ds41::EOS_TOKEN_ID;
+                                                let next_gen = seq.generated + 1;
+                                                let needs_new_block = next_gen.is_multiple_of(KV_BLOCK_TOKENS);
+                                                !is_eos
+                                                    && next_gen < seq.req.max_output_tokens
+                                                    && !needs_new_block
+                                                    && seq.prompt_stats_sent
+                                                    && !seq.tx.is_disconnected()
+                                            });
+                                        if can_defer_all {
+                                            let now = Instant::now();
+                                            for (bi, &idx) in decode_indices.iter().enumerate() {
+                                                let tok = toks[bi];
+                                                let seq = &mut active[idx];
+                                                if seq.first_token_at.is_none() {
+                                                    seq.first_token_at = Some(now);
                                                 }
+                                                let itl_s = seq
+                                                    .last_token_at
+                                                    .map(|prev| now.duration_since(prev).as_secs_f64());
+                                                seq.last_token_at = Some(now);
+                                                seq.last_token = tok;
+                                                seq.generated += 1;
+                                                deferred_sends.push(DeferredTokenSend {
+                                                    tx: seq.tx.clone(),
+                                                    token_id: tok,
+                                                    itl_s,
+                                                });
                                             }
-                                            let emit_slice: &[u32] = if forced_eos {
-                                                &[tok, ds41::EOS_TOKEN_ID]
-                                            } else {
-                                                &[tok]
-                                            };
-                                            emit_gb300_tokens_and_retire(
-                                                &mut active,
-                                                idx,
-                                                emit_slice,
-                                                &mut kv,
-                                                &mut free_slots,
-                                                &mut reserved_decode_blocks,
-                                                &slot_dspark_steps,
-                                                &slot_dspark_accepted,
-                                                &slot_dspark_us,
-                                                &stats_tx_thread,
-                                                &metrics_thread,
-                                            );
+                                        } else {
+                                            // Emit & retire in reverse active index order so swap_remove is safe!
+                                            for (bi, &idx) in decode_indices.iter().enumerate().rev() {
+                                                let tok = toks[bi];
+                                                let mut forced_eos = false;
+                                                if let Some(ref mut c) = active[idx].constraint {
+                                                    let _ = c.on_token(tok);
+                                                    if c.phase() == crate::structured::ConstraintPhase::Done
+                                                        && tok != ds41::EOS_TOKEN_ID
+                                                    {
+                                                        forced_eos = true;
+                                                    }
+                                                }
+                                                let emit_slice: &[u32] = if forced_eos {
+                                                    &[tok, ds41::EOS_TOKEN_ID]
+                                                } else {
+                                                    &[tok]
+                                                };
+                                                emit_gb300_tokens_and_retire(
+                                                    &mut active,
+                                                    idx,
+                                                    emit_slice,
+                                                    &mut kv,
+                                                    &mut free_slots,
+                                                    &mut reserved_decode_blocks,
+                                                    &slot_dspark_steps,
+                                                    &slot_dspark_accepted,
+                                                    &slot_dspark_us,
+                                                    &stats_tx_thread,
+                                                    &metrics_thread,
+                                                );
+                                            }
                                         }
                                     }
                                     Err(e) => {
@@ -1445,6 +1587,10 @@ impl EngineHandle {
                                         step_arena.reset();
                                     }
                                 }
+                                lane_state = lane::record_elapsed(
+                                    lane_state,
+                                    total_u64(lane_t0.elapsed().as_micros()),
+                                );
                                 continue;
                             }
                         }
@@ -1571,6 +1717,7 @@ impl EngineHandle {
                 submit_tx: Some(submit_tx),
                 stats_tx,
                 metrics,
+                grammar_compiler,
                 join: Some(join),
             }),
             mode,
@@ -1592,6 +1739,18 @@ impl EngineHandle {
         validate_admission_bounds(self.mode, prompt_tokens, max_output_tokens)
     }
 
+    /// Returns the recorded boot-time placement & accelerator diagnostics snapshot.
+    #[must_use]
+    pub fn boot_diagnostics(&self) -> Option<crate::metrics::BootDiagnostics> {
+        self.core.metrics.boot_diagnostics()
+    }
+
+    /// Evaluates all currently active boot-time and live NUMA/HBM degradations.
+    #[must_use]
+    pub fn degradations(&self) -> Vec<crate::metrics::Degradation> {
+        self.core.metrics.evaluate_degradations()
+    }
+
     /// Queues `req` for the engine worker and returns the stream of its events.
     ///
     /// # Errors
@@ -1608,6 +1767,15 @@ impl EngineHandle {
             self.core.metrics.record_admission_rejection(&msg);
             anyhow::bail!(msg);
         }
+        let pending_constraint = req.structured_output.as_ref().and_then(|spec| {
+            let gc = self.core.grammar_compiler.as_ref()?;
+            let tmode = if req.thinking_enabled {
+                crate::structured::ThinkingMode::Enabled
+            } else {
+                crate::structured::ThinkingMode::Disabled
+            };
+            Some(gc.compile_async(spec.clone(), tmode))
+        });
         let (tx, rx) = flume::unbounded();
         self.core
             .submit_tx
@@ -1617,6 +1785,7 @@ impl EngineHandle {
                 req,
                 tx,
                 queued_at: Instant::now(),
+                pending_constraint,
             })
             .map_err(|_| anyhow::anyhow!("engine scheduler shut down"))?;
         Ok(rx)
@@ -1900,6 +2069,7 @@ fn admit_waiting_sequences(
             scripted_chunks: scripted,
             encoded_images: Vec::new(),
             constraint: None,
+            pending_constraint: job.pending_constraint,
         });
     }
 
@@ -2183,7 +2353,7 @@ fn compute_shared_prefix_target(
     }
     let mut best_shared: Option<usize> = None;
     for (j, other) in active.iter().enumerate() {
-        if j == seq_idx {
+        if j == seq_idx || other.req.cache_salt != seq.req.cache_salt {
             continue;
         }
         let lcp = longest_common_prefix(&seq.req.prompt_tokens, &other.req.prompt_tokens)
@@ -2194,6 +2364,9 @@ fn compute_shared_prefix_target(
         }
     }
     for job in waiting {
+        if job.req.cache_salt != seq.req.cache_salt {
+            continue;
+        }
         let lcp = longest_common_prefix(&seq.req.prompt_tokens, &job.req.prompt_tokens)
             .min(plen - 1)
             .min(job.req.prompt_tokens.len().saturating_sub(1));
@@ -2435,6 +2608,7 @@ mod tests {
                 images: Vec::new(),
 
                 structured_output: None,
+                cache_salt: None,
             })
             .unwrap();
         let mut cached1 = None;
@@ -2459,6 +2633,7 @@ mod tests {
                 images: Vec::new(),
 
                 structured_output: None,
+                cache_salt: None,
             })
             .unwrap();
         let mut cached2 = None;
@@ -2496,6 +2671,7 @@ mod tests {
                 images: Vec::new(),
 
                 structured_output: None,
+                cache_salt: None,
             },
             tx: active_tx,
             kv_blocks: vec![b0, b1],
@@ -2517,6 +2693,7 @@ mod tests {
             encoded_images: Vec::new(),
 
             constraint: None,
+            pending_constraint: None,
         }];
 
         // Queue two waiting requests while batch is saturated; drop the first waiting receiver.
@@ -2536,9 +2713,11 @@ mod tests {
                 images: Vec::new(),
 
                 structured_output: None,
+                cache_salt: None,
             },
             tx: wait_drop_tx,
             queued_at: Instant::now(),
+            pending_constraint: None,
         });
         waiting.push_back(PendingJob {
             req: GenerationRequest {
@@ -2554,9 +2733,11 @@ mod tests {
                 images: Vec::new(),
 
                 structured_output: None,
+                cache_salt: None,
             },
             tx: wait_live_tx,
             queued_at: Instant::now(),
+            pending_constraint: None,
         });
 
         drop(wait_drop_rx);
@@ -2607,6 +2788,7 @@ mod tests {
                 images: Vec::new(),
 
                 structured_output: None,
+                cache_salt: None,
                 },
                 tx: tx_a,
                 kv_blocks: vec![ba],
@@ -2628,6 +2810,7 @@ mod tests {
             encoded_images: Vec::new(),
 
             constraint: None,
+            pending_constraint: None,
             },
             ActiveSeq {
                 req: GenerationRequest {
@@ -2643,6 +2826,7 @@ mod tests {
                 images: Vec::new(),
 
                 structured_output: None,
+                cache_salt: None,
                 },
                 tx: tx_b,
                 kv_blocks: vec![bb],
@@ -2664,6 +2848,7 @@ mod tests {
             encoded_images: Vec::new(),
 
             constraint: None,
+            pending_constraint: None,
             },
         ];
 
@@ -2754,9 +2939,11 @@ mod tests {
                 images: Vec::new(),
 
                 structured_output: None,
+                cache_salt: None,
                     },
                     tx,
                     queued_at: Instant::now(),
+                    pending_constraint: None,
                 },
                 rx,
             )
@@ -2891,6 +3078,7 @@ mod tests {
                 images: Vec::new(),
 
                 structured_output: None,
+                cache_salt: None,
             },
             tx,
             kv_blocks: vec![b0],
@@ -2912,6 +3100,7 @@ mod tests {
             encoded_images: Vec::new(),
 
             constraint: None,
+            pending_constraint: None,
         }];
 
         deliver_step_and_retire(
@@ -2956,9 +3145,11 @@ mod tests {
                 images: Vec::new(),
 
                 structured_output: None,
+                cache_salt: None,
             },
             tx: tx_zero,
             queued_at: Instant::now(),
+            pending_constraint: None,
         });
         waiting.push_back(PendingJob {
             req: GenerationRequest {
@@ -2974,9 +3165,11 @@ mod tests {
                 images: Vec::new(),
 
                 structured_output: None,
+                cache_salt: None,
             },
             tx: tx_peer,
             queued_at: Instant::now(),
+            pending_constraint: None,
         });
 
         admit_waiting_sequences(
@@ -3030,9 +3223,11 @@ mod tests {
                 images: Vec::new(),
 
                 structured_output: None,
+                cache_salt: None,
                     },
                     tx,
                     queued_at: Instant::now(),
+                    pending_constraint: None,
                 },
                 rx,
             )
@@ -3089,6 +3284,7 @@ mod tests {
                 images: Vec::new(),
 
                 structured_output: None,
+                cache_salt: None,
             })
             .expect("mock submit must accept usize::MAX");
 
@@ -3242,6 +3438,34 @@ mod tests {
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
+        }
+    }
+
+    #[test]
+    fn deferred_token_delivery_preserves_order_and_metrics() {
+        let metrics = EngineMetrics::new();
+        let (tx, rx) = flume::unbounded();
+        let mut pending = vec![
+            DeferredTokenSend {
+                tx: tx.clone(),
+                token_id: 101,
+                itl_s: None,
+            },
+            DeferredTokenSend {
+                tx,
+                token_id: 202,
+                itl_s: Some(0.002),
+            },
+        ];
+        flush_deferred_sends(&mut pending, &metrics);
+        assert_eq!(pending.len(), 0);
+        match rx.try_recv().unwrap() {
+            StreamEvent::Token { token_id: 101, .. } => {}
+            other => panic!("expected token 101, got {other:?}"),
+        }
+        match rx.try_recv().unwrap() {
+            StreamEvent::Token { token_id: 202, .. } => {}
+            other => panic!("expected token 202, got {other:?}"),
         }
     }
 }

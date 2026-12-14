@@ -252,7 +252,7 @@ impl ChatAccum {
                 self.reasoning_tokens += 1;
                 self.reason_ing_text.push_str(&d);
             }
-            ParsedEvent::ReasoningDone => {}
+            ParsedEvent::ReasoningDone | ParsedEvent::ToolCallDone => {}
             ParsedEvent::TextDelta(d) => {
                 let (safe, hit) = stopper.push(&d);
                 if !safe.is_empty() {
@@ -276,6 +276,25 @@ impl ChatAccum {
                     kind: "function".to_string(),
                     function: ChatToolCallFunction { name, arguments },
                 });
+            }
+            ParsedEvent::ToolCallStart { call_id, name } => {
+                let rem = stopper.flush();
+                if !rem.is_empty() {
+                    self.content_text.push_str(&rem);
+                }
+                self.tool_calls.push(ChatToolCall {
+                    id: call_id,
+                    kind: "function".to_string(),
+                    function: ChatToolCallFunction {
+                        name,
+                        arguments: String::new(),
+                    },
+                });
+            }
+            ParsedEvent::ToolCallArgsDelta(delta) => {
+                if let Some(tc) = self.tool_calls.last_mut() {
+                    tc.function.arguments.push_str(&delta);
+                }
             }
         }
         false
@@ -313,10 +332,20 @@ struct ChatPipe {
 }
 
 impl ChatPipe {
-    /// Feed one decoded text piece through the parser and the stop-sequence matcher.
-    fn push_piece(&mut self, piece: &str, acc: &mut ChatAccum) -> bool {
+    /// Feed one engine token (using token-ID matching when `text_override` is `None`).
+    fn push_token_or_override(
+        &mut self,
+        token_id: u32,
+        text_override: Option<String>,
+        acc: &mut ChatAccum,
+    ) -> bool {
         self.parsed_events.clear();
-        self.parser.push(piece, &mut self.parsed_events);
+        if let Some(piece) = text_override {
+            self.parser.push(&piece, &mut self.parsed_events);
+        } else {
+            let piece = self.dec.push_token(token_id);
+            self.parser.push_token(token_id, &piece, &mut self.parsed_events);
+        }
         acc.apply_parsed_events(&mut self.parsed_events, &mut self.stopper)
     }
 
@@ -335,8 +364,7 @@ impl ChatPipe {
                 text_override,
             } => {
                 acc.completion_tokens += 1;
-                let piece = text_override.unwrap_or_else(|| self.dec.push_token(token_id));
-                if self.push_piece(&piece, acc) {
+                if self.push_token_or_override(token_id, text_override, acc) {
                     acc.finish_reason = "stop";
                     return Ok(false);
                 }
@@ -569,6 +597,31 @@ async fn write_chat_tool_chunk(
     .await
 }
 
+async fn write_chat_tool_args_delta(
+    writer: &mut SseWriter,
+    target: &ChatChunkTarget,
+    index: u32,
+    arguments: String,
+) -> bool {
+    write_chat_delta_chunk(
+        writer,
+        target,
+        ChatCompletionDelta {
+            tool_calls: Some(vec![ChatToolCallDelta {
+                index,
+                id: None,
+                kind: None,
+                function: ChatToolCallFunctionDelta {
+                    name: None,
+                    arguments,
+                },
+            }]),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 /// Apply parsed output events, writing one chat chunk per event to the client.
 ///
 /// Returns `(still_open, stoppped)`: `still_open == false` means the client disconnected and the
@@ -630,6 +683,31 @@ async fn dispatch_chat_parsed(
                     return (false, false);
                 }
             }
+            ParsedEvent::ToolCallStart { call_id, name } => {
+                let rem = stopper.flush();
+                if !rem.is_empty() {
+                    let chunk = ChatCompletionDelta {
+                        content: Some(rem),
+                        ..Default::default()
+                    };
+                    if !write_chat_delta_chunk(writer, target, chunk).await {
+                        return (false, false);
+                    }
+                }
+                let idx = *tool_call_index;
+                if !write_chat_tool_chunk(writer, target, idx, call_id, name, String::new()).await {
+                    return (false, false);
+                }
+            }
+            ParsedEvent::ToolCallArgsDelta(delta) => {
+                let idx = *tool_call_index;
+                if !write_chat_tool_args_delta(writer, target, idx, delta).await {
+                    return (false, false);
+                }
+            }
+            ParsedEvent::ToolCallDone => {
+                *tool_call_index += 1;
+            }
         }
     }
     (true, false)
@@ -674,9 +752,13 @@ async fn drian_chat_events(
                 text_override,
             } => {
                 d.completion_tokens += 1;
-                let piece = text_override.unwrap_or_else(|| d.dec.push_token(token_id));
                 d.parsed_events.clear();
-                d.parser.push(&piece, &mut d.parsed_events);
+                if let Some(piece) = text_override {
+                    d.parser.push(&piece, &mut d.parsed_events);
+                } else {
+                    let piece = d.dec.push_token(token_id);
+                    d.parser.push_token(token_id, &piece, &mut d.parsed_events);
+                }
                 let (open, hit) =
                     dispatch_chat_parsed(
                         &mut d.parsed_events,

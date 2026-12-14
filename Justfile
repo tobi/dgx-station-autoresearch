@@ -14,6 +14,21 @@ verify-specs:
 verify-cuda:
     ./scripts/run_test_cycle.sh --command scripts/verify_cuda_sanitizer.sh
 
+# CPU-only SM103a static compiler/SASS audit across all 7 CUDA TUs with zero-new-spill gate.
+audit-sass max_spills="6":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    OUT="results/sm103-audit-$(date -u +%Y%m%d-%H%M%S)"
+    bun scripts/sm103_static_audit.ts --out-dir "$OUT" --no-lineinfo --max-spilling-kernels {{max_spills}}
+
+# Verify cross-mode serving equivalence (cold/warm cache, SSE/JSON, C=1 vs C=4 isolation, multi-turn) <=300s.
+verify-equiv url="http://127.0.0.1:8002":
+    ./scripts/run_test_cycle.sh --command uv run --quiet python scripts/verify_serving_equivalence.py --url {{url}}
+
+# Verify real-weight long-context multi-depth (10%/50%/90%) retrieval + prefix reuse (default >=505k tokens) <=300s.
+verify-long-context target="505000" url="http://127.0.0.1:8002":
+    ./scripts/run_test_cycle.sh --command uv run --quiet python scripts/verify_long_context.py --url {{url}} --target-tokens {{target}}
+
 # Run Rust trace-conformance tests (`everystate conform`) across all 15 TLA+ modules.
 test-conform:
     cargo test --release -p ds-frontend everystate_conform_ -- --nocapture

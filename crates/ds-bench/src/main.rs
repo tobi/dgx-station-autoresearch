@@ -516,6 +516,7 @@ fn spown_local_endpoint(
         ModeArg::Mock => EngineMode::Mock,
     };
     let engine = EngineHandle::spawn(engine_mode, &model_dir, max_concurrency, Some(tokenizer.clone()))?;
+    let usage = ds_server::usage::attach_default(&engine);
     let state = Arc::new(AppState {
         engine,
         tokenizer,
@@ -524,6 +525,7 @@ fn spown_local_endpoint(
             "current".into(),
             "deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
         ],
+        usage,
     });
     let addr: std::net::SocketAddr = "127.0.0.1:0".parse()?;
     let server = spawn_monoio_server(addr, &state, DEFAULT_MONOIO_WORKERS)?;
@@ -654,18 +656,18 @@ fn build_kv_capacity(settings: &RunSettings, hardware: &HardwareState) -> KvCapa
         .unwrap_or(16)
         .max(16);
     let contex = ds_engine::GB300_ACTUAL_MAX_CONTEXT_TOKENS;
-    // 4-source BF16 compress_kv + index_k bythes for one full-context slot.
-    let bytes_per_slot = (contex / 2 * 3 + contex) * (512 + 128) * 2;
+    // DeepInfer-native 4-source FP4-E4M3 compress_kv (288 B/tok) + MXFP4 index_k (68 B/tok) for one full-context slot.
+    let bytes_per_slot = (contex / 2 * 3 + contex) * (ds_cuda::COMP_KV_BYTES + ds_cuda::INDEX_K_BYTES);
     KvCapacityStatus {
-        status: "BUDGETED (demand-paged ATS Grace-C2C UVA; full-1M runtime NOT YET VALIDATED)",
+        status: "BUDGETED (DeepInfer FP4/MXFP8 ATS Grace-C2C UVA; 518k retrieval validated, full-1M pending)",
         reserved_kv_bytes: Some(count_u64(max_slots * bytes_per_slot)),
         usable_kv_tokens: Some(count_u64(max_slots * contex)),
-        prefix_cache_allowance: Some("16 GiB Grace UVA LRU cap (max 16 snapshots)".into()),
+        prefix_cache_allowance: Some("16 GiB Grace UVA LRU cap (max 64 snapshots)".into()),
         runtime_safety_headroom_bytes: hardware
             .gb300_free_gib
             .map(|free_gib| gib_u64(free_gib * BYTES_PER_GIB)),
         note: format!(
-            "Supported context={contex} tokens/req across {max_slots} slots ({} total tokens) in native BF16 ATS Grace UVA ({:.2} GiB/1M-req, 0 HBM); full-1M execution not yet validated in this cycle.",
+            "Supported context={contex} tokens/req across {max_slots} slots ({} total tokens) in DeepInfer FP4-E4M3/MXFP4 ATS Grace UVA ({:.3} GiB/1M-req, 0 HBM); full-1M execution not yet validated in this cycle.",
             max_slots * contex,
             bytes_f64(bytes_per_slot) / BYTES_PER_GIB
         ),
@@ -773,12 +775,12 @@ fn build_report(
         gb300_total_gib: steges.hardware.gb300_total_gib,
         context_length: build_context_length(settings, context.native_context_length),
         kv_capacity: if settings.is_real_model {
-            "16 x 1,048,576 = 16,777,216 tokens native BF16 ATS Grace-C2C UVA (3.125 GiB/1M-req, 0 HBM)".into()
+            "16 x 1,048,576 = 16,777,216 tokens DeepInfer FP4/MXFP8 ATS Grace-C2C UVA (0.869 GiB/1M-req, 0 HBM)".into()
         } else {
             "NOT MEASURED".into()
         },
         kv_precision: if settings.is_real_model {
-            "native BF16 (window_kv + 4-source compress_kv + 4-source index_k)".into()
+            "DeepInfer V4.1 native (SWA MXFP8 528 B/tok + Main FP4-E4M3 288 B/tok + Indexer MXFP4 68 B/tok)".into()
         } else {
             "NOT VALIDATED".into()
         },

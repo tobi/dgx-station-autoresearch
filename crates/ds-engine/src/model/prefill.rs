@@ -9,7 +9,15 @@ use crate::nums::{    addr_ptr, addr_ptr_mut, byte_u8, count_i32, dim_usize, id_
     ptr_usize_mut, total_u64,
 };
 
-use super::{ensure, Result, Gb300ModelRunner, Context, prefill_chunk_needs_dspark_seed, FlightGuard, FlightPhase, FlightSubop, PREFIX_WIN_BLOCK, ds41, PREFILL_DSPARK_TAIL_M, WINDOW_RING_CAP, prefill_completed_window_blocks, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, MAX_MTP_BOUNCE_SLOTS, hash_prefill_tokens, bf16, check_cuda, ffi, PREFILL_WIN_RING, prefill_indexer_compact_plan, size_f32, PREFILL_STAGE_MAX_PER_BANK, Ordering, EXP_STRIDE, PendingWinBlock, PrefetchedEngram, Instant, DsparkBatchItem, next_uniform_f32};
+use super::{
+    COMP_KV_BYTES, Context, DsparkBatchItem, ENC_SWA_LAYERS, EXP_STRIDE, FlightGuard, FlightPhase,
+    FlightSubop, Gb300ModelRunner, Instant, MAX_MTP_BOUNCE_SLOTS, MAX_PREFIX_WIN_BLOCKS_PER_SNAP,
+    MAX_WIN_BOUNCE_SLOTS, Ordering, PREFILL_DSPARK_TAIL_M, PREFILL_STAGE_MAX_PER_BANK,
+    PREFILL_WIN_RING, PREFIX_WIN_BLOCK, PendingWinBlock, PrefetchedEngram, Result, WIN_KV_BYTES,
+    WINDOW_RING_CAP, bf16, check_cuda, ds41, ensure, ffi, hash_prefill_tokens, next_uniform_f32,
+    prefill_chunk_needs_dspark_seed, prefill_completed_window_blocks, prefill_indexer_compact_plan,
+    prefill_yoco_decoder_window, schedule_dspark_varlen_by_confidence, size_f32,
+};
 
 impl Gb300ModelRunner {
     /// Maximum prompt prefill chunk size supported by this runner (`512` with `PrefillScratch`, else `<= 16`).
@@ -238,31 +246,39 @@ impl Gb300ModelRunner {
         }
 
         let n_layers = self.layers.len();
-        let blk_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
-        let win_blk_elems = n_layers * blk_elems;
-        let mtp_blk_elems = ds41::NUM_MTP_LAYERS * blk_elems;
+        let enc_layers = n_layers.min(ENC_SWA_LAYERS);
+        let blk_bytes = PREFIX_WIN_BLOCK * WIN_KV_BYTES;
+        let win_blk_bytes = enc_layers * blk_bytes;
+        let mtp_blk_bytes = ds41::NUM_MTP_LAYERS * blk_bytes;
         let strip_m = self
             .prefill_scratch
             .as_ref()
             .expect("prefill_scratch checked Some")
             .strip_m;
+        let yoco = prefill_yoco_decoder_window(
+            start_pos,
+            k,
+            prompt_len,
+            is_final,
+            shared_target,
+            n_layers,
+        );
+        let encoder_only_chunk = yoco.active_layers <= ENC_SWA_LAYERS && n_layers > ENC_SWA_LAYERS;
         let need_dspark_seed = self.dspark.is_some()
+            && !encoder_only_chunk
             && (self.in_warmup
                 || is_final
                 || prefill_chunk_needs_dspark_seed(start_pos, k, prompt_len, shared_target));
-        let dspark_tail_m = k.min(PREFILL_DSPARK_TAIL_M.min(strip_m));
+        let dspark_cap = if yoco.dec_k > 0 { yoco.dec_k } else { k };
+        let dspark_tail_m = dspark_cap.min(PREFILL_DSPARK_TAIL_M.min(strip_m));
         let dspark_tail_off = k - dspark_tail_m;
+        let enc_min_win_pos = self.slot_enc_min_win_pos.get(seq_slot_u).copied().unwrap_or(0);
+        let dec_min_win_pos = self.slot_dec_min_win_pos.get(seq_slot_u).copied().unwrap_or(0);
 
-        // Lossless CED TerminalPrefill: in DeepSeek-V4.1-Flash, only layers 2, 8, 14, 20 write
-        // compressed MLA KV (`compress_kv`); layers 21..39 are sliding-window 128 only.
-        // For any non-terminal chunk >= WINDOW_RING_CAP (256) tokens before prompt_len,
-        // layers 21..39 are 100% mathematically dead and can be skipped bit-exactly!
-        let encoder_only_chunk = !is_final
-            && shared_target.is_none()
-            && start_pos + k + WINDOW_RING_CAP <= prompt_len
-            && n_layers > 21;
+        // Capture encoder-only (layers 0..=20) 128-token `WindowBlock`s even on `encoder_only_chunk`
+        // so arbitrary partial-prefix restores work across long (>8k) prompts too!
         let existing_blocks = self.slot_total_win_blocks(seq_slot_u);
-        let block_ids = if self.is_probe_mode || self.in_warmup || encoder_only_chunk {
+        let block_ids = if self.is_probe_mode || self.in_warmup {
             Vec::new()
         } else {
             prefill_completed_window_blocks(
@@ -407,10 +423,10 @@ impl Gb300ModelRunner {
             .as_ref()
             .expect("prefill_scratch checked Some");
         let in_bank = &prefill.input_banks[in_bank_idx];
-        let win_bounce_win_ptr: *mut u16 = wb_bank_idx
+        let win_bounce_win_ptr: *mut u8 = wb_bank_idx
             .and_then(|bi| self.win_bounce.as_ref().map(|p| p.banks[bi].window_kv.as_ptr().cast_mut()))
             .unwrap_or(std::ptr::null_mut());
-        let win_bounce_mtp_ptr: *mut u16 = wb_bank_idx
+        let win_bounce_mtp_ptr: *mut u8 = wb_bank_idx
             .and_then(|bi| self.win_bounce.as_ref().map(|p| p.banks[bi].mtp_window_kv.as_ptr().cast_mut()))
             .unwrap_or(std::ptr::null_mut());
         let s = self.stream.raw();
@@ -427,7 +443,7 @@ impl Gb300ModelRunner {
         let pm_a = prefill.pre_mix.as_ptr().cast_mut();
         let pm_b = prefill.next_pre_mix.as_ptr().cast_mut();
         let max_b = self.scratch.max_batch;
-        let win_ring_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
+        let win_ring_bytes = WINDOW_RING_CAP * WIN_KV_BYTES;
         let topk_row = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
         let idx_q_row = ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM;
         let eng_row = ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
@@ -536,12 +552,44 @@ impl Gb300ModelRunner {
                     });
                 }
 
-            let active_layers = if encoder_only_chunk { 21 } else { n_layers };
+            let active_layers = yoco.active_layers;
             for lid in 0..active_layers {
             flight.set_layer(Some(byte_u8(lid)));
             flight.set_subop(FlightSubop::GpuExec);
             let layer = &self.layers[lid];
             let is_last = lid + 1 == n_layers;
+            // DeepInfer YOCO Decoder SWA bounded replay: layers 0..=20 run on all `k` tokens,
+            // while consumer layers 21..39 compact to the trailing `yoco.dec_k` (~144) tokens.
+            let is_dec = lid >= ENC_SWA_LAYERS;
+            let l_off = if is_dec { yoco.dec_off } else { 0 };
+            let l_k = if is_dec { yoco.dec_k } else { k };
+            let l_m = count_i32(l_k);
+            let l_start_pos = start_pos + l_off;
+            let l_min_win_pos = if is_dec {
+                if yoco.dec_off > 0 {
+                    l_start_pos.max(dec_min_win_pos)
+                } else {
+                    dec_min_win_pos
+                }
+            } else {
+                enc_min_win_pos
+            };
+            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+            let h_a_l = unsafe { h_a.add(l_off * hc_u * d_u) };
+            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+            let h_alt_l = unsafe { h_b.add(l_off * hc_u * d_u) };
+            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+            let pm_a_l = unsafe { pm_a.add(l_off * hc_u) };
+            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+            let pm_alt_l = unsafe { pm_b.add(l_off * hc_u) };
+            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+            let pos_l = unsafe { in_bank.d_pos_ids.as_ptr().add(l_off) };
+            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+            let slot_l = unsafe { in_bank.d_seq_slots.as_ptr().add(l_off) };
+            // SAFETY: `l_off <= k` keeps every sliced pointer strictly inside the prefill buffers.
+            let cand_l = unsafe {
+                prefill.cand_blocks.as_ptr().cast_mut().add(l_off * ds41::CANDIDATE_TOPK_BLOCKS)
+            };
             let rope_ptr = if layer.compress_ratio == 0 {
                 self.rope_cos_sin_sw.as_ptr()
             } else {
@@ -642,6 +690,7 @@ impl Gb300ModelRunner {
             // `dspark_main_hidden_ptr()` aliases `cand_blocks` which is dead after L36!
             if need_dspark_seed && (37..=39).contains(&lid) {
                 debug_assert!(layer.indexer.is_none(), "L37..L39 must not read cand_blocks");
+                let dsp_rel_off = l_k - dspark_tail_m;
                 check_cuda(
                     #[expect(
                         clippy::multiple_unsafe_ops_per_block,
@@ -650,7 +699,7 @@ impl Gb300ModelRunner {
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_extract_hc_mean_bf16(
-                            h_a.add(dspark_tail_off * hc_u * d_u),
+                            h_a_l.add(dsp_rel_off * hc_u * d_u),
                             prefill.dspark_main_hidden_ptr(),
                             count_i32(lid - 37),
                             3,
@@ -664,34 +713,37 @@ impl Gb300ModelRunner {
                 )?;
             }
 
-            // Stage prior 128-token sliding window into 2560-slot per-layer prefill ring ONCE per layer.
-            let win_slot_off = (lid * max_b + seq_slot_u) * win_ring_elems;
+            // Stage prior valid sliding window into per-layer prefill ring ONCE per layer.
+            // During bounded replay (`l_min_win_pos >= l_start_pos`), copy_prev = 0 (skip stale slots).
+            let win_slot_off = (lid * max_b + seq_slot_u) * win_ring_bytes;
             let win_slot_ptr =
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 unsafe { self.scratch.window_kv.as_ptr().cast_mut().add(win_slot_off) };
-            check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_prefill_window_kv_prepare_bf16(
-                        win_slot_ptr,
-                        prefill.prefill_win_kv.as_ptr().cast_mut(),
-                        count_i32(start_pos),
-                        count_i32(ds41::SLIDING_WINDOW),
-                        count_i32(WINDOW_RING_CAP),
-                        count_i32(PREFILL_WIN_RING),
-                        count_i32(ds41::HEAD_DIM),
-                        s,
-                    )
-                },
-                "prefill_win_kv_prepare",
-            )?;
+            let copy_prev = l_start_pos.saturating_sub(l_min_win_pos).min(ds41::SLIDING_WINDOW);
+            if copy_prev > 0 {
+                check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_prefill_window_kv_prepare_mxfp8(
+                            win_slot_ptr,
+                            prefill.prefill_win_kv.as_ptr().cast_mut(),
+                            count_i32(l_start_pos),
+                            count_i32(copy_prev),
+                            count_i32(WINDOW_RING_CAP),
+                            count_i32(PREFILL_WIN_RING),
+                            s,
+                        )
+                    },
+                    "prefill_win_kv_prepare",
+                )?;
+            }
 
-            // Fast path on Layer 39 when !is_final: write ONLY window_kv[39] + pending WindowBlocks,
+            // Fast path on Layer 39 when !is_final: write ONLY window_kv[39],
             // skipping dead Layer-39 attention, shared expert, MoE (incl. 54 cold experts!), and norms.
             if is_last && !is_final && layer.compressor.is_none() {
                 let mut so = 0usize;
-                while so < k {
-                    let sub_m = (k - so).min(strip_m);
+                while so < l_k {
+                    let sub_m = (l_k - so).min(strip_m);
                     check_cuda(
                         #[expect(
                             clippy::multiple_unsafe_ops_per_block,
@@ -700,8 +752,8 @@ impl Gb300ModelRunner {
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
-                                h_a.add(so * hc_u * d_u),
-                                pm_a.add(so * hc_u),
+                                h_a_l.add(so * hc_u * d_u),
+                                pm_a_l.add(so * hc_u),
                                 layer.attn_norm.as_ptr(),
                                 prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
                                 count_i32(sub_m),
@@ -735,12 +787,12 @@ impl Gb300ModelRunner {
                         )]
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
-                            ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                            ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
                                 prefill.qr.as_ptr().add(ds41::Q_LORA_RANK),
                                 qr_kv_stride,
                                 layer.kv_norm.as_ptr(),
                                 rope_ptr,
-                                in_bank.d_pos_ids.as_ptr().add(so),
+                                pos_l.add(so),
                                 prefill.d_zero_slots.as_ptr(),
                                 prefill.prefill_win_kv.as_ptr().cast_mut(),
                                 count_i32(PREFILL_WIN_RING),
@@ -753,47 +805,18 @@ impl Gb300ModelRunner {
                         },
                         "prefill_last_kv_scatter",
                     )?;
-                    if !win_bounce_win_ptr.is_null() {
-                        let strip_start = start_pos + so;
-                        let strip_end = strip_start + sub_m;
-                        for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
-                            let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
-                            if b_end > strip_start && b_end <= strip_end {
-                                let ring_blk_off =
-                                    ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
-                                let dst_off = bounce_slot * win_blk_elems + lid * blk_elems;
-                                check_cuda(
-                                    #[expect(
-                                        clippy::multiple_unsafe_ops_per_block,
-                                        reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
-                                    )]
-                                    // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
-                                    unsafe {
-                                        ffi::ds_cuda_memcpy_d2h(
-                                            win_bounce_win_ptr.add(dst_off).cast(),
-                                            prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
-                                            blk_elems * 2,
-                                            s,
-                                        )
-                                    },
-                                    "prefill_last_blk_save_win_kv",
-                                )?;
-                            }
-                        }
-                    }
                     so += sub_m;
                 }
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
-                        ffi::ds_prefill_window_kv_commit_bf16(
+                        ffi::ds_prefill_window_kv_commit_mxfp8(
                             prefill.prefill_win_kv.as_ptr(),
                             win_slot_ptr,
-                            count_i32(start_pos),
-                            m,
+                            count_i32(l_start_pos),
+                            l_m,
                             count_i32(PREFILL_WIN_RING),
                             count_i32(WINDOW_RING_CAP),
-                            count_i32(ds41::HEAD_DIM),
                             s,
                         )
                     },
@@ -810,7 +833,7 @@ impl Gb300ModelRunner {
                     unsafe {
                         self.scratch.compress_kv[src]
                             .as_ptr()
-                            .add(seq_slot_u * clen * ds41::HEAD_DIM)
+                            .add(seq_slot_u * clen * COMP_KV_BYTES)
                     },
                     count_i32(clen),
                     count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
@@ -821,13 +844,13 @@ impl Gb300ModelRunner {
 
             let mut aux_d2h_pending = false;
             let mut so = 0usize;
-            while so < k {
-                let sub_m = (k - so).min(strip_m);
+            while so < l_k {
+                let sub_m = (l_k - so).min(strip_m);
                 let sm = count_i32(sub_m);
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let h_a_s = unsafe { h_a.add(so * hc_u * d_u) };
+                let h_a_s = unsafe { h_a_l.add(so * hc_u * d_u) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let h_b_strip = unsafe { h_b.add(so * hc_u * d_u) };
+                let h_b_strip = unsafe { h_alt_l.add(so * hc_u * d_u) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 let h_norm_s = unsafe { prefill.h_norm.as_ptr().cast_mut().add(so * d_u) };
                 // SAFETY: sub_out is allocated for all rows, so each strip's
@@ -838,26 +861,23 @@ impl Gb300ModelRunner {
                     aux_d2h_pending = false;
                 }
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let pm_a_s = unsafe { pm_a.add(so * hc_u) };
+                let pm_a_s = unsafe { pm_a_l.add(so * hc_u) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let pm_b_strip = unsafe { pm_b.add(so * hc_u) };
+                let pm_b_strip = unsafe { pm_alt_l.add(so * hc_u) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 let post_s = unsafe { prefill.post_mix.as_ptr().cast_mut().add(so * hc_u) };
                 let comb_s =
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                     unsafe { prefill.comb_mix.as_ptr().cast_mut().add(so * hc_u * hc_u) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let pos_strip = unsafe { in_bank.d_pos_ids.as_ptr().add(so) };
+                let pos_strip = unsafe { pos_l.add(so) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let slot_s = unsafe { in_bank.d_seq_slots.as_ptr().add(so) };
+                let slot_s = unsafe { slot_l.add(so) };
                 let topk_s =
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                     unsafe { prefill.d_active_topk_idxs.as_ptr().cast_mut().add(so * topk_row) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let cand_s = unsafe {
-                    prefill.cand_blocks.as_ptr().cast_mut()
-                        .add(so * ds41::CANDIDATE_TOPK_BLOCKS)
-                };
+                let cand_s = unsafe { cand_l.add(so * ds41::CANDIDATE_TOPK_BLOCKS) };
 
                 // 1. Pre-attention norm + MXFP8 quant for this strip
                 check_cuda(
@@ -902,7 +922,7 @@ impl Gb300ModelRunner {
                     )]
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
-                        ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                        ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
                             prefill.qr.as_ptr().add(ds41::Q_LORA_RANK),
                             qr_kv_stride,
                             layer.kv_norm.as_ptr(),
@@ -1002,7 +1022,7 @@ impl Gb300ModelRunner {
                         check_cuda(
                             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                             unsafe {
-                                ffi::ds_indexer_append_k_and_rope_latent_bf16(
+                                ffi::ds_indexer_append_k_and_rope_latent_fp4(
                                     prefill.idx_k_raw_f32.as_ptr(),
                                     kn.as_ptr(),
                                     prefill.comp_latent.as_ptr(),
@@ -1124,7 +1144,7 @@ impl Gb300ModelRunner {
                             )]
                             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                             unsafe {
-                                ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
+                                ffi::ds_indexer_score_topk_candidates_ring_strided_fp4(
                                     prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
                                     prefill.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
                                     self.scratch.index_k[idx.kv_src_idx].as_ptr(),
@@ -1193,12 +1213,28 @@ impl Gb300ModelRunner {
                     }
                 }
 
-                // 4. Tensor Core Sparse MLA + grouped_wo_a + wo_b + hc_attn_mixes on main_stream
-                //    (eliminates cross-stream sync overhead & L2 contention on 1024-tok strips!)
+                // 4. SWA bounded-replay window mask (when `l_min_win_pos > 0`) + Tensor Core Sparse MLA
+                if l_min_win_pos > 0 {
+                    check_cuda(
+                        // SAFETY: `pos_strip` and `topk_s` are live device buffers for this strip.
+                        unsafe {
+                            ffi::ds_mask_window_topk_before_pos(
+                                pos_strip,
+                                topk_s,
+                                sm,
+                                count_i32(topk_row),
+                                count_i32(ds41::SLIDING_WINDOW),
+                                count_i32(l_min_win_pos),
+                                s,
+                            )
+                        },
+                        "prefill_mask_window_topk_bounded",
+                    )?;
+                }
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
-                        ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
+                        ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8(
                             prefill.q_bf16_ptr(),
                             prefill.prefill_win_kv.as_ptr(),
                             comp_ptr,
@@ -1216,6 +1252,7 @@ impl Gb300ModelRunner {
                             max_comp,
                             topk,
                             size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                            count_i32(l_min_win_pos),
                             s,
                         )
                     },
@@ -1347,8 +1384,8 @@ impl Gb300ModelRunner {
                 )?;
                 // Capture any 128-token WindowBlocks completed during this strip from rolling 1536-slot ring
                 // asynchronously on aux_stream so main_stream never drains compute for D2H copies!
-                if !win_bounce_win_ptr.is_null() {
-                    let strip_start = start_pos + so;
+                if !win_bounce_win_ptr.is_null() && lid < enc_layers {
+                    let strip_start = l_start_pos + so;
                     let strip_end = strip_start + sub_m;
                     let mut launched_any = false;
                     for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
@@ -1360,8 +1397,8 @@ impl Gb300ModelRunner {
                                 launched_any = true;
                             }
                             let ring_blk_off =
-                                ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
-                            let dst_off = bounce_slot * win_blk_elems + lid * blk_elems;
+                                ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * WIN_KV_BYTES;
+                            let dst_off = bounce_slot * win_blk_bytes + lid * blk_bytes;
                             check_cuda(
                                 #[expect(
                                     clippy::multiple_unsafe_ops_per_block,
@@ -1372,7 +1409,7 @@ impl Gb300ModelRunner {
                                     ffi::ds_cuda_memcpy_d2h(
                                         win_bounce_win_ptr.add(dst_off).cast(),
                                         prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
-                                        blk_elems * 2,
+                                        blk_bytes,
                                         aux,
                                     )
                                 },
@@ -1417,14 +1454,13 @@ impl Gb300ModelRunner {
             check_cuda(
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
-                    ffi::ds_prefill_window_kv_commit_bf16(
+                    ffi::ds_prefill_window_kv_commit_mxfp8(
                         prefill.prefill_win_kv.as_ptr(),
                         win_slot_ptr,
-                        count_i32(start_pos),
-                        m,
+                        count_i32(l_start_pos),
+                        l_m,
                         count_i32(PREFILL_WIN_RING),
                         count_i32(WINDOW_RING_CAP),
-                        count_i32(ds41::HEAD_DIM),
                         aux,
                     )
                 },
@@ -1432,11 +1468,11 @@ impl Gb300ModelRunner {
             )?;
             self.ev_join_kv.record(&self.aux_stream)?;
 
-            // STEP C: FULL k-TOKEN ROUTED MXFP4 MoE (up to k=8192!)
+            // STEP C: FULL l_k-TOKEN ROUTED MXFP4 MoE (up to k=8192 for encoder, <=144 for YOCO decoder!)
             // Router gate GEMM + TopK run in <=strip_m strips reusing strip-sized gate_logits!
             let mut g_so = 0usize;
-            while g_so < k {
-                let sub_m = (k - g_so).min(strip_m);
+            while g_so < l_k {
+                let sub_m = (l_k - g_so).min(strip_m);
                 check_cuda(
                     #[expect(
                         clippy::multiple_unsafe_ops_per_block,
@@ -1502,7 +1538,7 @@ impl Gb300ModelRunner {
                         prefill.moe_group_ws.as_ptr().cast_mut(),
                         prefill.d_cold_meta_uva.as_ptr().cast_mut(),
                         prefill.ev_routes_ready.raw(),
-                        m,
+                        l_m,
                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                         count_i32(layer.n_routed_experts),
                         d,
@@ -1598,7 +1634,7 @@ impl Gb300ModelRunner {
                                         prefill.moe_group_ws.as_ptr(),
                                         t_start,
                                         t_end,
-                                        m,
+                                        l_m,
                                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                         d,
                                         count_i32(ds41::MOE_INTERMEDIATE_SIZE),
@@ -1626,7 +1662,7 @@ impl Gb300ModelRunner {
                                         prefill.moe_group_ws.as_ptr(),
                                         t_start,
                                         t_end,
-                                        m,
+                                        l_m,
                                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                         d,
                                         count_i32(ds41::MOE_INTERMEDIATE_SIZE),
@@ -1657,7 +1693,7 @@ impl Gb300ModelRunner {
                                 prefill.moe_group_ws.as_ptr(),
                                 t_start,
                                 t_end,
-                                m,
+                                l_m,
                                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                 d,
                                 count_i32(ds41::MOE_INTERMEDIATE_SIZE),
@@ -1678,7 +1714,7 @@ impl Gb300ModelRunner {
             // as for decode. Only the last token needs the final norm.
             if is_last {
                 if is_final {
-                    let last = k - 1;
+                    let last = l_k - 1;
                     check_cuda(
                         #[expect(
                             clippy::multiple_unsafe_ops_per_block,
@@ -1689,11 +1725,11 @@ impl Gb300ModelRunner {
                             ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
                                 prefill.sub_out.as_ptr().add(last * d_u),
                                 partials.add(last * ds41::NUM_EXPERTS_PER_TOK * d_u),
-                                h_b.add(last * hc_u * d_u),
+                                h_alt_l.add(last * hc_u * d_u),
                                 prefill.post_mix.as_ptr().add(last * hc_u),
                                 prefill.comb_mix.as_ptr().add(last * hc_u * hc_u),
-                                h_a.add(last * hc_u * d_u),
-                                pm_a.add(last * hc_u),
+                                h_a_l.add(last * hc_u * d_u),
+                                pm_a_l.add(last * hc_u),
                                 self.final_norm.as_ptr(),
                                 prefill.h_norm.as_ptr().cast_mut(),
                                 1,
@@ -1714,11 +1750,11 @@ impl Gb300ModelRunner {
                         ffi::ds_hc_post_add_moe_partials_batch_bf16(
                             prefill.sub_out.as_ptr(),
                             partials,
-                            h_b,
+                            h_alt_l,
                             prefill.post_mix.as_ptr(),
                             prefill.comb_mix.as_ptr(),
-                            h_a,
-                            m,
+                            h_a_l,
+                            l_m,
                             topk,
                             d,
                             hc,
@@ -1814,21 +1850,20 @@ impl Gb300ModelRunner {
                     so += sub_m;
                 }
                 for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
-                    let mtp_slot_off = (m_lid * max_b + seq_slot_u) * win_ring_elems;
+                    let mtp_slot_off = (m_lid * max_b + seq_slot_u) * win_ring_bytes;
                     let mtp_slot_ptr =
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         unsafe { dsp.window_kv.as_ptr().cast_mut().add(mtp_slot_off) };
                     check_cuda(
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
-                            ffi::ds_prefill_window_kv_prepare_bf16(
+                            ffi::ds_prefill_window_kv_prepare_mxfp8(
                                 mtp_slot_ptr,
                                 prefill.prefill_win_kv.as_ptr().cast_mut(),
                                 count_i32(start_pos + dspark_tail_off),
                                 count_i32(ds41::SLIDING_WINDOW),
                                 count_i32(WINDOW_RING_CAP),
                                 count_i32(PREFILL_WIN_RING),
-                                count_i32(ds41::HEAD_DIM),
                                 s,
                             )
                         },
@@ -1864,7 +1899,7 @@ impl Gb300ModelRunner {
                             )]
                             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                             unsafe {
-                                ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                                ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
                                     prefill.comp_latent.as_ptr(),
                                     count_i32(ds41::HEAD_DIM),
                                     dlayer.kv_norm.as_ptr(),
@@ -1887,14 +1922,13 @@ impl Gb300ModelRunner {
                     check_cuda(
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
-                            ffi::ds_prefill_window_kv_commit_bf16(
+                            ffi::ds_prefill_window_kv_commit_mxfp8(
                                 prefill.prefill_win_kv.as_ptr(),
                                 mtp_slot_ptr,
                                 count_i32(start_pos + dspark_tail_off),
                                 count_i32(dspark_tail_m),
                                 count_i32(PREFILL_WIN_RING),
                                 count_i32(WINDOW_RING_CAP),
-                                count_i32(ds41::HEAD_DIM),
                                 s,
                             )
                         },
@@ -1904,8 +1938,8 @@ impl Gb300ModelRunner {
                         for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
                             if let Some(ms) = block_mtp_slots[bounce_slot] {
                                 let ring_blk_off =
-                                    ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
-                                let dst_off = ms * mtp_blk_elems + m_lid * blk_elems;
+                                    ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * WIN_KV_BYTES;
+                                let dst_off = ms * mtp_blk_bytes + m_lid * blk_bytes;
                                 check_cuda(
                                     #[expect(
                                         clippy::multiple_unsafe_ops_per_block,
@@ -1916,7 +1950,7 @@ impl Gb300ModelRunner {
                                         ffi::ds_cuda_memcpy_d2h(
                                             win_bounce_mtp_ptr.add(dst_off).cast(),
                                             prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
-                                            blk_elems * 2,
+                                            blk_bytes,
                                             s,
                                         )
                                     },
@@ -1931,6 +1965,21 @@ impl Gb300ModelRunner {
         // Record completion events on main_stream (all aux_stream WindowBlock D2H copies already
         // joined via ev_join_kv, and DSpark MTP D2H copies ran on main_stream).
         in_bank.done_ev.record(&self.stream)?;
+        // Once the sliding window is fully repopulated past a bounded-replay pivot, clear the guard.
+        let chunk_end = start_pos + k;
+        if let Some(p) = self.slot_enc_min_win_pos.get_mut(seq_slot_u)
+            && *p > 0
+            && chunk_end >= *p + ds41::SLIDING_WINDOW
+        {
+            *p = 0;
+        }
+        if !encoder_only_chunk
+            && let Some(p) = self.slot_dec_min_win_pos.get_mut(seq_slot_u)
+            && *p > 0
+            && chunk_end >= *p + ds41::SLIDING_WINDOW
+        {
+            *p = 0;
+        }
         if let (Some(bi), Some(pool)) = (wb_bank_idx, self.win_bounce.as_mut()) {
             let bank = &mut pool.banks[bi];
             bank.ready_ev.record(&self.stream)?;
@@ -2039,6 +2088,10 @@ impl Gb300ModelRunner {
     ///
     /// Fails when `DSpark` is not loaded or the row exceeds the runner's token bounds, and
     /// propagates the devic error of the decode launchers.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear adaptive DSpark B=1 step (plain fallback, draft, verify, and controller feedback on one stream)"
+    )]
     pub fn forward_real_dspark_decode_b1(
         &mut self,
         seq_slot: i32,
@@ -2051,16 +2104,57 @@ impl Gb300ModelRunner {
         top_p: f32,
         rng_state: &mut u64,
     ) -> DsparkDecodeReturn {
-        ensure!(pos > 0 && pos + 6 < self.scratch.max_seq_len);        self.flush_async_prefill()?;
-        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, 6);
+        ensure!(pos > 0 && pos + 6 < self.scratch.max_seq_len);
+        self.flush_async_prefill()?;
+        let stochastic = temperature > 1e-4;
+        let sampling_mode = if stochastic {
+            crate::dspark_control::DsparkSamplingMode::Stochastic
+        } else {
+            crate::dspark_control::DsparkSamplingMode::Greedy
+        };
+        let max_extra = max_emit.saturating_sub(1).min(5);
+        let chosen_k = self.dspark_controller.choose_b1_width(sampling_mode, max_extra);
+        let pad_cid = self
+            .engram_hasher
+            .as_ref()
+            .map_or(2, |h| h.pad_compressed_id());
+
+        // Adaptive plain-decode fallback (`k == 0`) when a low-acceptance stretch makes
+        // `B = 1` faster per committed token than drafting + verifying; Layer 39 still seeds
+        // DSpark KV on `aux_stream` (`overlap_dspark_seed` includes `b == 1`) so sync is kept!
+        if chosen_k == 0 {
+            let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, 1);
+            let t_plain = Instant::now();
+            let cid = self
+                .engram_hasher
+                .as_deref()
+                .map_or(pad_cid, |h| h.compress_id(tok_cur));
+            let after_hist = [init_hist[1], init_hist[2], cid];
+            let preds = self.forward_real_step(
+                &[tok_cur],
+                &[count_i32(pos)],
+                &[seq_slot],
+                &[init_hist],
+                &[temperature],
+                &[top_p],
+                rng_state,
+            )?;
+            let plain_us = total_u64(t_plain.elapsed().as_micros());
+            drop(flight);
+            self.dspark_controller.observe_plain_step(plain_us);
+            return Ok((vec![preds[0]], after_hist, 0, [0, plain_us, 0]));
+        }
+
+        let vlen = chosen_k + 1;
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, vlen);
         flight.set_subop(FlightSubop::DsparkDraft);
         let t0 = Instant::now();
-        let stochastic = temperature > 1e-4;
         let draft = if stochastic {
             self.dspark_draft_5_prob(seq_slot, count_i32(pos - 1), tok_cur, temperature, top_p, rng_state)?
         } else {
             self.dspark_draft_5(seq_slot, count_i32(pos - 1), tok_cur)?
         };
+        let raw_confs = self.dspark_last_confidences();
         flight.set_subop(FlightSubop::DsparkVerify);
         let draft_us = total_u64(t0.elapsed().as_micros());
         let t1 = Instant::now();
@@ -2074,14 +2168,10 @@ impl Gb300ModelRunner {
             count_i32(pos + 5),
         ];
         let verify_slots = [seq_slot; 6];
-        let pad_cid = self
-            .engram_hasher
-            .as_ref()
-            .map_or(2, |h| h.pad_compressed_id());
         let mut hists = [[0i64; 3]; 6];
         let mut after_hists = [[0i64; 3]; 6];
         let mut cur_h = init_hist;
-        for i in 0..6 {
+        for i in 0..vlen {
             hists[i] = cur_h;
             let cid = self
                 .engram_hasher
@@ -2090,7 +2180,7 @@ impl Gb300ModelRunner {
             cur_h = [cur_h[1], cur_h[2], cid];
             after_hists[i] = cur_h;
         }
-        let mut emitted = Vec::with_capacity(6);
+        let mut emitted = Vec::with_capacity(vlen);
         let mut n_accepted = 0usize;
         if stochastic && self.head_weight.is_some() {
             let (raw_count, raw_tokens) = self.forward_real_verify_prob_b6(
@@ -2102,7 +2192,8 @@ impl Gb300ModelRunner {
                 top_p,
                 rng_state,
             )?;
-            for (k, &tok) in raw_tokens[..raw_count].iter().enumerate() {                emitted.push(tok);
+            for (k, &tok) in raw_tokens[..raw_count].iter().enumerate() {
+                emitted.push(tok);
                 let is_eos = !ignore_eos && tok == ds41::EOS_TOKEN_ID;
                 if is_eos || emitted.len() >= max_emit {
                     break;
@@ -2112,25 +2203,27 @@ impl Gb300ModelRunner {
                 }
             }
         } else {
-            // Run B=6 verify graph (populates exact [6, vocab] F32 target logits in `self.scratch.logits`
-            // + seeds DSpark KV on aux_stream).
+            // Run graphed B = chosen_k + 1 verify (`B in {2, 3, 4, 6}` — all hit warm CUDA
+            // graphs and overlap DSpark KV seeding on aux_stream behind Layer 39 lm_head).
+            let zeros_t = [0.0f32; 6];
+            let ones_p = [1.0f32; 6];
             let target_preds = self.forward_real_step(
-                &verify_tids,
-                &verify_pos,
-                &verify_slots,
-                &hists,
-                &[0.0; 6],
-                &[1.0; 6],
+                &verify_tids[..vlen],
+                &verify_pos[..vlen],
+                &verify_slots[..vlen],
+                &hists[..vlen],
+                &zeros_t[..vlen],
+                &ones_p[..vlen],
                 rng_state,
             )?;
-            for k in 0..6 {
+            for k in 0..vlen {
                 let pred = target_preds[k];
                 emitted.push(pred);
                 let is_eos = !ignore_eos && pred == ds41::EOS_TOKEN_ID;
                 if is_eos || emitted.len() >= max_emit {
                     break;
                 }
-                if k < 5 && pred == draft[k] {
+                if k < chosen_k && pred == draft[k] {
                     n_accepted += 1;
                 } else {
                     break;
@@ -2138,22 +2231,26 @@ impl Gb300ModelRunner {
             }
         }
         let verify_us = total_u64(t1.elapsed().as_micros());
+        self.dspark_controller.observe_dspark_step(
+            chosen_k,
+            n_accepted,
+            raw_confs,
+            draft_us.saturating_add(verify_us),
+        );
         let consumed = emitted.len();
         // DSpark KV for all accepted positions already seeded on aux_stream behind Layer 39 lm_head!
         Ok((emitted, after_hists[consumed - 1], n_accepted, [draft_us, verify_us, 0]))
     }
 
-    /// Batched multi-stream exact `DSpark` speculative decode for `B in 2..=6`:
-    ///   - `B = 2`: `k = 5` drafts/seq (`12` verify tokens in `real_graphs[&12]`)
-    ///   - `B = 3`: `k = 4` drafts/seq (`15` verify tokens in `real_graphs[&15]`)
-    ///   - `B = 4`: `k = 3` drafts/seq (`16` verify tokens in `real_graphs[&16]`)
-    ///   - `B = 5`: `k = 2` drafts/seq (`15` verify tokens in `real_graphs[&15]`)
-    ///   - `B = 6`: `k = 1` draft/seq  (`12` verify tokens in `real_graphs[&12]`)
-    ///
-    /// Preserves exact greedy (`T <= 1e-4`) and exact probabilistic rejection (`T > 1e-4`) per stream!
+    /// Batched multi-stream confidence-scheduled dynamic varlen `DSpark` speculative decode for `B in 2..=8`:
+    ///   - Drafts up to 5 tokens + 5 exact acceptance probabilities (`mtp.2.confidence_head.proj.weight`) per stream.
+    ///   - Distributes total verify token budget (`B=2 -> 12`, `B=3 -> 15`, `B=4..=8 -> 16`, hitting warm
+    ///     `real_graphs[&12/15/16]` CUDA Graphs!) to the globally highest cumulative-confidence draft prefixes
+    ///     (matching `DeepInfer`'s `schedule_mtp_varlen.py`), unlocking `B=7..=8` and higher acceptance per verify token!
+    ///   - Preserves exact greedy (`T <= 1e-4`) and exact probabilistic rejection (`T > 1e-4`) per stream!
     ///
     /// # Errors
-    ///    /// Propagates the devic, allocator, or shape error of the operation described above.
+    /// Propagates the devic, allocator, or shape error of the operation described above.
     #[expect(
         clippy::too_many_lines,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
@@ -2163,28 +2260,31 @@ impl Gb300ModelRunner {
         items: &mut [DsparkBatchItem],
     ) -> DsparkBatchDecodeReturn {
         let nb = items.len();
-        ensure!((2..=6).contains(&nb), "dspark batch size {nb} must be in 2..=6");
-        let k_drafts: usize = match nb {
-            2 => 5,
-            3 => 4,
-            4 => 3,
-            5 => 2,
-            6 => 1,
-            _ => unreachable!(),
+        ensure!((2..=8).contains(&nb), "dspark batch size {nb} must be in 2..=8");
+        let total_budget: usize = match nb {
+            2 => 12,
+            3 => 15,
+            _ => 16,
         };
-        let stride = k_drafts + 1;
-        let total_toks = nb * stride;
-        ensure!(total_toks <= self.scratch.max_batch);
+        ensure!(total_budget <= self.scratch.max_batch);
         self.flush_async_prefill()?;
-        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, total_toks);
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, total_budget);
         flight.set_subop(FlightSubop::DsparkDraft);
 
         let t0 = Instant::now();
         let mut all_drafts: Vec<[u32; 5]> = Vec::with_capacity(nb);
+        let mut raw_confs: Vec<[f32; 5]> = Vec::with_capacity(nb);
+        let mut cal_confs: Vec<[f32; 5]> = Vec::with_capacity(nb);
+        let mut max_extra: Vec<usize> = Vec::with_capacity(nb);
         let vocab = ds41::VOCAB_SIZE;
+        let k_prob_draft = ds41::DSPARK_BLOCK_SIZE; // 5 (fixed stride in 8x5 draft_logits_batch)
         for (s_idx, it) in items.iter_mut().enumerate() {
-            ensure!(it.pos > 0 && it.pos + stride < self.scratch.max_seq_len);
+            let room = self.scratch.max_seq_len.saturating_sub(it.pos + 1);
+            ensure!(it.pos > 0 && room >= 1);
+            let cap = room.min(it.max_emit.saturating_sub(1)).min(5);
+            max_extra.push(cap);
             let draft = if it.temperature > 1e-4 {
+                let k_stream = self.dspark_controller.choose_batch_draft_k(cap);
                 let d = self.dspark_draft_k_prob(
                     it.seq_slot,
                     count_i32(it.pos - 1),
@@ -2192,19 +2292,26 @@ impl Gb300ModelRunner {
                     it.temperature,
                     it.top_p,
                     &mut it.rng_state,
-                    k_drafts,
+                    k_stream,
                     Some(s_idx),
                 )?;
                 let dsp = self.dspark.as_mut().context("dspark not loaded")?;
                 let b_ids = dsp.d_batch_draft_ids.as_mut_slice();
-                b_ids[s_idx * k_drafts..(s_idx + 1) * k_drafts].copy_from_slice(&d[..k_drafts]);
+                b_ids[s_idx * k_prob_draft..s_idx * k_prob_draft + k_stream]
+                    .copy_from_slice(&d[..k_stream]);
                 d
             } else {
                 self.dspark_draft_5(it.seq_slot, count_i32(it.pos - 1), it.tok_cur)?
             };
+            let rc = self.dspark_last_confidences();
+            cal_confs.push(self.dspark_controller.calibrate_confidences(rc));
+            raw_confs.push(rc);
             all_drafts.push(draft);
         }
         let draft_us = total_u64(t0.elapsed().as_micros());
+
+        let verify_lens = schedule_dspark_varlen_by_confidence(total_budget, &cal_confs, &max_extra);
+        let total_toks: usize = verify_lens.iter().sum();
 
         flight.set_subop(FlightSubop::DsparkVerify);
         let t1 = Instant::now();
@@ -2216,11 +2323,16 @@ impl Gb300ModelRunner {
         let mut verify_pos = Vec::with_capacity(total_toks);
         let mut verify_slots = Vec::with_capacity(total_toks);
         let mut hists = Vec::with_capacity(total_toks);
+        let mut row_temps = Vec::with_capacity(total_toks);
+        let mut row_top_ps = Vec::with_capacity(total_toks);
+        let mut row_offsets = Vec::with_capacity(nb);
         let mut after_hists: Vec<Vec<[i64; 3]>> = Vec::with_capacity(nb);
         for (s_idx, it) in items.iter().enumerate() {
+            let vlen = verify_lens[s_idx];
+            row_offsets.push(verify_tids.len());
             let mut cur_h = it.init_hist;
-            let mut seq_after = Vec::with_capacity(stride);
-            for j in 0..stride {
+            let mut seq_after = Vec::with_capacity(vlen);
+            for j in 0..vlen {
                 let tid = if j == 0 {
                     it.tok_cur
                 } else {
@@ -2230,6 +2342,13 @@ impl Gb300ModelRunner {
                 verify_pos.push(count_i32(it.pos + j));
                 verify_slots.push(it.seq_slot);
                 hists.push(cur_h);
+                if vlen == 1 && it.temperature > 1e-4 {
+                    row_temps.push(it.temperature);
+                    row_top_ps.push(it.top_p);
+                } else {
+                    row_temps.push(0.0);
+                    row_top_ps.push(1.0);
+                }
                 let cid = self
                     .engram_hasher
                     .as_deref()
@@ -2239,26 +2358,33 @@ impl Gb300ModelRunner {
             }
             after_hists.push(seq_after);
         }
-        let zero_temps = vec![0.0f32; total_toks];
-        let one_top_ps = vec![1.0f32; total_toks];
-        let mut dummy_rng = 0u64;
+        let mut step_rng = items.first().map_or(0u64, |it| it.rng_state);
         let target_preds = self.forward_real_step(
             &verify_tids,
             &verify_pos,
             &verify_slots,
             &hists,
-            &zero_temps,
-            &one_top_ps,
-            &mut dummy_rng,
+            &row_temps,
+            &row_top_ps,
+            &mut step_rng,
         )?;
+        if let Some(first) = items.first_mut()
+            && verify_lens[0] == 1
+            && first.temperature > 1e-4
+        {
+            first.rng_state = step_rng;
+        }
 
-        // Batch all stochastic rejection-sampling launches with ONE single CPU-GPU sync (was nb syncs!).
-        let any_stochastic = items.iter().any(|it| it.temperature > 1e-4);
-        if any_stochastic {
+        // Batch all stochastic rejection-sampling launches (for sequences with k_s >= 1) in ONE sync.
+        let any_stochastic_reject = items
+            .iter()
+            .enumerate()
+            .any(|(s_idx, it)| it.temperature > 1e-4 && verify_lens[s_idx] > 1);
+        if any_stochastic_reject {
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let p = dsp.d_reject_params.as_mut_slice();
             for (s_idx, it) in items.iter_mut().enumerate() {
-                if it.temperature > 1e-4 {
+                if it.temperature > 1e-4 && verify_lens[s_idx] > 1 {
                     let base = s_idx * 8;
                     p[base] = it.temperature;
                     p[base + 1] = it.top_p;
@@ -2270,7 +2396,8 @@ impl Gb300ModelRunner {
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             for (s_idx, it) in items.iter().enumerate() {
-                if it.temperature > 1e-4 {
+                let k_s = verify_lens[s_idx] - 1;
+                if it.temperature > 1e-4 && k_s >= 1 {
                     check_cuda(
                         #[expect(
                             clippy::multiple_unsafe_ops_per_block,
@@ -2279,14 +2406,14 @@ impl Gb300ModelRunner {
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_dspark_reject_sample_k_reuse_f32(
-                                self.scratch.logits.as_ptr().add(s_idx * stride * vocab),
-                                dsp.draft_logits_batch.as_ptr().add(s_idx * k_drafts * vocab),
-                                dsp.d_batch_draft_ids.as_ptr().add(s_idx * k_drafts),
+                                self.scratch.logits.as_ptr().add(row_offsets[s_idx] * vocab),
+                                dsp.draft_logits_batch.as_ptr().add(s_idx * k_prob_draft * vocab),
+                                dsp.d_batch_draft_ids.as_ptr().add(s_idx * k_prob_draft),
                                 dsp.d_reject_params.as_ptr().add(s_idx * 8),
                                 dsp.d_reject_tokens.as_mut_ptr().add(s_idx * 6),
                                 dsp.d_reject_count.as_mut_ptr().add(s_idx),
-                                count_i32(k_drafts),
-                                count_i32(12 + s_idx * k_drafts),
+                                count_i32(k_s),
+                                count_i32(12 + s_idx * k_prob_draft),
                                 count_i32(vocab),
                                 self.stream.raw(),
                             )
@@ -2300,12 +2427,15 @@ impl Gb300ModelRunner {
 
         let mut results = Vec::with_capacity(nb);
         for (s_idx, it) in items.iter_mut().enumerate() {
-            let mut emitted = Vec::with_capacity(stride);
+            let vlen = verify_lens[s_idx];
+            let k_s = vlen - 1;
+            let row_off = row_offsets[s_idx];
+            let mut emitted = Vec::with_capacity(vlen);
             let mut n_accepted = 0usize;
-            if it.temperature > 1e-4 {
+            if it.temperature > 1e-4 && k_s >= 1 {
                 let (raw_count, raw_tokens) = {
                     let dsp = self.dspark.as_ref().context("dspark not loaded")?;
-                    let cnt = id_usize(dsp.d_reject_count.as_slice()[s_idx]).clamp(1, stride);
+                    let cnt = id_usize(dsp.d_reject_count.as_slice()[s_idx]).clamp(1, vlen);
                     let mut toks = [0u32; 6];
                     toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[s_idx * 6..(s_idx + 1) * 6]);
                     (cnt, toks)
@@ -2322,21 +2452,24 @@ impl Gb300ModelRunner {
                     }
                 }
             } else {
-                let pred_slice = &target_preds[s_idx * stride..(s_idx + 1) * stride];
+                let pred_slice = &target_preds[row_off..row_off + vlen];
                 let draft = &all_drafts[s_idx];
-                for k in 0..stride {
-                    let pred = pred_slice[k];
+                for (k, &pred) in pred_slice.iter().enumerate() {
                     emitted.push(pred);
                     let is_eos = !it.ignore_eos && pred == ds41::EOS_TOKEN_ID;
                     if is_eos || emitted.len() >= it.max_emit {
                         break;
                     }
-                    if k < k_drafts && pred == draft[k] {
+                    if k < k_s && pred == draft[k] {
                         n_accepted += 1;
                     } else {
                         break;
                     }
                 }
+            }
+            if k_s >= 1 {
+                self.dspark_controller
+                    .observe_batch_stream(k_s, n_accepted, raw_confs[s_idx]);
             }
             let consumed = emitted.len();
             results.push((emitted, after_hists[s_idx][consumed - 1], n_accepted, [draft_us, 0, 0]));

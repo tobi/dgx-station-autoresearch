@@ -30,7 +30,7 @@ use ds_frontend::{
     DeepSeekTokenizer, DeepSeekV41OutputParser, ParsedEvent, ResponseInputItem,
     Thinking,
     ResponseMessageContent, ResponsesInput, ResponsesReasoning, ResponsesRequest,
-    format_deepseek_v41_prompt,
+    encode_deepseek_v41_prompt,
 };
 use ds_server::{
     AppState, DEFAULT_MONOIO_WORKERS, MonoioServerHandle, preflight_bind_addr, spawn_monoio_server,
@@ -153,6 +153,31 @@ enum Command {
         /// Toggle live SIGUSR1 trace capture (`requests.jsonl` + `steps.jsonl` + `summary.md`) on a running `ds serve`.
         #[arg(long, default_value_t = false)]
         trace: bool,
+        /// Fail startup immediately (exit non-zero) if any hardware, HBM, `DSpark`, or prefill degradation is detected.
+        #[arg(long, default_value_t = false)]
+        strict: bool,
+    },
+
+    /// Lifetime usage ledger: backfill from logs or print the aggregate behind `/pi-stats`.
+    Usage {
+        #[command(subcommand)]
+        action: UsageAction,
+    },
+
+    /// Inspect live server health, GB300 HBM/NUMA placement, and any active performance degradations.
+    Status {
+        /// Host of the server to inspect.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Port of the server to inspect.
+        #[arg(short = 'p', long, default_value_t = DEFAULT_PORT)]
+        port: u16,
+        /// Explicit server base URL (e.g. <http://127.0.0.1:8002>).
+        #[arg(long)]
+        url: Option<String>,
+        /// Emit machine-readable JSON instead of the formatted status report.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 
     /// Run any command with `PORT` and `OPENAI_*` envs pointing at :8002 (or a private `--local`/`--self` server).
@@ -288,6 +313,8 @@ struct TurnResult {
 fn main() -> Result<()> {
     match Cli::parse().command {
         comand @ Command::Serve { .. } => dispatch_serve(comand),
+        comand @ Command::Status { .. } => dispatch_status(comand),
+        Command::Usage { action } => dispatch_usage(action),
         comand @ Command::Exec { .. } => dispatch_exec(comand),
         comand @ Command::Pi { .. } => dispatch_pi(comand),
         comand @ Command::Query { .. } => dispatch_query(comand),
@@ -328,6 +355,7 @@ fn dispatch_serve(comand: Command) -> Result<()> {
         max_num_seqs,
         reload,
         trace,
+        strict,
     } = comand
     else {
         return Err(anyhow::anyhow!("dispatch_serve received a non-serve command"));
@@ -347,6 +375,98 @@ fn dispatch_serve(comand: Command) -> Result<()> {
             TraceIntent::Toggled
         } else {
             TraceIntent::Serve
+        },
+        if strict {
+            StrictBoot::FailOnDegraded
+        } else {
+            StrictBoot::WarnOnDegraded
+        },
+    )
+}
+
+/// `ds usage` actions.
+#[derive(Debug, Subcommand)]
+enum UsageAction {
+    /// Append historic `request completed` log lines from stdin, e.g.
+    /// `journalctl --user -u ds-serve -o cat --no-pager | ds usage import-journal`.
+    /// Idempotent; skips anything already recorded live.
+    ImportJournal {
+        /// Ledger file (default: `$DS_USAGE_LEDGER` or `~/.local/state/ds/usage.jsonl`).
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+        /// Model name stored on imported records.
+        #[arg(long, default_value = "deepseek-ai/DeepSeek-V4.1-Flash-1017")]
+        model: String,
+    },
+    /// Print the lifetime aggregate JSON (same payload as `GET /pi-stats`).
+    Show {
+        /// Ledger file (default: `$DS_USAGE_LEDGER` or `~/.local/state/ds/usage.jsonl`).
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+    },
+}
+
+fn usage_ledger_path(ledger: Option<PathBuf>) -> Result<PathBuf> {
+    ledger
+        .or_else(ds_server::usage::UsageLedger::default_path)
+        .ok_or_else(|| anyhow::anyhow!("usage ledger disabled (DS_USAGE_LEDGER=off) and no --ledger given"))
+}
+
+/// `ds usage`: journal backfill and aggregate inspection.
+fn dispatch_usage(action: UsageAction) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    match action {
+        UsageAction::ImportJournal { ledger, model } => {
+            let path = usage_ledger_path(ledger)?;
+            let report = ds_server::usage::import_journal(std::io::stdin().lock(), &path, &model)?;
+            writeln!(out, "{}", json!({"ledger": path.display().to_string(), "report": report}))?;
+        }
+        UsageAction::Show { ledger } => {
+            let path = usage_ledger_path(ledger)?;
+            let ledger = ds_server::usage::UsageLedger::open(&path)?;
+            writeln!(out, "{}", serde_json::to_string_pretty(&ledger.snapshot())?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `ds serve` should fail fast when boot-time degradations are detected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrictBoot {
+    /// Emit loud warnings on stderr/tracing and continue serving.
+    WarnOnDegraded,
+    /// Shut down and return an error before serving if any degradation is active.
+    FailOnDegraded,
+}
+
+/// Output format for `ds status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusFormat {
+    /// Human-readable colorized status banner.
+    Human,
+    /// Pretty-printed JSON report for scripts.
+    Json,
+}
+
+/// `ds status`: inspect a live server's `/health` payload and local GB300 NUMA/HBM hygiene.
+fn dispatch_status(comand: Command) -> Result<()> {
+    let Command::Status {
+        host,
+        port,
+        url,
+        json,
+    } = comand
+    else {
+        return Err(anyhow::anyhow!("dispatch_status received a non-status command"));
+    };
+    cmd_status(
+        &host,
+        port,
+        url.as_deref(),
+        if json {
+            StatusFormat::Json
+        } else {
+            StatusFormat::Human
         },
     )
 }
@@ -779,7 +899,15 @@ fn boot_local_server(
     mode: EngineMode,
     max_num_seqs: usize,
     monoio_workers: usize,
- ) -> Result<LocalServer> {
+) -> Result<LocalServer> {
+    if mode != EngineMode::Mock
+        && let Err(e) = ds_cuda::bind_cpu_allocations_to_grace_node0()
+    {
+        tracing::warn!(
+            error = %e,
+            "Failed to bind process CPU allocations to Grace NUMA Node 0; HBM3e spill protection degraded"
+        );
+    }
     let model_dir = ds_config::require_model_dir()?;
     // Pre-bind the listening port BEFORE loading 475 GiB of model weights so port conflicts
     // (e.g., Address already in use) fail in <1ms instead of after boot.
@@ -822,6 +950,7 @@ fn boot_local_server(
     startup.phase(format!(
         "Starting OpenAI API router (Monoio io_uring ×{monoio_workers}) on http://{bound_addr}"
     ));
+    let usage = ds_server::usage::attach_default(&engine);
     let arenas = ArenaPool::new(4 * 1024 * 1024, max_num_seqs.min(32), 64);
     let state = Arc::new(AppState {
         engine,
@@ -831,6 +960,7 @@ fn boot_local_server(
             "current".to_string(),
             "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
         ],
+        usage,
     });
     // Release preflight probe socket and bind Monoio `SO_REUSEPORT` `io_uring` listeners.
     drop(preflight_listener);
@@ -1074,6 +1204,7 @@ fn cmd_serve(
     max_num_seqs: usize,
     reload: ReloadIntent,
     trace: TraceIntent,
+    strict: StrictBoot,
 ) -> Result<()> {
     let mode: EngineMode = engine_arg.into();
     let connect_host = if host == "0.0.0.0" || host == "::" {
@@ -1100,6 +1231,44 @@ fn cmd_serve(
         max_num_seqs,
         DEFAULT_MONOIO_WORKERS,
     )?;
+    let degradations = server.metrics.evaluate_degradations();
+    if !degradations.is_empty() {
+        for d in &degradations {
+            tracing::warn!(
+                code = d.code,
+                severity = d.severity.as_str(),
+                impact = %d.impact,
+                fix = %d.fix,
+                "DEGRADED_STARTUP: {}",
+                d.summary
+            );
+        }
+        let mut rows: Vec<(String, String)> = Vec::with_capacity(degradations.len() * 2 + 1);
+        for d in &degradations {
+            let tag = d.severity.as_str().to_uppercase();
+            rows.push((format!("[{tag}] {}", d.code), d.summary.clone()));
+            rows.push(("  impact / fix".into(), format!("{} | Fix: {}", d.impact, d.fix)));
+        }
+        rows.push(("Inspect".into(), format!("ds status -p {}", server.bound.port())));
+        print_inline_banner(
+            &format!(
+                "DEGRADED STARTUP CONFIGURATION ({} issue{})",
+                degradations.len(),
+                if degradations.len() == 1 { "" } else { "s" }
+            ),
+            &rows,
+            Color::LightRed,
+        );
+        if strict == StrictBoot::FailOnDegraded {
+            server.server.shutdown_and_join();
+            let codes: Vec<&str> = degradations.iter().map(|d| d.code).collect();
+            bail!(
+                "refusing to serve under --strict due to {} active degradation(s): {}",
+                degradations.len(),
+                codes.join(", ")
+            );
+        }
+    }
     let pid_guard = PidFileGuard::write(host, server.bound.port());
     print_serve_banner(&server, mode, max_num_seqs);
     tracing::info!(
@@ -1258,6 +1427,14 @@ fn print_serve_banner(server: &LocalServer, mode: EngineMode, max_num_seqs: usiz
                 format!("http://{0}/v1/chat/completions", server.bound),
             ),
             ("Metrics".into(), format!("http://{0}/metrics", server.bound)),
+            (
+                "Status".into(),
+                if server.bound.port() == DEFAULT_PORT {
+                    "ds status".into()
+                } else {
+                    format!("ds status -p {}", server.bound.port())
+                },
+            ),
             ("Reload".into(), reload_hint),
             (
                 "Models".into(),
@@ -1277,6 +1454,306 @@ fn print_serve_banner(server: &LocalServer, mode: EngineMode, max_num_seqs: usiz
         ],
         Color::LightGreen,
     );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single linear status probe + formatted banner + exit-code dispatch for `ds status`"
+)]
+fn cmd_status(
+    host: &str,
+    port: u16,
+    url_override: Option<&str>,
+    format: StatusFormat,
+) -> Result<()> {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let connect_host = if host == "0.0.0.0" || host == "::" {
+        "127.0.0.1"
+    } else {
+        host
+    };
+    let base = url_override.map_or_else(
+        || format!("http://{connect_host}:{port}"),
+        |u| u.trim_end_matches('/').to_string(),
+    );
+    let health_url = format!("{base}/health");
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(2))
+        .timeout_read(Duration::from_secs(5))
+        .build();
+    let health_res: Result<serde_json::Value, String> = match agent.get(&health_url).call() {
+        Ok(resp) => resp
+            .into_json::<serde_json::Value>()
+            .map_err(|e| format!("invalid /health JSON: {e}")),
+        Err(e) => Err(e.to_string()),
+    };
+
+    let local_n0 = ds_cuda::read_numa_node_meminfo(0);
+    let local_n1 = ds_cuda::read_numa_node_meminfo(1);
+    let local_numa_degradations =
+        ds_engine::evaluate_degradations_with_numa(None, local_n0, local_n1, 0);
+
+    if format == StatusFormat::Json {
+        let mut out = serde_json::Map::new();
+        out.insert("endpoint".into(), serde_json::json!(health_url));
+        match &health_res {
+            Ok(v) => {
+                out.insert("reachable".into(), serde_json::json!(true));
+                out.insert("health".into(), v.clone());
+            }
+            Err(err) => {
+                out.insert("reachable".into(), serde_json::json!(false));
+                out.insert("error".into(), serde_json::json!(err));
+                let local_deg: Vec<serde_json::Value> = local_numa_degradations
+                    .iter()
+                    .map(|d| {
+                        serde_json::json!({
+                            "code": d.code,
+                            "severity": d.severity.as_str(),
+                            "summary": d.summary,
+                            "impact": d.impact,
+                            "fix": d.fix,
+                        })
+                    })
+                    .collect();
+                out.insert("local_degradations".into(), serde_json::json!(local_deg));
+            }
+        }
+        let mut stdout = io::stdout();
+        let _ = writeln!(
+            stdout,
+            "{}",
+            serde_json::to_string_pretty(&serde_json::Value::Object(out))?
+        );
+        match &health_res {
+            Ok(v) if v.get("degraded").and_then(serde_json::Value::as_bool).unwrap_or(false) => {
+                std::process::exit(2);
+            }
+            Ok(_) => return Ok(()),
+            Err(_) => std::process::exit(1),
+        }
+    }
+
+    let mut rows: Vec<(String, String)> = Vec::new();
+    match health_res {
+        Err(err) => {
+            rows.push(("Endpoint".into(), format!("{health_url} (UNREACHABLE)")));
+            rows.push(("Error".into(), err));
+            if let Some(n1) = local_n1 {
+                rows.push((
+                    "GB300 HBM3e".into(),
+                    format!(
+                        "{:.2} / {:.1} GiB free · CPU spill {:.2} GiB (file={:.2}, shmem={:.2}, anon={:.2})",
+                        nums::wide_f64(n1.mem_free_bytes) / GIB,
+                        nums::wide_f64(n1.mem_total_bytes) / GIB,
+                        nums::wide_f64(n1.cpu_spill_bytes()) / GIB,
+                        nums::wide_f64(n1.file_pages_bytes) / GIB,
+                        nums::wide_f64(n1.shmem_bytes) / GIB,
+                        nums::wide_f64(n1.anon_pages_bytes) / GIB,
+                    ),
+                ));
+            }
+            if let Some(n0) = local_n0 {
+                rows.push((
+                    "Grace Node 0".into(),
+                    format!(
+                        "{:.1} / {:.1} GiB free · file cache {:.1} GiB",
+                        nums::wide_f64(n0.mem_free_bytes) / GIB,
+                        nums::wide_f64(n0.mem_total_bytes) / GIB,
+                        nums::wide_f64(n0.file_pages_bytes) / GIB,
+                    ),
+                ));
+            }
+            for d in &local_numa_degradations {
+                rows.push((format!("[{}] {}", d.severity.as_str().to_uppercase(), d.code), d.summary.clone()));
+                rows.push(("  fix".into(), d.fix.clone()));
+            }
+            print_inline_banner("DeepSeek Server Status · UNREACHABLE", &rows, Color::LightRed);
+            std::process::exit(1);
+        }
+        Ok(v) => {
+            let engine_mode = v
+                .get("engine_mode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let model = v
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let max_seqs = v
+                .get("max_num_seqs")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let running = v
+                .pointer("/flight/running")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let waiting = v
+                .pointer("/flight/waiting")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let phase = v
+                .pointer("/flight/phase")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let step_seq = v
+                .pointer("/flight/step_seq")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+
+            rows.push(("Endpoint".into(), base));
+            rows.push(("Engine".into(), format!("{engine_mode} · {model}")));
+            rows.push((
+                "Traffic".into(),
+                format!("running={running}/{max_seqs} · waiting={waiting} · phase={phase} · step={step_seq}"),
+            ));
+
+            if let Some(boot) = v.get("boot").filter(|b| b.is_object()) {
+                let hbm_exp = boot.get("hbm_experts").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let hbm_tgt = boot.get("hbm_experts_target").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let uva_exp = boot.get("uva_experts").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let ds_en = boot.get("dspark_enabled").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                let ds_hbm = boot.get("dspark_hbm_experts").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let ds_tot = boot.get("dspark_total_experts").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let ds_conf = boot
+                    .get("dspark_confidence_head")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let prefill_m = boot.get("prefill_max_m").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let prefill_tgt = boot
+                    .get("prefill_max_m_target")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(8192);
+                let vision = boot.get("vision_enabled").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                let grammar = boot
+                    .get("grammar_compiler_enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+
+                rows.push((
+                    "Experts".into(),
+                    format!("HBM {hbm_exp}/{hbm_tgt} · Grace UVA {uva_exp}"),
+                ));
+                rows.push((
+                    "DSpark-5".into(),
+                    if ds_en {
+                        format!(
+                            "enabled · HBM experts {ds_hbm}/{ds_tot} · confidence_head={}",
+                            if ds_conf { "loaded" } else { "MISSING" }
+                        )
+                    } else {
+                        "DISABLED".into()
+                    },
+                ));
+                rows.push((
+                    "Prefill".into(),
+                    format!(
+                        "max_m={prefill_m} (optimal {prefill_tgt}) · vision={} · async_grammar={}",
+                        if vision { "ok" } else { "off" },
+                        if grammar { "ok" } else { "off" }
+                    ),
+                ));
+            }
+
+            if let Some(n1) = v.pointer("/numa/node1").filter(|n| n.is_object()) {
+                let free = n1.get("mem_free_gib").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                let tot = n1.get("mem_total_gib").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                let spill = n1.get("cpu_spill_gib").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                let file = n1.get("file_pages_gib").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                let shmem = n1.get("shmem_gib").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                let anon = n1.get("anon_pages_gib").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                rows.push((
+                    "GB300 HBM3e".into(),
+                    format!(
+                        "{free:.2} / {tot:.1} GiB free · CPU spill {spill:.2} GiB (file={file:.2}, shmem={shmem:.2}, anon={anon:.2})"
+                    ),
+                ));
+            } else if let Some(n1) = local_n1 {
+                rows.push((
+                    "GB300 HBM3e".into(),
+                    format!(
+                        "{:.2} / {:.1} GiB free · CPU spill {:.2} GiB",
+                        nums::wide_f64(n1.mem_free_bytes) / GIB,
+                        nums::wide_f64(n1.mem_total_bytes) / GIB,
+                        nums::wide_f64(n1.cpu_spill_bytes()) / GIB,
+                    ),
+                ));
+            }
+
+            if let Some(n0) = v.pointer("/numa/node0").filter(|n| n.is_object()) {
+                let free = n0.get("mem_free_gib").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                let tot = n0.get("mem_total_gib").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                let file = n0.get("file_pages_gib").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                rows.push((
+                    "Grace Node 0".into(),
+                    format!("{free:.1} / {tot:.1} GiB free · file cache {file:.1} GiB"),
+                ));
+            }
+
+            let server_degs = v
+                .get("degradations")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if server_degs.is_empty() && v.get("degradations").is_some() {
+                rows.push((
+                    "Health".into(),
+                    "OPTIMAL — zero degradations detected".into(),
+                ));
+                print_inline_banner("DeepSeek Server Status · OPTIMAL", &rows, Color::LightGreen);
+                Ok(())
+            } else if !server_degs.is_empty() {
+                for d in &server_degs {
+                    let sev = d
+                        .get("severity")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("warn")
+                        .to_uppercase();
+                    let code = d.get("code").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+                    let summary = d.get("summary").and_then(serde_json::Value::as_str).unwrap_or("");
+                    let impact = d.get("impact").and_then(serde_json::Value::as_str).unwrap_or("");
+                    let fix = d.get("fix").and_then(serde_json::Value::as_str).unwrap_or("");
+                    rows.push((format!("[{sev}] {code}"), summary.to_string()));
+                    if !impact.is_empty() || !fix.is_empty() {
+                        rows.push(("  impact / fix".into(), format!("{impact} | Fix: {fix}")));
+                    }
+                }
+                print_inline_banner(
+                    &format!(
+                        "DeepSeek Server Status · DEGRADED ({} issue{})",
+                        server_degs.len(),
+                        if server_degs.len() == 1 { "" } else { "s" }
+                    ),
+                    &rows,
+                    Color::LightRed,
+                );
+                std::process::exit(2);
+            } else {
+                // Older server binary without structured `degradations` field: fall back to local NUMA checks.
+                rows.push((
+                    "Notice".into(),
+                    "Server /health lacks boot diagnostics (restart onto newer `ds` binary)".into(),
+                ));
+                for d in &local_numa_degradations {
+                    rows.push((
+                        format!("[{}] {}", d.severity.as_str().to_uppercase(), d.code),
+                        d.summary.clone(),
+                    ));
+                    rows.push(("  fix".into(), d.fix.clone()));
+                }
+                let color = if local_numa_degradations.is_empty() {
+                    Color::Yellow
+                } else {
+                    Color::LightRed
+                };
+                print_inline_banner("DeepSeek Server Status · LEGACY HEALTH", &rows, color);
+                if !local_numa_degradations.is_empty() {
+                    std::process::exit(2);
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Pump the engine's stats stream into the live panel until shutdown or engine disconnect.
@@ -2053,6 +2530,7 @@ fn local_responses_request(history: &[ChatTurn], opts: &TurnOptions<'_>) -> Resp
         text: None,
         response_format: None,
         guided_json: None,
+        cache_salt: None,
     }
 }
 
@@ -2065,8 +2543,7 @@ fn run_turn_local(
 ) -> Result<TurnResult> {
     arena.reset();
     let req = local_responses_request(history, opts);
-    let (prompt_str, thinking_enabled) = format_deepseek_v41_prompt(&req, arena);
-    let prompt_tokens = tokenizer.encode(prompt_str.as_str())?;
+    let (prompt_tokens, thinking_enabled) = encode_deepseek_v41_prompt(&req, tokenizer, arena)?;
     let prompt_len = prompt_tokens.len();
     let max_tokens = opts
         .max_tokens
@@ -2084,6 +2561,7 @@ fn run_turn_local(
         thinking_enabled,
         images: Vec::new(),
         structured_output: None,
+        cache_salt: None,
     };
 
     let rx = engine.submit(gen_req)?;
@@ -2156,7 +2634,10 @@ fn apply_parded_events(
                 printer.push_text(&d);
                 acc.answer.push_str(&d);
             }
-            ParsedEvent::ToolCall { .. } => {}
+            ParsedEvent::ToolCall { .. }
+            | ParsedEvent::ToolCallStart { .. }
+            | ParsedEvent::ToolCallArgsDelta(_)
+            | ParsedEvent::ToolCallDone => {}
         }
     }
 }

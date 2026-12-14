@@ -193,7 +193,7 @@ impl Gb300ModelRunner {
 
         // 2. ONE contention-free stacked wq_a_kv [1792, 5120] GEMM (B=1: 160t FP8 ~4.8us; B>=2: pre-quantized cuBLASLt!),
         //    then FORK aux_stream for fused 1.4us kv_norm+rope+write (ev_join_kv) + hc_attn_mixes behind MLA+wo_a+wo_b!
-        let win_layer_off = lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
+        let win_layer_off = lid * self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
         let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
         let rope_ptr = if real_kv && layer.compress_ratio == 0 {
             self.rope_cos_sin_sw.as_ptr()
@@ -242,7 +242,7 @@ impl Gb300ModelRunner {
                 )]
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
-                    ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                    ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
                         self.scratch.qr.as_ptr().add(ds41::Q_LORA_RANK),
                         qr_kv_stride,
                         layer.kv_norm.as_ptr(),
@@ -344,7 +344,7 @@ impl Gb300ModelRunner {
                     check_cuda(
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
-                            ffi::ds_indexer_append_k_and_rope_latent_bf16(
+                            ffi::ds_indexer_append_k_and_rope_latent_fp4(
                                 self.scratch.idx_k_raw_f32.as_ptr(),
                                 kn.as_ptr(),
                                 self.scratch.comp_latent.as_ptr(),
@@ -390,7 +390,7 @@ impl Gb300ModelRunner {
                 )]
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
-                    ffi::ds_kv_norm_rope_write_strided_bf16(
+                    ffi::ds_kv_norm_rope_write_strided_mxfp8(
                         self.scratch.qr.as_ptr().add(ds41::Q_LORA_RANK),
                         qr_kv_stride,
                         layer.kv_norm.as_ptr(),
@@ -524,7 +524,7 @@ impl Gb300ModelRunner {
             check_cuda(
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
-                    ffi::ds_indexer_score_topk_candidates_ring_bf16(
+                    ffi::ds_indexer_score_topk_candidates_ring_fp4(
                         self.scratch.idx_q_bf16.as_ptr(),
                         self.scratch.idx_w_f32.as_ptr(),
                         self.scratch.index_k[idx.kv_src_idx].as_ptr(),
@@ -633,7 +633,7 @@ impl Gb300ModelRunner {
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     if b == 1 {
-                        ffi::ds_sparse_mla_attn_rope_dual_bf16(
+                        ffi::ds_sparse_mla_attn_rope_dual_qkv_bf16(
                             self.scratch.q.as_ptr(),
                             self.scratch.window_kv.as_ptr().add(win_layer_off),
                             comp_ptr,
@@ -654,7 +654,7 @@ impl Gb300ModelRunner {
                             s,
                         )
                     } else {
-                        ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
+                        ffi::ds_sparse_mla_attn_rope_dual_qkv_mxfp8(
                             self.scratch.q.as_ptr(),
                             self.scratch.window_kv.as_ptr().add(win_layer_off),
                             comp_ptr,
@@ -686,7 +686,7 @@ impl Gb300ModelRunner {
                 )]
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
-                    ffi::ds_sparse_mla_attn_rope_mxfp8(
+                    ffi::ds_sparse_mla_attn_rope_qkv_mxfp8(
                         self.scratch.q.as_ptr(),
                         self.scratch.window_kv.as_ptr().add(win_layer_off),
                         layer.attn_sink.as_ptr(),
@@ -1365,7 +1365,7 @@ impl Gb300ModelRunner {
                     "dspark_main_norm_aux",
                 )?;
                 for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
-                    let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
+                    let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
                     check_cuda(
                         #[expect(
                             clippy::multiple_unsafe_ops_per_block,
@@ -1405,7 +1405,7 @@ impl Gb300ModelRunner {
                         )]
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
-                            ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                            ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
                                 dsp.main_kv_raw.as_ptr(),
                                 count_i32(ds41::HEAD_DIM),
                                 dlayer.kv_norm.as_ptr(),
@@ -1671,7 +1671,7 @@ impl Gb300ModelRunner {
             )?;
         }
 
-        let win_layer_off = lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
+        let win_layer_off = lid * self.scratch.max_batch * WINDOW_RING_CAP * super::WIN_KV_BYTES;
         let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
         let rope_ptr = if layer.compress_ratio == 0 {
             self.rope_cos_sin_sw.as_ptr()
@@ -1717,7 +1717,7 @@ impl Gb300ModelRunner {
             )]
             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
-                ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
                     self.scratch.qr.as_ptr().add(ds41::Q_LORA_RANK),
                     qr_kv_stride,
                     layer.kv_norm.as_ptr(),

@@ -7,8 +7,8 @@
   <title>Pi · local intelligence</title>
   <style>
     html { background: #101210; color: #e6ebe2; font-family: ui-sans-serif, system-ui, sans-serif; }
-    body { margin: 0; min-height: 100svh; display: grid; place-items: center; }
-    pi-bootstrap { display: block; width: min(680px, calc(100% - 40px)); }
+    body { margin: 0; min-height: 100svh; display: grid; justify-items: center; padding: 64px 0 80px; box-sizing: border-box; }
+    pi-bootstrap { display: block; width: min(760px, calc(100% - 40px)); }
     noscript { padding: 24px; }
   </style>
 </head>
@@ -16,80 +16,309 @@
   <pi-bootstrap></pi-bootstrap>
   <noscript>Enable JavaScript to see model status. Install with: curl -fsSL &lt;this origin&gt;/pi.sh | bash</noscript>
   <script type="module">
-    import { LitElement, html, css } from 'https://esm.sh/lit@3.3.1';
+    import { LitElement, html, css, svg } from 'https://esm.sh/lit@3.3.1';
+
+    // Nothing versioned is hardcoded: Pi's version comes from npm and rival models/prices from
+    // models.dev at page load. Rivals are chosen by family, newest release wins.
+    const PI_PACKAGE = '@earendil-works/pi-coding-agent';
+    const RIVALS = [
+      { provider: 'openai', family: 'gpt-astra' },
+      { provider: 'anthropic', family: 'claude-fable' },
+      { provider: 'anthropic', family: 'claude-opus' },
+      { provider: 'google', family: 'gemini' },
+    ];
+    const VARIANT = /(healthcare|latest|preview|exp|vision|customtools|image|tts|audio|live|embedding)/i;
+    const RESPONSES_SPEC = 'https://platform.openai.com/docs/api-reference/responses';
+
+    const n = v => Number(v || 0);
+    const compact = v => Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n(v));
+    const full = v => Intl.NumberFormat('en').format(Math.round(n(v)));
+    const pct = v => `${(n(v) * 100).toFixed(1)}%`;
+    const usd = v => Intl.NumberFormat('en', { style: 'currency', currency: 'USD', maximumFractionDigits: n(v) < 100 ? 2 : 0 }).format(n(v));
+    const price = v => v == null ? '—' : `$${Number(v).toFixed(v < 0.1 ? 3 : 2)}`;
+    const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const fetchJson = async (url, ms = 8000) => {
+      const r = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(ms) });
+      if (!r.ok) throw new Error(`${url}: ${r.status}`);
+      return r.json();
+    };
+
+    function newest(models) {
+      return models
+        .filter(([id, m]) => !VARIANT.test(id) && n(m.cost?.output) > 0)
+        .sort(([, a], [, b]) => String(b.release_date).localeCompare(String(a.release_date)) || n(b.cost.output) - n(a.cost.output))[0];
+    }
+
+    // Retail price of the logged usage: per 1k-token prompt bucket, apply the highest context tier
+    // the bucket's lower bound exceeds; cached prompt tokens at cache-read, the rest at input.
+    // Cache writes are not charged, so this is a lower bound.
+    function retailCost(cost, stats) {
+      const width = n(stats.prompt_bucket_tokens) || 1000;
+      const tiers = (cost.tiers || []).filter(t => t.tier?.type === 'context').sort((a, b) => a.tier.size - b.tier.size);
+      let total = 0;
+      for (const [k, , prompt, cached, output] of stats.prompt_buckets || []) {
+        const rate = tiers.filter(t => k * width > t.tier.size).at(-1) || cost;
+        const input = n(rate.input ?? cost.input), read = n(rate.cache_read ?? cost.cache_read ?? input), out = n(rate.output ?? cost.output);
+        total += ((prompt - cached) * input + cached * read + output * out) / 1e6;
+      }
+      return total;
+    }
+
+    class CopyBox extends LitElement {
+      static properties = { text: {}, display: {}, label: {}, copied: { state: true } };
+      static styles = css`
+        :host { display: block; }
+        .box { display: flex; align-items: flex-start; gap: 16px; border: 1px solid #30362b; border-radius: 12px; padding: 16px; background: #0a0d09; }
+        pre, code { flex: 1; margin: 0; font: 12.5px/1.7 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; color: #d7decf; }
+        pre { max-height: 240px; overflow: auto; }
+        .prompt { color: #71945b; user-select: none; }
+        button { background: #b4d795; color: #182110; border: 0; border-radius: 7px; padding: 10px 14px; cursor: pointer; font: 600 12px ui-sans-serif, system-ui; white-space: nowrap; }
+        button:hover { background: #c8e6b0; }
+        button:focus-visible { outline: 2px solid #e5ffb5; outline-offset: 4px; }
+        @media (max-width: 520px) { .box { flex-direction: column; } button { align-self: flex-end; } }
+      `;
+      async copy() {
+        try { await navigator.clipboard.writeText(this.text); this.copied = 'Copied!'; }
+        catch {
+          const t = document.createElement('textarea');
+          t.value = this.text; t.style.position = 'fixed'; t.style.opacity = '0';
+          document.body.append(t); t.select();
+          this.copied = document.execCommand('copy') ? 'Copied!' : 'Select & copy'; t.remove();
+        }
+        setTimeout(() => { this.copied = ''; }, 2500);
+      }
+      render() {
+        const body = this.display === 'command'
+          ? html`<code><span class="prompt">$ </span>${this.text}</code>`
+          : html`<pre>${this.text}</pre>`;
+        return html`<div class="box">${body}<button @click=${this.copy} aria-label=${this.label || 'Copy'}>${this.copied || 'Copy'}</button></div>`;
+      }
+    }
+    customElements.define('copy-box', CopyBox);
 
     class PiBootstrap extends LitElement {
-      static properties = { status: { state: true }, error: { state: true }, copied: { state: true } };
+      static properties = {
+        status: { state: true }, error: { state: true }, piVersion: { state: true },
+        stats: { state: true }, statsError: { state: true }, catalog: { state: true }, catalogError: { state: true },
+      };
       static styles = css`
         :host { display: block; }
         * { box-sizing: border-box; }
         .eyebrow { color: #a5c78b; font: 12px ui-monospace, monospace; letter-spacing: .13em; text-transform: uppercase; }
         h1 { margin: 18px 0 12px; font-size: clamp(36px, 7vw, 56px); letter-spacing: -.055em; line-height: 1.05; font-weight: 550; }
+        h2 { margin: 64px 0 6px; font-size: 22px; letter-spacing: -.03em; font-weight: 550; }
+        .sub { color: #8e9984; font-size: 13px; line-height: 1.6; margin: 0 0 18px; }
         .intro { color: #929a8c; line-height: 1.6; margin: 0 0 38px; }
-        .model { border: 1px solid #30362b; border-radius: 14px; padding: 22px; background: #171b15; }
+        .card { border: 1px solid #30362b; border-radius: 14px; padding: 22px; background: #171b15; }
         .label { color: #939e89; font-size: 11px; text-transform: uppercase; letter-spacing: .12em; }
         .name { font-size: 17px; margin: 10px 0; overflow-wrap: anywhere; }
         .details { color: #8e9984; font: 12px/1.6 ui-monospace, monospace; }
         .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #8cba6c; margin-right: 8px; }
         .warning { color: #d2b982; }
         .install { margin: 28px 0 16px; }
-        .terminal { display: flex; align-items: center; gap: 16px; border: 1px solid #30362b; border-radius: 12px; padding: 16px; background: #0a0d09; margin-top: 12px; }
-        code { flex: 1; font: 13px/1.7 ui-monospace, monospace; overflow-wrap: anywhere; min-width: 0; }
-        .prompt { color: #71945b; user-select: none; }
-        button { background: #b4d795; color: #182110; border: 0; border-radius: 7px; padding: 10px 14px; cursor: pointer; font: 600 12px ui-sans-serif, system-ui; }
-        button:hover { background: #c8e6b0; }
-        button:focus-visible, a:focus-visible { outline: 2px solid #e5ffb5; outline-offset: 4px; }
+        .install .label { margin-bottom: 12px; }
         .footer { color: #737e69; font-size: 12px; line-height: 1.9; }
         a { color: #a8b99a; text-decoration-color: #49563d; }
-        @media (max-width: 480px) { .terminal { align-items: stretch; flex-direction: column; } button { align-self: flex-end; } }
+        a:focus-visible { outline: 2px solid #e5ffb5; outline-offset: 4px; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+        .metric { border: 1px solid #262c22; border-radius: 12px; padding: 16px; background: #141812; }
+        .metric .v { font-size: 28px; letter-spacing: -.04em; margin: 8px 0 4px; font-weight: 560; font-variant-numeric: tabular-nums; }
+        .metric .d { color: #7f8a76; font-size: 12px; line-height: 1.5; }
+        .metric.hero .v { color: #c8e6b0; font-size: 34px; }
+        .chart { margin-top: 12px; }
+        .chart svg { width: 100%; height: 72px; display: block; }
+        .axis { display: flex; justify-content: space-between; color: #6d7864; font: 11px ui-monospace, monospace; margin-top: 6px; }
+        .row-label { color: #939e89; font-size: 11px; text-transform: uppercase; letter-spacing: .12em; margin: 18px 0 6px; }
+        .levels { display: flex; gap: 4px; align-items: flex-end; height: 56px; margin-top: 10px; }
+        .levels div { flex: 1; background: #4f6b3e; border-radius: 3px 3px 0 0; min-height: 2px; position: relative; }
+        .levels-axis { display: flex; gap: 4px; color: #6d7864; font: 11px ui-monospace, monospace; }
+        .levels-axis span { flex: 1; text-align: center; }
+        .savings { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+        .savings li { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; align-items: baseline; border: 1px solid #262c22; border-radius: 12px; padding: 14px 16px; background: #141812; }
+        .savings .model { font-size: 15px; }
+        .savings .cost { font-size: 22px; letter-spacing: -.03em; font-variant-numeric: tabular-nums; color: #c8e6b0; text-align: right; }
+        .savings .rates { color: #7f8a76; font: 11.5px ui-monospace, monospace; }
+        .savings .sv { color: #7f8a76; font-size: 12px; text-align: right; }
+        .savings li.baseline .cost { color: #a9b3a0; }
+        .total { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; margin: 4px 0 16px; }
+        .total .big { font-size: clamp(34px, 6vw, 48px); letter-spacing: -.05em; color: #c8e6b0; font-weight: 560; }
+        .note { color: #6d7864; font-size: 11.5px; line-height: 1.7; margin-top: 14px; }
       `;
-      get command() { return `curl -fsSL ${location.origin}/pi.sh | bash`; }
       connectedCallback() {
         super.connectedCallback();
-        this.refresh();
-        this.timer = setInterval(() => this.refresh(), 15000);
+        this.refresh(); this.refreshStats(); this.loadPiVersion(); this.loadCatalog();
+        this.timers = [setInterval(() => this.refresh(), 15000), setInterval(() => this.refreshStats(), 60000)];
       }
-      disconnectedCallback() { clearInterval(this.timer); super.disconnectedCallback(); }
+      disconnectedCallback() { this.timers.forEach(clearInterval); super.disconnectedCallback(); }
+      async loadPiVersion() {
+        try { this.piVersion = (await fetchJson(`https://registry.npmjs.org/${PI_PACKAGE}/latest`, 5000)).version; } catch { /* shows "latest" */ }
+      }
+      async loadCatalog() {
+        try { this.catalog = await fetchJson('https://models.dev/api.json', 15000); } catch { this.catalogError = 'models.dev is unreachable; retail comparison unavailable.'; }
+      }
       async refresh() {
-        try {
-          const response = await fetch('/pi-status', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
-          if (!response.ok) throw new Error('Server unavailable');
-          this.status = await response.json(); this.error = '';
-        } catch { this.error = 'Cannot reach the server. Model status is unavailable.'; }
+        try { this.status = await fetchJson('/pi-status', 5000); this.error = ''; }
+        catch { this.error = 'Cannot reach the server. Model status is unavailable.'; }
       }
-      async copy() {
-        try {
-          await navigator.clipboard.writeText(this.command);
-          this.copied = 'Copied!';
-        } catch {
-          const input = document.createElement('textarea');
-          input.value = this.command; input.style.position = 'fixed'; input.style.opacity = '0';
-          document.body.append(input); input.select();
-          this.copied = document.execCommand('copy') ? 'Copied!' : 'Select & copy'; input.remove();
-        }
-        setTimeout(() => { this.copied = ''; }, 2500);
+      async refreshStats() {
+        try { this.stats = await fetchJson('/pi-stats', 10000); this.statsError = ''; }
+        catch { this.statsError = 'Usage statistics are unavailable on this server.'; }
       }
-      render() {
+      get origin() { return location.origin; }
+      get harnessPrompt() {
+        const s = this.status, model = s?.model || 'current', ctx = s?.supported_context || s?.native_context;
+        return `Add a model provider for a self-hosted LLM server and make it the default model.
+
+Protocol: OpenAI Responses API (${RESPONSES_SPEC})
+  POST ${this.origin}/v1/responses   (streaming SSE supported)
+  OpenAI Chat Completions also works: POST ${this.origin}/v1/chat/completions
+Base URL: ${this.origin}/v1
+API key: any non-empty string, e.g. "ds-local" (this server does not check it)
+Model ID: ${model}   (alias: "current")
+Context window: ${ctx ? full(ctx) : 'see /v1/models'} tokens shared by prompt and output; max output = remaining context
+Capabilities: tool/function calling, reasoning (effort: none, low, medium, high, xhigh, max), text input only
+Sampling: temperature 1.0, top_p 1.0
+Prompt caching: automatic prefix cache — keep the conversation prefix stable; usage is free
+Model catalog: ${this.origin}/v1/models
+
+After configuring, verify with a short test request and report the model's reply.`;
+      }
+
+      renderModel() {
         const s = this.status;
+        return html`
+          <section class="card" aria-live="polite">
+            <div class="label"><span class="dot"></span>${this.error ? 'Unavailable' : s?.is_real_model ? 'Current model' : s ? 'Test engine · no real model loaded' : 'Connecting'}</div>
+            <div class="name">${this.error || s?.model || 'Checking server…'}</div>
+            ${s && !this.error ? html`<div class="details">${s.engine_mode} · ${s.models.length} model IDs · Pi ${this.piVersion || 'latest'}</div>
+              <div class="details warning">${s.supported_context ? `${s.supported_context.toLocaleString()} token safety limit · ${s.context_note}` : s.context_note}</div>` : ''}
+          </section>`;
+      }
+
+      renderStats() {
+        const st = this.stats;
+        if (this.statsError) return html`<p class="sub">${this.statsError}</p>`;
+        if (!st) return html`<p class="sub">Loading usage…</p>`;
+        if (!st.enabled) return html`<p class="sub">Usage recording is off on this server.</p>`;
+        const t = st.totals, sp = st.speed, spec = st.spec, c = st.concurrency;
+        const busy = Object.values(c.busy_seconds_by_level).reduce((a, b) => a + b, 0);
+        const multi = Object.entries(c.busy_seconds_by_level).filter(([l]) => +l >= 2).reduce((a, [, v]) => a + v, 0);
+        const since = st.ledger.first_ts ? new Date(st.ledger.first_ts).toLocaleDateString(undefined, { dateStyle: 'medium' }) : '—';
+        return html`
+          <p class="sub">Every completed request since ${since}, from the persistent usage ledger. Real logged counts, not estimates.</p>
+          <div class="grid">
+            <div class="metric hero"><div class="label">Tokens generated</div><div class="v" title=${full(t.output_tokens)}>${compact(t.output_tokens)}</div><div class="d">incl. reasoning · ${full(t.requests)} requests</div></div>
+            <div class="metric hero"><div class="label">Prompt tokens</div><div class="v" title=${full(t.prompt_tokens)}>${compact(t.prompt_tokens)}</div><div class="d">${pct(t.cache_hit_rate)} served from prefix cache</div></div>
+            <div class="metric hero"><div class="label">Peak throughput</div><div class="v">${full(sp.peak_aggregate_tps)}<small> tok/s</small></div><div class="d">all streams, best ${sp.peak_aggregate_window_s} s window</div></div>
+            <div class="metric"><div class="label">Fastest stream</div><div class="v">${full(sp.max_request_tps)}<small> tok/s</small></div><div class="d">single request ≥ ${sp.max_request_tps_min_output} tokens · mean ${full(sp.mean_request_tps)}</div></div>
+            <div class="metric"><div class="label">Speculative hits</div><div class="v">${pct(spec.acceptance_rate)}</div><div class="d">${spec.tokens_per_step.toFixed(2)} tokens/step · ${full(spec.requests)} requests with DSpark</div></div>
+            <div class="metric"><div class="label">Concurrency</div><div class="v">${c.peak_sustained ?? c.peak}<small> peak</small></div><div class="d">${busy ? pct(multi / busy) : '—'} of busy time ≥ 2 streams · ${compact(busy / 3600)} busy hours</div></div>
+          </div>
+          ${this.renderLevels(c.busy_seconds_by_level, busy)}
+          ${this.renderHistory(st)}`;
+      }
+
+      renderLevels(levels, busy) {
+        const entries = Object.entries(levels).map(([l, s]) => [+l, s]).sort((a, b) => a[0] - b[0]);
+        if (!entries.length) return '';
+        const max = Math.max(...entries.map(([, s]) => s));
+        return html`
+          <div class="row-label">Busy time by concurrent streams</div>
+          <div class="levels">${entries.map(([l, s]) => html`<div style="height:${Math.max(2, 100 * s / max)}%" title="${l} stream${l > 1 ? 's' : ''}: ${(s / 3600).toFixed(1)} h (${pct(s / busy)})"></div>`)}</div>
+          <div class="levels-axis">${entries.map(([l]) => html`<span>${l}</span>`)}</div>`;
+      }
+
+      renderHistory(st) {
+        const days = new Map();
+        for (const [h, req, prompt, cached, output] of st.hourly) {
+          const key = new Date(h * 1000).toLocaleDateString('en-CA');
+          const d = days.get(key) || { req: 0, prompt: 0, cached: 0, output: 0 };
+          d.req += req; d.prompt += prompt; d.cached += cached; d.output += output;
+          days.set(key, d);
+        }
+        if (!days.size) return '';
+        // Fill gaps so idle days show as empty slots.
+        const keys = [...days.keys()].sort();
+        const all = [];
+        for (let d = new Date(`${keys[0]}T12:00:00`); d <= new Date(`${keys.at(-1)}T12:00:00`); d.setDate(d.getDate() + 1)) all.push(d.toLocaleDateString('en-CA'));
+        const rows = all.map(k => [k, days.get(k) || { req: 0, prompt: 0, cached: 0, output: 0 }]);
+        const bars = (field, color) => {
+          const max = Math.max(1, ...rows.map(([, d]) => d[field]));
+          const w = 100 / rows.length;
+          return svg`<svg viewBox="0 0 100 24" preserveAspectRatio="none" role="img" aria-label=${field}>${rows.map(([k, d], i) => svg`
+            <rect x=${i * w + w * 0.12} width=${w * 0.76} y=${24 - 24 * d[field] / max} height=${24 * d[field] / max} rx="0.4" fill=${color}>
+              <title>${k}: ${full(d.output)} generated · ${full(d.prompt)} prompt (${pct(d.prompt ? d.cached / d.prompt : 0)} cached) · ${full(d.req)} requests</title>
+            </rect>`)}</svg>`;
+        };
+        return html`
+          <div class="row-label">Generated per day</div>
+          <div class="chart">${bars('output', '#8cba6c')}</div>
+          <div class="row-label">Prompt tokens per day</div>
+          <div class="chart">${bars('prompt', '#4f6b3e')}</div>
+          <div class="axis"><span>${all[0]}</span><span>${all.at(-1)}</span></div>`;
+      }
+
+      renderSavings() {
+        const st = this.stats;
+        if (!st?.enabled) return '';
+        if (this.catalogError) return html`<p class="sub">${this.catalogError}</p>`;
+        if (!this.catalog) return html`<p class="sub">Loading current prices from models.dev…</p>`;
+        const rows = RIVALS.map(({ provider, family }) => {
+          const p = this.catalog[provider];
+          const pick = p && newest(Object.entries(p.models).filter(([, m]) => m.family === family));
+          return pick && { id: pick[0], m: pick[1], provider: p.name };
+        }).filter(Boolean);
+        // Same weights, hosted by the vendor: the honest floor for what this usage is worth.
+        const ds = this.catalog.deepseek;
+        const served = norm(this.status?.model?.split('/').at(-1));
+        const sameModel = ds && (Object.entries(ds.models).find(([, m]) => served && norm(m.name) === served)
+          || newest(Object.entries(ds.models).filter(([, m]) => m.family === 'deepseek-flash')));
+        const priced = rows.map(r => ({ ...r, cost: retailCost(r.m.cost, st) })).sort((a, b) => b.cost - a.cost);
+        const baseline = sameModel && { id: sameModel[0], m: sameModel[1], provider: ds.name, cost: retailCost(sameModel[1].cost, st), baseline: true };
+        if (!priced.length) return html`<p class="sub">No comparable models found on models.dev.</p>`;
+        const top = priced[0];
+        return html`
+          <div class="total"><span class="big">${usd(top.cost)}</span><span class="sub" style="margin:0">saved vs ${top.m.name} at retail API prices</span></div>
+          <ul class="savings">
+            ${[...priced, ...(baseline ? [baseline] : [])].map(r => html`
+              <li class=${r.baseline ? 'baseline' : ''}>
+                <span class="model">${r.m.name} <span class="rates">· ${r.provider}${r.baseline ? ' · same model, hosted' : ''}</span></span>
+                <span class="cost">${usd(r.cost)}</span>
+                <span class="rates">in ${price(r.m.cost.input)} · cached ${price(r.m.cost.cache_read ?? r.m.cost.input)} · out ${price(r.m.cost.output)} per 1M${r.m.cost.tiers?.length ? ' · long-context tier applied' : ''}</span>
+                <span class="sv">${r.m.release_date || ''}</span>
+              </li>`)}
+          </ul>
+          <p class="note">Newest model in each family, priced live from <a href="https://models.dev">models.dev</a> on page load and applied to this box's logged tokens:
+            uncached prompt at input price, prefix-cache hits at cache-read price, output (incl. reasoning) at output price, with long-context tiers per request (1k-token buckets, lower bound).
+            Cache-write surcharges are not added and token counts use the DeepSeek tokenizer, so these are conservative.
+            Local hardware and electricity are not included.</p>`;
+      }
+
+      render() {
         return html`
           <div class="eyebrow">DGX Station / Pi</div>
           <h1>Big model.<br>Your terminal.</h1>
           <p class="intro">One command to go from a fresh machine to a coding agent.<br>The compute stays here. Your workspace stays with you.</p>
-          <section class="model" aria-live="polite">
-            <div class="label"><span class="dot"></span>${this.error ? 'Unavailable' : s?.is_real_model ? 'Current model' : s ? 'Test engine · no real model loaded' : 'Connecting'}</div>
-            <div class="name">${this.error || s?.model || 'Checking server…'}</div>
-            ${s && !this.error ? html`<div class="details">${s.engine_mode} · ${s.models.length} model IDs · Pi ${s.pi_version}</div>
-              <div class="details warning">${s.supported_context ? `${s.supported_context.toLocaleString()} token safety limit · ${s.context_note}` : s.context_note}</div>` : ''}
-          </section>
+          ${this.renderModel()}
           <section class="install">
             <div class="label">Paste into your terminal</div>
-            <div class="terminal"><code><span class="prompt">$ </span>${this.command}</code><button @click=${this.copy} aria-label="Copy install command">${this.copied || 'Copy'}</button></div>
+            <copy-box display="command" label="Copy install command" .text=${`curl -fsSL ${this.origin}/pi.sh | bash`}></copy-box>
           </section>
           <div class="footer">Linux & macOS · no sudo · safe to run again<br>
-            Installs mise + Bun + Pi, then opens <b>pi-local</b>. Isolated in ~/.pi-local.<br>
-            <a href="/pi.sh">Inspect installer</a> · <a href="/v1/models">Model catalog</a><br>
+            Installs mise + Bun + the latest Pi, then opens <b>pi-local</b>. Isolated in ~/.pi-local.<br>
+            <a href="/pi.sh">Inspect installer</a> · <a href="/v1/models">Model catalog</a> · <a href="/pi-stats">Usage JSON</a><br>
             Files you send to the model are processed on this server. Use only a trusted server.
-          </div>`;
+          </div>
+          <section class="install">
+            <div class="label">Or paste into any harness</div>
+            <p class="sub" style="margin:8px 0 12px">A setup prompt for Claude Code, Codex, OpenCode, Cursor, or any agent that can edit its own config: model name, endpoint, and a pointer to the Responses protocol.</p>
+            <copy-box label="Copy harness setup prompt" .text=${this.harnessPrompt}></copy-box>
+          </section>
+          <h2>Lifetime on this box</h2>
+          ${this.renderStats()}
+          <h2>What it would have cost</h2>
+          <p class="sub">The same tokens, billed by today's top hosted models.</p>
+          ${this.renderSavings()}`;
       }
     }
     customElements.define('pi-bootstrap', PiBootstrap);
