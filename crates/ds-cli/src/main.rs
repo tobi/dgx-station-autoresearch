@@ -30,7 +30,7 @@ use ds_frontend::{
     DeepSeekTokenizer, DeepSeekV41OutputParser, ParsedEvent, ResponseInputItem,
     Thinking,
     ResponseMessageContent, ResponsesInput, ResponsesReasoning, ResponsesRequest,
-    format_deepseek_v41_prompt,
+    render_deepseek_v41_prompt,
 };
 use ds_server::{
     AppState, DEFAULT_MONOIO_WORKERS, MonoioServerHandle, preflight_bind_addr, spawn_monoio_server,
@@ -2065,8 +2065,8 @@ fn run_turn_local(
 ) -> Result<TurnResult> {
     arena.reset();
     let req = local_responses_request(history, opts);
-    let (prompt_str, thinking_enabled) = format_deepseek_v41_prompt(&req, arena);
-    let prompt_tokens = tokenizer.encode(prompt_str.as_str())?;
+    let (rendered, thinking_enabled) = render_deepseek_v41_prompt(&req);
+    let prompt_tokens = tokenizer.encode_rendered(&rendered)?;
     let prompt_len = prompt_tokens.len();
     let max_tokens = opts
         .max_tokens

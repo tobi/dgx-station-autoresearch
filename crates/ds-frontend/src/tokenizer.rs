@@ -1,16 +1,23 @@
 //! Direct `HuggingFace` `tokenizer.json` wrapper with incremental UTF-8 streaming decoder.
 
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use tokenizers::Tokenizer;
+use deepseek_recipe_encoding::{RenderedPrompt, TokenizerEncoder};
+use tokenizers::{AddedVocabulary, Tokenizer};
 
 #[derive(Clone)]
 /// Shered `HuggingFace` tokenizer wrapper used by every request handler.
 pub struct DeepSeekTokenizer {
     /// The loaded `tokenizer.json` engine, shered across requests.
     inner: Arc<Tokenizer>,
+    /// Clone of `inner` with its added vocabulary cleared, for encoding plain-text spans.
+    plain: Arc<Tokenizer>,
+    /// Map of added-vocabulary special token spellings to their token IDs.
+    added_vocab: Arc<HashMap<String, u32>>,
 }
 
 impl std::fmt::Debug for DeepSeekTokenizer {
@@ -20,6 +27,23 @@ impl std::fmt::Debug for DeepSeekTokenizer {
 }
 
 impl DeepSeekTokenizer {
+    /// Construct from an already-loaded `Tokenizer`.
+    fn from_tokenizer(tok: Tokenizer) -> Self {
+        let added_vocab: HashMap<String, u32> = tok
+            .get_added_vocabulary()
+            .get_vocab()
+            .iter()
+            .map(|(token, &id)| (token.clone(), id))
+            .collect();
+        let mut plain = tok.clone();
+        plain.with_added_vocabulary(AddedVocabulary::new());
+        Self {
+            inner: Arc::new(tok),
+            plain: Arc::new(plain),
+            added_vocab: Arc::new(added_vocab),
+        }
+    }
+
     /// From model dir.
 ///
 /// # Errors
@@ -29,9 +53,7 @@ impl DeepSeekTokenizer {
         let tok = Tokenizer::from_file(&path)
             .map_err(|e| anyhow!("failed to load {}: {e}", path.display()))
             .with_context(|| format!("tokenizer path: {}", path.display()))?;
-        Ok(Self {
-            inner: Arc::new(tok),
-        })
+        Ok(Self::from_tokenizer(tok))
     }
 
     /// From json str.
@@ -41,9 +63,7 @@ impl DeepSeekTokenizer {
     pub fn from_json_str(json: &str) -> Result<Self> {
         let tok = Tokenizer::from_bytes(json.as_bytes())
             .map_err(|e| anyhow!("failed to parse tokenizer json: {e}"))?;
-        Ok(Self {
-            inner: Arc::new(tok),
-        })
+        Ok(Self::from_tokenizer(tok))
     }
 
     /// Inner.
@@ -63,6 +83,18 @@ impl DeepSeekTokenizer {
         Ok(enc.get_ids().to_vec())
     }
 
+    /// Encode a [`RenderedPrompt`] using 1214 span-aware special-token boundaries:
+    /// explicit `special_ranges` map directly to added-vocabulary IDs, while all plain-text
+    /// regions between them are tokenized without the added vocabulary.
+    ///
+    /// # Errors
+    /// Returns an error if any plain-text region fails to encode or a special range is not
+    /// present in the tokenizer's added vocabulary.
+    pub fn encode_rendered(&self, rendered: &RenderedPrompt) -> Result<Vec<u32>> {
+        self.encode_ids(&rendered.prompt, &rendered.special_ranges)
+            .map_err(|e| anyhow!("span-aware tokenize failed: {e}"))
+    }
+
     /// Decode all.
 ///
 /// # Errors
@@ -80,6 +112,36 @@ impl DeepSeekTokenizer {
             tokens: Vec::with_capacity(256),
             emitted_bytes: 0,
         }
+    }
+}
+
+impl TokenizerEncoder for DeepSeekTokenizer {
+    fn encode_ids(&self, text: &str, special_ranges: &[Range<usize>]) -> Result<Vec<u32>, String> {
+        let mut regions = Vec::with_capacity(special_ranges.len() + 1);
+        let mut start = 0;
+        for range in special_ranges {
+            regions.push(&text[start..range.start]);
+            start = range.end;
+        }
+        regions.push(&text[start..]);
+
+        let encodings = self
+            .plain
+            .encode_batch_fast(regions, false)
+            .map_err(|e| format!("plain-text batch tokenize failed: {e}"))?;
+
+        let mut ids = Vec::new();
+        for (idx, enc) in encodings.into_iter().enumerate() {
+            ids.extend_from_slice(enc.get_ids());
+            if let Some(range) = special_ranges.get(idx) {
+                let spelling = &text[range.start..range.end];
+                let id = self.added_vocab.get(spelling).copied().ok_or_else(|| {
+                    format!("special token {spelling:?} is not in the added vocabulary")
+                })?;
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 }
 

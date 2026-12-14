@@ -19,6 +19,7 @@ use ds_frontend::{
     InputTokensDetails,
     OutputTextPart, OutputTokensDetails, ParsedEvent, ReasoningTextPart, ResponseOutputItem,
     ResponseUsage, ResponsesRequest, ResponsesResponse, format_deepseek_v41_prompt,
+    render_deepseek_v41_prompt,
 };
 use serde_json::{Value, json};
 use std::fmt::{self, Debug};
@@ -191,7 +192,20 @@ fn tokenize_prompt(
     state: &AppState,
     req: &ResponsesRequest,
 ) -> std::result::Result<(Vec<u32>, bool), HttpResponse> {
-    // Direct hardcoded DeepSeek-V4.1 formatting inside a pooled BumpArena (zero global heap churn!)
+    if req.collect_image_urls().is_empty() {
+        let (rendered, thinking) = render_deepseek_v41_prompt(req);
+        return match state.tokenizer.encode_rendered(&rendered) {
+            Ok(ids) => Ok((ids, thinking)),
+            Err(e) => Err(error_response(
+                500,
+                format!("tokenization failed: {e}"),
+                "server_error",
+                None,
+                "tokenization_error",
+            )),
+        };
+    }
+    // Multimodal requests keep the arena formatter for image-placeholder expansion.
     let arena = state.arenas.checkout();
     let (prompt, thinking) = format_deepseek_v41_prompt(req, &arena);
     match state.tokenizer.encode(prompt.as_str()) {
