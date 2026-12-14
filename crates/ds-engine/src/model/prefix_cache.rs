@@ -961,6 +961,9 @@ impl Gb300ModelRunner {
             for bank in &mut ps.input_banks {
                 bank.in_flight = false;
             }
+            for slot in &mut ps.group_slots {
+                slot.input_bank.in_flight = false;
+            }
             ps.input_bank_idx = 0;
             ps.prefetched_engram = None;
         }

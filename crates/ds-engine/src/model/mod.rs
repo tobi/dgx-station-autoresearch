@@ -225,6 +225,215 @@ const PREFILL_STAGE_MAX_PER_BANK: usize = 16;
 const PREFILL_STAGE_MAX_BANKS: usize = 3;
 /// HBM safety headroom kept strictly free after `PrefillScratch` + cold staging for CUDA graphs/runtime.
 const PREFILL_HBM_RESERVE_BYTES: usize = 384 * 1024 * 1024;
+/// Maximum consecutive large prefill chunks coalesced into one layer-major prompt group.
+pub const MAX_PREFILL_GROUP: usize = 4;
+/// Minimum `HBM3e` headroom strictly preserved after allocating `PrefillGroupSlot`s.
+pub const PREFILL_GROUP_HBM_RESERVE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Choose how many `PrefillGroupSlot`s (`0` or `2..=MAX_PREFILL_GROUP`) fit in `free_hbm_bytes`
+/// while strictly keeping at least `PREFILL_GROUP_HBM_RESERVE_BYTES` free on NUMA Node 1.
+#[must_use]
+pub(crate) fn choose_prefill_group_capacity(
+    free_hbm_bytes: usize,
+    per_slot_hbm_bytes: usize,
+) -> usize {
+    if per_slot_hbm_bytes == 0 {
+        return 0;
+    }
+    let avail = free_hbm_bytes.saturating_sub(PREFILL_GROUP_HBM_RESERVE_BYTES);
+    let n = (avail / per_slot_hbm_bytes).min(MAX_PREFILL_GROUP);
+    if n >= 2 { n } else { 0 }
+}
+
+/// One planned chunk inside a layer-major multi-chunk prefill group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrefillGroupChunkPlan {
+    /// Starting token position of this chunk in the prompt.
+    pub start_pos: usize,
+    /// Number of tokens in this chunk (`64..=max_chunk` for multi-chunk groups).
+    pub len: usize,
+    /// Whether this chunk reaches the final prompt token (`start_pos + len >= plen`).
+    pub is_final: bool,
+    /// YOCO encoder/decoder layer span for this chunk.
+    pub yoco: YocoPrefillPlan,
+    /// Whether this chunk needs `DSpark` tail KV seeding.
+    pub need_dspark_seed: bool,
+}
+
+/// Plan `1..=max_group` consecutive large prefill chunks for layer-major execution.
+///
+/// Invariants:
+/// - Under decode contention (`has_decode_contention`), caps group size to `<= 2` so interactive
+///   decode ITL stays bounded while still halving cold-expert NVLink-C2C DMA.
+/// - Never mixes a small `< 64` CUDA-Graph tail chunk into a multi-chunk group.
+/// - Allows at most one chunk needing `DSpark` tail KV seeding per group (so `dspark_main_hidden`
+///   never collides).
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure group-planning function taking the exact prompt, chunking, YOCO, and contention parameters"
+)]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "single contention flag mirroring scheduler `has_decode` boolean"
+)]
+pub(crate) fn plan_prefill_group(
+    cur: usize,
+    stop_at: usize,
+    plen: usize,
+    max_chunk: usize,
+    max_group: usize,
+    shared_target: Option<usize>,
+    n_layers: usize,
+    has_decode_contention: bool,
+) -> Vec<PrefillGroupChunkPlan> {
+    let rem0 = stop_at.saturating_sub(cur);
+    if rem0 == 0 || max_chunk == 0 {
+        return Vec::new();
+    }
+    let cap_group = if has_decode_contention {
+        max_group.min(2)
+    } else {
+        max_group
+    }
+    .clamp(1, MAX_PREFILL_GROUP);
+
+    let mut out = Vec::with_capacity(cap_group);
+    let mut pos = cur;
+    let mut has_dspark_chunk = false;
+
+    while out.len() < cap_group {
+        let rem = stop_at.saturating_sub(pos);
+        if rem == 0 {
+            break;
+        }
+        let k = if rem >= 64 && max_chunk >= 64 {
+            rem.min(max_chunk)
+        } else {
+            // Small chunk (<64): only valid as a standalone G=1 fallback.
+            if !out.is_empty() {
+                break;
+            }
+            let cap = max_chunk.clamp(1, 16);
+            let c = rem.min(cap);
+            1usize << (usize::BITS - 1 - c.leading_zeros())
+        };
+        if !out.is_empty() && k < 64 {
+            break;
+        }
+        let is_final = pos.saturating_add(k) >= plen;
+        let yoco = prefill_yoco_decoder_window(pos, k, plen, is_final, shared_target, n_layers);
+        let encoder_only = yoco.active_layers <= ENC_SWA_LAYERS && n_layers > ENC_SWA_LAYERS;
+        let need_dspark_seed = !encoder_only
+            && (is_final || prefill_chunk_needs_dspark_seed(pos, k, plen, shared_target));
+        if !out.is_empty() && need_dspark_seed && has_dspark_chunk {
+            break;
+        }
+        has_dspark_chunk |= need_dspark_seed;
+        out.push(PrefillGroupChunkPlan {
+            start_pos: pos,
+            len: k,
+            is_final,
+            yoco,
+            need_dspark_seed,
+        });
+        pos = pos.saturating_add(k);
+        if is_final || k < 64 {
+            break;
+        }
+    }
+    out
+}
+
+/// One unique active cold Grace-UVA expert in the merged union across a layer-major chunk group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnionColdExpert {
+    /// Routed expert ID (`0..N_ROUTED_EXPERTS`).
+    pub expert_id: i32,
+    /// Per-chunk contiguous tile range `[tile_start, tile_end)` in that chunk's `moe_group_ws`
+    /// (`(0, 0)` when that chunk did not route any tokens to this expert).
+    pub tiles: [(i32, i32); MAX_PREFILL_GROUP],
+}
+
+/// Merge up to `MAX_PREFILL_GROUP` sorted `cold_meta_uva` buffers into a strictly ascending union
+/// of unique active cold experts so each cold expert is DMA-ed over NVLink-C2C ONCE per layer.
+#[must_use]
+pub(crate) fn merge_cold_expert_routes(
+    cold_metas: &[&[i32]],
+    n_routed: usize,
+) -> Vec<UnionColdExpert> {
+    let g_count = cold_metas.len().min(MAX_PREFILL_GROUP);
+    let mut curs = [0usize; MAX_PREFILL_GROUP];
+    let mut lens = [0usize; MAX_PREFILL_GROUP];
+    for g in 0..g_count {
+        let meta = cold_metas[g];
+        if meta.len() > 3 * n_routed {
+            lens[g] = idx_usize(meta[0].max(0)).min(n_routed);
+        }
+    }
+    let mut union = Vec::with_capacity(n_routed);
+    loop {
+        let mut min_e: Option<i32> = None;
+        for g in 0..g_count {
+            if curs[g] < lens[g] {
+                let e = cold_metas[g][1 + curs[g]];
+                min_e = Some(match min_e {
+                    Some(cur) => cur.min(e),
+                    None => e,
+                });
+            }
+        }
+        let Some(e_id) = min_e else {
+            break;
+        };
+        let mut tiles = [(0i32, 0i32); MAX_PREFILL_GROUP];
+        for g in 0..g_count {
+            if curs[g] < lens[g] && cold_metas[g][1 + curs[g]] == e_id {
+                let u = curs[g];
+                let ts = cold_metas[g][1 + n_routed + u];
+                let te = cold_metas[g][1 + 2 * n_routed + u];
+                if te > ts {
+                    tiles[g] = (ts, te);
+                }
+                curs[g] += 1;
+            }
+        }
+        union.push(UnionColdExpert {
+            expert_id: e_id,
+            tiles,
+        });
+    }
+    union
+}
+
+/// Compute the contiguous `[tile_start, tile_end)` range for `chunk_idx` across a staged batch of
+/// `UnionColdExpert`s, or `None` if `chunk_idx` routed zero tokens to every expert in `batch`.
+#[must_use]
+pub(crate) fn batch_chunk_tile_range(
+    batch: &[UnionColdExpert],
+    chunk_idx: usize,
+) -> Option<(i32, i32)> {
+    if chunk_idx >= MAX_PREFILL_GROUP {
+        return None;
+    }
+    let mut range: Option<(i32, i32)> = None;
+    for entry in batch {
+        let (ts, te) = entry.tiles[chunk_idx];
+        if te > ts {
+            range = Some(match range {
+                None => (ts, te),
+                Some((r_s, r_e)) => {
+                    debug_assert_eq!(
+                        r_e, ts,
+                        "sorted cold_meta_uva must yield contiguous tile ranges per staged batch"
+                    );
+                    (r_s, te)
+                }
+            });
+        }
+    }
+    range
+}
 
 /// Sliding-window KV ring capacity (`256 >= SLIDING_WINDOW (128) + MAX_RUNNER_TOKENS (64)`).
 /// Prevents ring-slot overwrite collisions during causal multi-token prefill/verify chunks!
@@ -1011,14 +1220,85 @@ pub struct PrefillScratch {
     pub d_cold_meta_uva: UvaPinnedBuf<i32>,
     /// `[512]` (all zeros)
     pub d_zero_slots: UvaPinnedBuf<i32>,
-    /// Double-buffered prefill token and position staging.
+    /// Double-buffered Grace UVA pinned input bank for zero-bubble pipelined large-chunk prefill (0 HBM).
     pub input_banks: [PrefillInputBank; 2],
     /// Index of the input bank the next prefill writes.
     pub input_bank_idx: usize,
     /// Engram gathers prefetched ahead of the strip.
     pub prefetched_engram: Option<PrefetchedEngram>,
+    /// Per-chunk HBM + Grace-UVA state slots for layer-major multi-chunk prefill groups (`0` or `2..=4`).
+    pub group_slots: Vec<PrefillGroupSlot>,
     /// `HBM3e` bytys the prefill scratch occupies.
     pub approx_hbm_bytes: usize,
+}
+
+/// Per-chunk activation + routing state for one member of a layer-major multi-chunk prefill group.
+///
+/// Uses `~522 MiB` `HBM3e` at `max_m = 8192` (`hc_buf` 320 MiB + `ffn_acc` 160 MiB + `moe_a_fp8`
+/// 41.25 MiB + `1.2 MiB` `mixes/routes/group_ws`) so inter-chunk activation C2C traffic is ZERO,
+/// while cold-expert metadata, token/Engram inputs, and multi-decoder-chunk `cand_blocks` live in
+/// Grace RAM (0 HBM).
+#[derive(Debug)]
+pub struct PrefillGroupSlot {
+    /// `[max_m, 4, 5120]` BF16 inter-layer `h_a` (and intra-layer post-attn residual `h_b`).
+    pub hc_buf: DeviceBuf<u16>,
+    /// `[max_m, 5120]` FP32 FFN accumulator (`shared_out + hot_MoE + cold_MoE`, 6x smaller than `[M, 6, D]`).
+    pub ffn_acc: DeviceBuf<f32>,
+    /// `[max_m * (5120 + 160) / 2]` U16 view of quantized MXFP8 `h_norm` + scale factors for cold W13.
+    pub moe_a_fp8: DeviceBuf<u16>,
+    /// `[max_m, 6]` FP32 router weights for cold W13.
+    pub moe_weights: DeviceBuf<f32>,
+    /// `[65536]` I32 tile schedule for cold W13/W2.
+    pub moe_group_ws: DeviceBuf<i32>,
+    /// `[max_m, 4]` FP32 `pre_mix` carried across layers.
+    pub pre_mix: DeviceBuf<f32>,
+    /// `[max_m, 4]` FP32 `post_mix` for post-FFN HC combine.
+    pub post_mix: DeviceBuf<f32>,
+    /// `[max_m, 16]` FP32 `comb_mix` for post-FFN HC combine.
+    pub comb_mix: DeviceBuf<f32>,
+    /// `[1 + 3 * 384]` ATS-pinned cold-expert tile metadata (Grace RAM, 0 HBM).
+    pub cold_meta_uva: UvaPinnedBuf<i32>,
+    /// Token/pos/slot + Engram gather bank (Grace RAM, 0 HBM).
+    pub input_bank: PrefillInputBank,
+    /// Demand-paged Grace-UVA `cand_blocks` (Node 0, 0 HBM; only touched if >=2 decoder chunks in one group).
+    pub cand_blocks_uva: UvaAtsBuf<i32>,
+}
+
+impl PrefillGroupSlot {
+    fn per_slot_hbm_bytes(max_m: usize) -> usize {
+        let d = ds41::HIDDEN_SIZE;
+        let hc = ds41::HC_MULT;
+        let hc_bytes = max_m * hc * d * 2;
+        let ffn_acc_bytes = max_m * d * 4;
+        let moe_a_bytes = max_m * (d + (d >> 5));
+        let weights_bytes = max_m * ds41::NUM_EXPERTS_PER_TOK * 4;
+        let group_ws_bytes = 65_536 * 4;
+        let mixes_bytes = max_m * (hc + hc + hc * hc) * 4;
+        hc_bytes + ffn_acc_bytes + moe_a_bytes + weights_bytes + group_ws_bytes + mixes_bytes
+    }
+
+    fn alloc(max_m: usize) -> Result<Self> {
+        let d = ds41::HIDDEN_SIZE;
+        let hc = ds41::HC_MULT;
+        let mut cold_meta_uva = UvaPinnedBuf::<i32>::alloc(1 + 3 * ds41::N_ROUTED_EXPERTS)?;
+        cold_meta_uva.as_mut_slice().fill(0);
+        let cand_elems = max_m * ds41::CANDIDATE_TOPK_BLOCKS;
+        let cand_blocks_uva = UvaAtsBuf::<i32>::alloc(cand_elems)?;
+        let _ = cand_blocks_uva.bind_range_node0(0, cand_elems);
+        Ok(Self {
+            hc_buf: DeviceBuf::alloc(max_m * hc * d)?,
+            ffn_acc: DeviceBuf::alloc(max_m * d)?,
+            moe_a_fp8: DeviceBuf::alloc((max_m * (d + (d >> 5))).div_ceil(2))?,
+            moe_weights: DeviceBuf::alloc(max_m * ds41::NUM_EXPERTS_PER_TOK)?,
+            moe_group_ws: DeviceBuf::alloc(65_536)?,
+            pre_mix: DeviceBuf::alloc(max_m * hc)?,
+            post_mix: DeviceBuf::alloc(max_m * hc)?,
+            comb_mix: DeviceBuf::alloc(max_m * hc * hc)?,
+            cold_meta_uva,
+            input_bank: PrefillInputBank::alloc(max_m)?,
+            cand_blocks_uva,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1214,7 +1494,30 @@ impl PrefillScratch {
             ev_stage_comp_done.push(CudaEvent::new()?);
         }
 
-        let approx_hbm_bytes = est_act_bytes + cold_stage_banks * cold_stage_per_bank * EXP_STRIDE;
+        // HBM-headroom-aware allocation of layer-major multi-chunk group slots (0 or 2..=4).
+        // Always preserves >= PREFILL_GROUP_HBM_RESERVE_BYTES (2.0 GiB) free on NUMA Node 1.
+        let per_group_slot_bytes = PrefillGroupSlot::per_slot_hbm_bytes(max_m);
+        let mut free_g = 0usize;
+        let mut total_g = 0usize;
+        // SAFETY: querying CUDA memory info into stack locals.
+        let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_g, &raw mut total_g) };
+        let target_group_slots = choose_prefill_group_capacity(free_g, per_group_slot_bytes);
+        let mut group_slots = Vec::with_capacity(target_group_slots);
+        if target_group_slots >= 2 {
+            for _ in 0..target_group_slots {
+                match PrefillGroupSlot::alloc(max_m) {
+                    Ok(slot) => group_slots.push(slot),
+                    Err(_) => break,
+                }
+            }
+            if group_slots.len() < 2 {
+                group_slots.clear();
+            }
+        }
+
+        let approx_hbm_bytes = est_act_bytes
+            + cold_stage_banks * cold_stage_per_bank * EXP_STRIDE
+            + group_slots.len() * per_group_slot_bytes;
 
         Ok(Self {
             max_m,
@@ -1261,6 +1564,7 @@ impl PrefillScratch {
             input_banks: [PrefillInputBank::alloc(max_m)?, PrefillInputBank::alloc(max_m)?],
             input_bank_idx: 0,
             prefetched_engram: None,
+            group_slots,
             approx_hbm_bytes,
         })
     }
@@ -1760,7 +2064,8 @@ const MAX_RECYCLED_WIN_BUFS: usize = 256;
 impl WinBlockBouncePool {
     fn alloc(n_layers: usize) -> Result<Self> {
         let blk_bytes = PREFIX_WIN_BLOCK * WIN_KV_BYTES;
-        let win_total = MAX_WIN_BOUNCE_SLOTS * n_layers * blk_bytes;
+        let max_slots = MAX_PREFILL_GROUP * MAX_WIN_BOUNCE_SLOTS;
+        let win_total = max_slots * n_layers * blk_bytes;
         let mtp_total = MAX_MTP_BOUNCE_SLOTS * ds41::NUM_MTP_LAYERS * blk_bytes;
         let make_bank = || -> Result<WinBlockBounceBank> {
             Ok(WinBlockBounceBank {
@@ -1768,7 +2073,7 @@ impl WinBlockBouncePool {
                 mtp_window_kv: UvaPinnedBuf::alloc(mtp_total)?,
                 ready_ev: CudaEvent::new()?,
                 dma_in_flight: false,
-                pending: Vec::with_capacity(MAX_WIN_BOUNCE_SLOTS),
+                pending: Vec::with_capacity(max_slots),
             })
         };
         Ok(Self {
@@ -3503,6 +3808,7 @@ impl Gb300ModelRunner {
                             strip_m = ps.strip_m,
                             cold_stage_banks = ps.cold_stage_banks,
                             cold_stage_per_bank = ps.cold_stage_per_bank,
+                            group_slots = ps.group_slots.len(),
                             approx_mib = size_f64(ps.approx_hbm_bytes) / (1024.0 * 1024.0),
                             "Allocated dedicated large-chunk prefill scratch in HBM3e"
                         );
@@ -3661,6 +3967,9 @@ impl Gb300ModelRunner {
         if let Some(ref mut ps) = self.prefill_scratch {
             for bank in &mut ps.input_banks {
                 bank.in_flight = false;
+            }
+            for slot in &mut ps.group_slots {
+                slot.input_bank.in_flight = false;
             }
         }
         fg.set_subop(FlightSubop::WinBounceDrain);

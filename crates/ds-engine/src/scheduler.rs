@@ -847,10 +847,38 @@ impl EngineHandle {
                                     flush_deferred_sends(&mut deferred_sends, &metrics_thread);
                                 }
                                 active[p_idx].poll_constraint_nonblocking();
-                                let prefill_mask: Option<Vec<u32>> = if active[p_idx].prefill_idx
-                                    + r.max_prefill_chunk()
-                                    >= active[p_idx].req.prompt_tokens.len()
-                                {
+                                let plen = active[p_idx].req.prompt_tokens.len();
+                                let cur = active[p_idx].prefill_idx;
+                                let max_prefill_chunk = r.max_prefill_chunk();
+                                let max_prefill_group = r.max_prefill_group();
+                                let mut stop_at = target.unwrap_or(plen);
+                                // When using the small-chunk (k<=16) path, stop on 128-token
+                                // boundaries so `capture_prefill_window_block` snapshots cleanly.
+                                // Large-chunk prefill (k>=64) captures all crossed 128-token
+                                // WindowBlocks internally from its rolling per-layer ring.
+                                if max_prefill_chunk <= 16 || stop_at.saturating_sub(cur) < 64 {
+                                    let next_128 = ((cur / 128) + 1) * 128;
+                                    if next_128 < plen && next_128 < stop_at {
+                                        stop_at = next_128;
+                                    }
+                                }
+                                let group_plan = crate::model::plan_prefill_group(
+                                    cur,
+                                    stop_at,
+                                    plen,
+                                    max_prefill_chunk,
+                                    max_prefill_group,
+                                    target,
+                                    r.num_layers(),
+                                    has_decode,
+                                );
+                                let k: usize = if group_plan.len() >= 2 {
+                                    group_plan.iter().map(|c| c.len).sum()
+                                } else {
+                                    choose_prefill_chunk(stop_at - cur, max_prefill_chunk)
+                                };
+                                let is_final = cur + k >= plen;
+                                let prefill_mask: Option<Vec<u32>> = if is_final {
                                     active[p_idx].resolve_constraint();
                                     active[p_idx]
                                         .constraint
@@ -862,22 +890,6 @@ impl EngineHandle {
                                 };
                                 r.set_batch_logit_masks(&[prefill_mask.as_deref()]);
                                 let seq = &active[p_idx];
-                                let plen = seq.req.prompt_tokens.len();
-                                let cur = seq.prefill_idx;
-                                let max_prefill_chunk = r.max_prefill_chunk();
-                                let mut stop_at = target.unwrap_or(plen);
-                                // When using the small-chunk (k<=16) path, stop on 128-token
-                                // boundaries so `capture_prefill_window_block` snapshots cleanly.
-                                // Large-chunk prefill (k>=32) captures all crossed 128-token
-                                // WindowBlocks internally from its 1024-slot per-layer ring.
-                                if max_prefill_chunk <= 16 || stop_at.saturating_sub(cur) < 64 {
-                                    let next_128 = ((cur / 128) + 1) * 128;
-                                    if next_128 < plen && next_128 < stop_at {
-                                        stop_at = next_128;
-                                    }
-                                }
-                                let k = choose_prefill_chunk(stop_at - cur, max_prefill_chunk);
-                                let is_final = cur + k >= plen;
                                 let next_tokens = if is_final {
                                     None
                                 } else {
@@ -902,20 +914,41 @@ impl EngineHandle {
                                 } else {
                                     Some(seq.encoded_images.as_slice())
                                 };
-                                let res = r.forward_real_prefill_chunk(
-                                    slot,
-                                    cur,
-                                    &seq.req.prompt_tokens[cur..cur + k],
-                                    next_tokens,
-                                    hist,
-                                    temp,
-                                    top_p,
-                                    is_final,
-                                    plen,
-                                    target,
-                                    enc_imgs,
-                                    &mut seq_rng,
-                                );
+                                let is_group_dispatch = group_plan.len() >= 2;
+                                let res = if is_group_dispatch {
+                                    let chunk_lens: Vec<usize> =
+                                        group_plan.iter().map(|c| c.len).collect();
+                                    r.forward_real_prefill_group(
+                                        slot,
+                                        cur,
+                                        &seq.req.prompt_tokens[cur..cur + k],
+                                        &chunk_lens,
+                                        next_tokens,
+                                        hist,
+                                        temp,
+                                        top_p,
+                                        is_final,
+                                        plen,
+                                        target,
+                                        enc_imgs,
+                                        &mut seq_rng,
+                                    )
+                                } else {
+                                    r.forward_real_prefill_chunk(
+                                        slot,
+                                        cur,
+                                        &seq.req.prompt_tokens[cur..cur + k],
+                                        next_tokens,
+                                        hist,
+                                        temp,
+                                        top_p,
+                                        is_final,
+                                        plen,
+                                        target,
+                                        enc_imgs,
+                                        &mut seq_rng,
+                                    )
+                                };
                                 active[p_idx].rng_state = seq_rng;
                                 if let Some(t0) = trace_t0 {
                                     let prefill_cnt = active
@@ -929,7 +962,13 @@ impl EngineHandle {
                                     crate::trace_dump::record_engine_step(&
                                         crate::trace_dump::StepTraceEvent {
                                             dur_us: total_u64(t0.elapsed().as_micros()),
-                                            kind: if k > 16 { "prefill_large" } else { "prefill_small" },
+                                            kind: if is_group_dispatch {
+                                                "prefill_group"
+                                            } else if k > 16 {
+                                                "prefill_large"
+                                            } else {
+                                                "prefill_small"
+                                            },
                                             active: active.len(),
                                             waiting: waiting.len(),
                                             decode_ready: decode_cnt,

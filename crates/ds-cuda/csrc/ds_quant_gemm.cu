@@ -5358,6 +5358,123 @@ int ds_moe_prefill_mxfp4_cold_range_partials(
     return static_cast<int>(cudaGetLastError());
 }
 
+int ds_moe_prefill_mxfp4_prepare_and_hbm_accum(
+    const uint16_t* a_bf16,
+    const DsMxfp4ExpertPtrs* experts,
+    const uint64_t* hbm_mask,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* a_f16_ws,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int32_t* group_ws,
+    int32_t* cold_meta_uva,
+    ds_event_t routes_ready_ev,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream) {
+    if (m <= 0 || topk <= 0) return 0;
+    if (m > MAX_PREFILL_M || n_loaded_experts <= 0 || n_loaded_experts > MAX_PREFILL_EXPERTS ||
+        cold_meta_uva == nullptr || (hidden_dim & 255) != 0 || (inter_dim & 255) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    ensure_tc_smem_attr();
+    auto st = static_cast<cudaStream_t>(stream);
+
+    uint8_t* a_fp8 = reinterpret_cast<uint8_t*>(a_f16_ws);
+    uint8_t* a_sf  = a_fp8 + static_cast<size_t>(m) * hidden_dim;
+    int k_blks = hidden_dim >> 5;
+    int blks_per_cta = (m >= 32) ? 32 : 8;
+    moe_bf16_to_mxfp8_kernel<<<dim3((k_blks + blks_per_cta - 1) / blks_per_cta, m), blks_per_cta * 4, 0, st>>>(
+        a_bf16, a_fp8, a_sf, m, hidden_dim);
+
+    int32_t* d_cur = get_route_cur_buf();
+    moe_group_routes_hist_tiles_kernel<<<1, 1024, 0, st>>>(
+        moe_indices, experts, hbm_mask, group_ws, cold_meta_uva, d_cur, m, topk, n_loaded_experts, TCGEN05_TILE_MAX);
+
+    if (routes_ready_ev != nullptr) {
+        cudaError_t ev_err = cudaEventRecord(static_cast<cudaEvent_t>(routes_ready_ev), st);
+        if (ev_err != cudaSuccess) return static_cast<int>(ev_err);
+    }
+
+    int scatter_blks = max(1, min(32, (m * topk + 255) / 256));
+    moe_group_routes_scatter_kernel<<<scatter_blks, 256, 0, st>>>(
+        moe_indices, d_cur, group_ws + 1 + 3 * MAX_PREFILL_TILES, m, topk, n_loaded_experts);
+
+    int max_tiles = min(m * topk, min(n_loaded_experts + (m * topk) / TCGEN05_TILE_MAX, MAX_PREFILL_TILES));
+    uint8_t* act_fp8 = reinterpret_cast<uint8_t*>(moe_act_f16_ws);
+    uint8_t* act_sf  = act_fp8 + static_cast<size_t>(m) * topk * inter_dim;
+    dim3 g1((inter_dim + 127) / 128, max_tiles);
+    DsStageExperts16 empty_se;
+    for (int i = 0; i < 16; ++i) empty_se.se[i] = -1;
+    moe_prefill_w13_swiglu_tcgen05_kernel<<<g1, 512, sizeof(Tcgen05W13Smem), st>>>(
+        a_fp8, a_sf, experts, nullptr, empty_se, moe_weights, group_ws,
+        act_fp8, act_sf, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
+
+    dim3 g2((hidden_dim + 255) / 256, max_tiles);
+    moe_prefill_w2_tcgen05_kernel<false><<<g2, 512, sizeof(Tcgen05W2Smem), st>>>(
+        act_fp8, act_sf, experts, nullptr, empty_se, group_ws, sub_out_f32,
+        0, 0, topk, hidden_dim, inter_dim);
+
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_moe_prefill_mxfp4_cold_range_accum(
+    const uint16_t* a_f16_ws,
+    const DsMxfp4ExpertPtrs* experts,
+    const uint8_t* stage_bank_base,
+    const int32_t* se_list,
+    int n_se,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    const int32_t* group_ws,
+    int tile_start,
+    int tile_end,
+    int m,
+    int topk,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream) {
+    int n_tiles = tile_end - tile_start;
+    if (n_tiles <= 0) return 0;
+    if (tile_start < 0 || tile_end > MAX_PREFILL_TILES ||
+        (hidden_dim & 255) != 0 || (inter_dim & 255) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (stage_bank_base != nullptr && (hidden_dim != 5120 || inter_dim != 2304)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    ensure_tc_smem_attr();
+    auto st = static_cast<cudaStream_t>(stream);
+
+    DsStageExperts16 se_map;
+    for (int i = 0; i < 16; ++i) {
+        se_map.se[i] = (se_list != nullptr && i < n_se) ? se_list[i] : -1;
+    }
+
+    const uint8_t* a_fp8 = reinterpret_cast<const uint8_t*>(a_f16_ws);
+    const uint8_t* a_sf  = a_fp8 + static_cast<size_t>(m) * hidden_dim;
+    uint8_t* act_fp8 = reinterpret_cast<uint8_t*>(moe_act_f16_ws);
+    uint8_t* act_sf  = act_fp8 + static_cast<size_t>(m) * topk * inter_dim;
+    dim3 g1((inter_dim + 127) / 128, n_tiles);
+    moe_prefill_w13_swiglu_tcgen05_kernel<<<g1, 512, sizeof(Tcgen05W13Smem), st>>>(
+        a_fp8, a_sf, experts, stage_bank_base, se_map, moe_weights, group_ws,
+        act_fp8, act_sf, tile_start, tile_end, topk, inter_dim, hidden_dim, swiglu_limit);
+
+    dim3 g2((hidden_dim + 255) / 256, n_tiles);
+    moe_prefill_w2_tcgen05_kernel<false><<<g2, 512, sizeof(Tcgen05W2Smem), st>>>(
+        act_fp8, act_sf, experts, stage_bank_base, se_map, group_ws, sub_out_f32,
+        tile_start, tile_end, topk, hidden_dim, inter_dim);
+
+    return static_cast<int>(cudaGetLastError());
+}
+
 int ds_add_f32_to_bf16_inplace(
     uint16_t* dst_bf16,
     const float* src_f32,

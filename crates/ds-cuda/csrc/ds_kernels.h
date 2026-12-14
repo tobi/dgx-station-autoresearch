@@ -1099,6 +1099,50 @@ int ds_moe_prefill_mxfp4_cold_range_partials(
     float swiglu_limit,
     ds_stream_t stream);
 
+// Split HBM / Cold-UVA prefill MoE Stage 1 (accumulating mode for multi-chunk layer-major groups):
+// Identical to ds_moe_prefill_mxfp4_prepare_and_hbm_partials, but accumulates HBM W2 outputs directly
+// into caller-initialized [M, hidden_dim] FP32 `sub_out_f32` (6x smaller HBM footprint per chunk).
+int ds_moe_prefill_mxfp4_prepare_and_hbm_accum(
+    const uint16_t* a_bf16,
+    const DsMxfp4ExpertPtrs* experts,
+    const uint64_t* hbm_mask,
+    const int32_t* moe_indices,
+    const float* moe_weights,
+    uint16_t* a_f16_ws,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    int32_t* group_ws,
+    int32_t* cold_meta_uva,
+    ds_event_t routes_ready_ev,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream);
+
+// Split HBM / Cold-UVA prefill MoE Stage 2 (accumulating mode for multi-chunk layer-major groups):
+// Accumulates cold W2 outputs directly into [M, hidden_dim] FP32 `sub_out_f32`.
+int ds_moe_prefill_mxfp4_cold_range_accum(
+    const uint16_t* a_f16_ws,
+    const DsMxfp4ExpertPtrs* experts,
+    const uint8_t* stage_bank_base,
+    const int32_t* se_list,
+    int n_se,
+    const float* moe_weights,
+    uint16_t* moe_act_f16_ws,
+    float* sub_out_f32,
+    const int32_t* group_ws,
+    int tile_start,
+    int tile_end,
+    int m,
+    int topk,
+    int hidden_dim,
+    int inter_dim,
+    float swiglu_limit,
+    ds_stream_t stream);
+
 // Prefill sliding-window ring staging helpers:
 // 1) Prepare: copy [max(0, start_pos - copy_prev) .. start_pos) from persistent ring (cap=256)
 //    into larger per-layer prefill ring (cap=1024) so M<=512 causal attention has zero wraparound overwrite.

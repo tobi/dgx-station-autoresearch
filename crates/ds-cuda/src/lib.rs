@@ -1280,6 +1280,47 @@ pub mod ffi {
             swiglu_limit: f32,
             stream: DsStream,
         ) -> i32;
+        /// Prefill `MoE` stage 1 (accumulating mode for layer-major multi-chunk groups): converts activation, partitions HBM/cold routes, publishes cold metadata, and accumulates HBM W2 directly into `[M, hidden_dim]` FP32 `sub_out_f32`.
+        pub fn ds_moe_prefill_mxfp4_prepare_and_hbm_accum(
+            a_bf16: *const u16,
+            experts: *const DsMxfp4ExpertPtrs,
+            hbm_mask: *const u64,
+            moe_indices: *const i32,
+            moe_weights: *const f32,
+            a_f16_ws: *mut u16,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            group_ws: *mut i32,
+            cold_meta_uva: *mut i32,
+            routes_ready_ev: DsEvent,
+            m: i32,
+            topk: i32,
+            n_loaded_experts: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Prefill `MoE` stage 2 (accumulating mode for layer-major multi-chunk groups): accumulates cold W2 over `[tile_start .. tile_end)` directly into `[M, hidden_dim]` FP32 `sub_out_f32`.
+        pub fn ds_moe_prefill_mxfp4_cold_range_accum(
+            a_f16_ws: *const u16,
+            experts: *const DsMxfp4ExpertPtrs,
+            stage_bank_base: *const u8,
+            se_list: *const i32,
+            n_se: i32,
+            moe_weights: *const f32,
+            moe_act_f16_ws: *mut u16,
+            sub_out_f32: *mut f32,
+            group_ws: *const i32,
+            tile_start: i32,
+            tile_end: i32,
+            m: i32,
+            topk: i32,
+            hidden_dim: i32,
+            inter_dim: i32,
+            swiglu_limit: f32,
+            stream: DsStream,
+        ) -> i32;
         /// Copies the previous `copy_prev` KVs out of the persistent window ring into the larger per-layer prefill ring, so a chunked prefill never wraps over its own causal window.
         pub fn ds_prefill_window_kv_prepare_bf16(
             src_ring_slot: *const u16,
@@ -7339,5 +7380,250 @@ mod tests {
             "DSPARK_BATCHED_KERNELS_OK nb={nb} V={vocab}: greedy_5step serial={ser_greedy_us:.1}us batched={bat_greedy_us:.1}us speedup={:.2}x",
             ser_greedy_us / bat_greedy_us
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end GPU fixture comparing reference chunk-major partials vs coalesced layer-major accum"
+    )]
+    fn test_moe_prefill_mxfp4_accum_matches_partials_coalesced_cold() {
+        let _dev = Gb300Device::init().expect("GB300 SM103 ATS init");
+        let stream = CudaStream::new().expect("stream");
+        let hidden = 5120usize;
+        let inter = 2304usize;
+        let topk = 6usize;
+        let n_exp = 6usize;
+        let m = 96usize;
+        let w1_bytes = inter * (hidden / 2);
+        let w1_sc_bytes = inter * (hidden / 32);
+        let w2_bytes = hidden * (inter / 2);
+        let w2_sc_bytes = hidden * (inter / 32);
+
+        // Experts 0..3 hot in HBM, experts 4..5 cold (is_hbm = 0).
+        let w2_specs: [(u8, u8, i32); 6] = [
+            (0x22, 127, 1),
+            (0xAA, 126, 1),
+            (0x22, 125, 1),
+            (0xAA, 124, 1),
+            (0x22, 123, 0),
+            (0xAA, 122, 0),
+        ];
+        let mut bufs: Vec<[DeviceBuf<u8>; 6]> = Vec::with_capacity(n_exp);
+        let mut ptrs = Vec::with_capacity(n_exp);
+        for &(packed, exp_sc, is_hbm) in &w2_specs {
+            let w1 = DeviceBuf::from_slice(&vec![0x22u8; w1_bytes], &stream).unwrap();
+            let w1_sc = DeviceBuf::from_slice(&vec![115u8; w1_sc_bytes], &stream).unwrap();
+            let w2 = DeviceBuf::from_slice(&vec![packed; w2_bytes], &stream).unwrap();
+            let w2_sc = DeviceBuf::from_slice(&vec![exp_sc; w2_sc_bytes], &stream).unwrap();
+            let w3 = DeviceBuf::from_slice(&vec![0x22u8; w1_bytes], &stream).unwrap();
+            let w3_sc = DeviceBuf::from_slice(&vec![115u8; w1_sc_bytes], &stream).unwrap();
+            ptrs.push(ffi::DsMxfp4ExpertPtrs {
+                w1: w1.as_ptr(),
+                w1_scale: w1_sc.as_ptr(),
+                w2: w2.as_ptr(),
+                w2_scale: w2_sc.as_ptr(),
+                w3: w3.as_ptr(),
+                w3_scale: w3_sc.as_ptr(),
+                is_hbm,
+            });
+            bufs.push([w1, w1_sc, w2, w2_sc, w3, w3_sc]);
+        }
+        let ptrs_dev = DeviceBuf::from_slice(&ptrs, &stream).unwrap();
+
+        // Build 2 distinct chunks (G=2) that both route to cold experts 4 & 5.
+        let mut a_hosts = Vec::with_capacity(2);
+        let mut idx_hosts = Vec::with_capacity(2);
+        let mut w_hosts = Vec::with_capacity(2);
+        for g in 0..2 {
+            let val = if g == 0 { 1.0f32 } else { 0.5f32 };
+            a_hosts.push(vec![bf16::from_f32(val).to_bits(); m * hidden]);
+            idx_hosts.push(
+                (0..m * topk)
+                    .map(|i| d32((i + g + i / topk) % n_exp))
+                    .collect::<Vec<i32>>(),
+            );
+            w_hosts.push(vec![1.0f32; m * topk]);
+        }
+
+        // Reference: sequential chunk-major prepare_and_hbm_partials + cold_range_partials.
+        let mut ref_sums = Vec::with_capacity(2);
+        let mut act_ws = DeviceBuf::<u16>::alloc(m * topk * inter).unwrap();
+        for g in 0..2 {
+            let a_dev = DeviceBuf::from_slice(&a_hosts[g], &stream).unwrap();
+            let idx_dev = DeviceBuf::from_slice(&idx_hosts[g], &stream).unwrap();
+            let w_dev = DeviceBuf::from_slice(&w_hosts[g], &stream).unwrap();
+            let mut a_ws = DeviceBuf::<u16>::alloc(m * hidden).unwrap();
+            let mut g_ws = DeviceBuf::<i32>::alloc(65_536).unwrap();
+            let mut c_meta = UvaPinnedBuf::<i32>::alloc(1 + 3 * 384).unwrap();
+            let mut partials = DeviceBuf::<f32>::alloc(m * topk * hidden).unwrap();
+            check_cuda(
+                // SAFETY: all buffers sized for m tokens on stream.
+                unsafe {
+                    ffi::ds_moe_prefill_mxfp4_prepare_and_hbm_partials(
+                        a_dev.as_ptr(),
+                        ptrs_dev.as_ptr(),
+                        std::ptr::null(),
+                        idx_dev.as_ptr(),
+                        w_dev.as_ptr(),
+                        a_ws.as_mut_ptr(),
+                        act_ws.as_mut_ptr(),
+                        partials.as_mut_ptr(),
+                        g_ws.as_mut_ptr(),
+                        c_meta.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        d32(m),
+                        d32(topk),
+                        d32(n_exp),
+                        d32(hidden),
+                        d32(inter),
+                        10.0,
+                        stream.raw(),
+                    )
+                },
+                "ref_hbm_partials",
+            )
+            .unwrap();
+            stream.sync().unwrap();
+            let n_uva = uz(c_meta.as_slice()[0]);
+            assert_eq!(n_uva, 2, "chunk {g} must route to both cold experts 4 and 5");
+            let ts = c_meta.as_slice()[1 + 384];
+            let te = c_meta.as_slice()[1 + 2 * 384 + (n_uva - 1)];
+            check_cuda(
+                // SAFETY: all buffers sized for m tokens on stream.
+                unsafe {
+                    ffi::ds_moe_prefill_mxfp4_cold_range_partials(
+                        a_ws.as_ptr(),
+                        ptrs_dev.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        w_dev.as_ptr(),
+                        act_ws.as_mut_ptr(),
+                        partials.as_mut_ptr(),
+                        g_ws.as_ptr(),
+                        ts,
+                        te,
+                        d32(m),
+                        d32(topk),
+                        d32(hidden),
+                        d32(inter),
+                        10.0,
+                        stream.raw(),
+                    )
+                },
+                "ref_cold_partials",
+            )
+            .unwrap();
+            let mut p_host = vec![0.0f32; m * topk * hidden];
+            partials.copy_to_host(&mut p_host, &stream).unwrap();
+            stream.sync().unwrap();
+            let mut sum_host = vec![0.0f32; m * hidden];
+            for tok in 0..m {
+                for d_i in 0..hidden {
+                    let mut acc = 0.0f32;
+                    for s in 0..topk {
+                        acc += p_host[(tok * topk + s) * hidden + d_i];
+                    }
+                    sum_host[tok * hidden + d_i] = acc;
+                }
+            }
+            ref_sums.push(sum_host);
+        }
+
+        // Layer-major coalesced path: Phase 1 (both chunks HBM accum) -> Phase 2 (shared cold).
+        let mut a_ws_g = Vec::with_capacity(2);
+        let mut w_dev_g = Vec::with_capacity(2);
+        let mut g_ws_g = Vec::with_capacity(2);
+        let mut c_meta_g = Vec::with_capacity(2);
+        let mut acc_g = Vec::with_capacity(2);
+        for g in 0..2 {
+            let a_dev = DeviceBuf::from_slice(&a_hosts[g], &stream).unwrap();
+            let idx_dev = DeviceBuf::from_slice(&idx_hosts[g], &stream).unwrap();
+            let w_dev = DeviceBuf::from_slice(&w_hosts[g], &stream).unwrap();
+            let mut a_ws = DeviceBuf::<u16>::alloc(m * hidden).unwrap();
+            let mut g_ws = DeviceBuf::<i32>::alloc(65_536).unwrap();
+            let mut c_meta = UvaPinnedBuf::<i32>::alloc(1 + 3 * 384).unwrap();
+            let mut acc = DeviceBuf::<f32>::alloc(m * hidden).unwrap();
+            acc.zero_async(&stream).unwrap();
+            check_cuda(
+                // SAFETY: all buffers sized for m tokens on stream.
+                unsafe {
+                    ffi::ds_moe_prefill_mxfp4_prepare_and_hbm_accum(
+                        a_dev.as_ptr(),
+                        ptrs_dev.as_ptr(),
+                        std::ptr::null(),
+                        idx_dev.as_ptr(),
+                        w_dev.as_ptr(),
+                        a_ws.as_mut_ptr(),
+                        act_ws.as_mut_ptr(),
+                        acc.as_mut_ptr(),
+                        g_ws.as_mut_ptr(),
+                        c_meta.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        d32(m),
+                        d32(topk),
+                        d32(n_exp),
+                        d32(hidden),
+                        d32(inter),
+                        10.0,
+                        stream.raw(),
+                    )
+                },
+                "grp_hbm_accum",
+            )
+            .unwrap();
+            a_ws_g.push(a_ws);
+            w_dev_g.push(w_dev);
+            g_ws_g.push(g_ws);
+            c_meta_g.push(c_meta);
+            acc_g.push(acc);
+        }
+        stream.sync().unwrap();
+        for g in 0..2 {
+            let n_uva = uz(c_meta_g[g].as_slice()[0]);
+            let ts = c_meta_g[g].as_slice()[1 + 384];
+            let te = c_meta_g[g].as_slice()[1 + 2 * 384 + (n_uva - 1)];
+            check_cuda(
+                // SAFETY: all buffers sized for m tokens on stream.
+                unsafe {
+                    ffi::ds_moe_prefill_mxfp4_cold_range_accum(
+                        a_ws_g[g].as_ptr(),
+                        ptrs_dev.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        w_dev_g[g].as_ptr(),
+                        act_ws.as_mut_ptr(),
+                        acc_g[g].as_mut_ptr(),
+                        g_ws_g[g].as_ptr(),
+                        ts,
+                        te,
+                        d32(m),
+                        d32(topk),
+                        d32(hidden),
+                        d32(inter),
+                        10.0,
+                        stream.raw(),
+                    )
+                },
+                "grp_cold_accum",
+            )
+            .unwrap();
+        }
+        for g in 0..2 {
+            let mut got = vec![0.0f32; m * hidden];
+            acc_g[g].copy_to_host(&mut got, &stream).unwrap();
+            stream.sync().unwrap();
+            let mut max_diff = 0.0f32;
+            for (a, b) in got.iter().zip(&ref_sums[g]) {
+                max_diff = max_diff.max((a - b).abs());
+            }
+            assert!(
+                max_diff <= 1e-3,
+                "chunk {g} layer-major accum diverged from chunk-major partials: max_diff={max_diff}"
+            );
+        }
+        drop(bufs);
     }
 }

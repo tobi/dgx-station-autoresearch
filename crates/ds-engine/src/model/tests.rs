@@ -623,3 +623,126 @@
             0
         );
     }
+
+    #[test]
+    fn prefill_group_hbm_capacity_sizing_respects_reserve() {
+        let per_slot = PrefillGroupSlot::per_slot_hbm_bytes(PREFILL_MAX_M);
+        // ~522.4 MiB per M=8192 slot.
+        assert!(per_slot > 500 * 1024 * 1024 && per_slot < 550 * 1024 * 1024);
+        // Below reserve + 2 slots -> 0 (clean G=1 fallback).
+        assert_eq!(
+            choose_prefill_group_capacity(PREFILL_GROUP_HBM_RESERVE_BYTES + per_slot, per_slot),
+            0
+        );
+        // Reserve + 2 slots -> G=2.
+        assert_eq!(
+            choose_prefill_group_capacity(PREFILL_GROUP_HBM_RESERVE_BYTES + 2 * per_slot, per_slot),
+            2
+        );
+        // Reserve + 3 slots -> G=3.
+        assert_eq!(
+            choose_prefill_group_capacity(PREFILL_GROUP_HBM_RESERVE_BYTES + 3 * per_slot, per_slot),
+            3
+        );
+        // Live GB300 headroom (~6.0 GiB free) -> full G=4 while leaving ~4.0 GiB free!
+        assert_eq!(
+            choose_prefill_group_capacity(6 * 1024 * 1024 * 1024, per_slot),
+            MAX_PREFILL_GROUP
+        );
+    }
+
+    #[test]
+    fn prefill_group_planner_long_prompt_contention_and_edge_cases() {
+        // 1. Long 518k prompt without decode contention -> G=4 encoder-only chunks (32,768 tok).
+        let p_long = plan_prefill_group(0, 518_000, 518_000, 8192, 4, None, 40, false);
+        assert_eq!(p_long.len(), 4);
+        assert_eq!(p_long.iter().map(|c| c.len).sum::<usize>(), 32_768);
+        assert!(p_long.iter().all(|c| c.yoco.active_layers == ENC_SWA_LAYERS));
+        assert!(p_long.iter().all(|c| !c.need_dspark_seed && !c.is_final));
+
+        // 2. Under decode contention -> capped at G=2 (16,384 tok) to bound interactive ITL.
+        let p_cont = plan_prefill_group(0, 518_000, 518_000, 8192, 4, None, 40, true);
+        assert_eq!(p_cont.len(), 2);
+        assert_eq!(p_cont.iter().map(|c| c.len).sum::<usize>(), 16_384);
+
+        // 3. Tail < 64 tokens is NOT mixed into a large-chunk group (stays on warm CUDA-Graph path).
+        let p_small_tail = plan_prefill_group(0, 16_400, 16_400, 8192, 4, None, 40, false);
+        assert_eq!(p_small_tail.len(), 2);
+        assert_eq!(p_small_tail.iter().map(|c| c.len).sum::<usize>(), 16_384);
+        assert!(!p_small_tail[1].is_final);
+
+        // 4. Tail >= 64 tokens (16,500 = 8192 + 8192 + 116) with penultimate chunk within 256 of plen:
+        //    chunk 1 ends at 16,384 (116 < 256 from plen), so chunk 1 AND chunk 2 would both need
+        //    DSpark seed; planner stops at chunk 1 so at most 1 chunk per group seeds DSpark!
+        let p_near_tail = plan_prefill_group(0, 16_500, 16_500, 8192, 4, None, 40, false);
+        assert_eq!(p_near_tail.len(), 2);
+        assert_eq!(
+            p_near_tail.iter().filter(|c| c.need_dspark_seed).count(),
+            1
+        );
+
+        // 5. Tail >= 256 tokens (16,800 = 8192 + 8192 + 416): chunk 0 & 1 are encoder-only,
+        //    only chunk 2 (416 tok) is terminal & seeds DSpark -> full G=3 group!
+        let p_final_grp = plan_prefill_group(0, 16_800, 16_800, 8192, 4, None, 40, false);
+        assert_eq!(p_final_grp.len(), 3);
+        assert_eq!(p_final_grp[0].yoco.active_layers, ENC_SWA_LAYERS);
+        assert_eq!(p_final_grp[1].yoco.active_layers, ENC_SWA_LAYERS);
+        assert_eq!(p_final_grp[2].yoco.active_layers, 40);
+        assert!(p_final_grp[2].is_final && p_final_grp[2].need_dspark_seed);
+        assert_eq!(
+            p_final_grp.iter().filter(|c| c.need_dspark_seed).count(),
+            1
+        );
+
+        // 6. G=1 fallback when max_group==1 or short prompt.
+        let p_g1 = plan_prefill_group(0, 518_000, 518_000, 8192, 1, None, 40, false);
+        assert_eq!(p_g1.len(), 1);
+        let p_short = plan_prefill_group(0, 24, 24, 8192, 4, None, 40, false);
+        assert_eq!(p_short.len(), 1);
+        assert_eq!(p_short[0].len, 16);
+    }
+
+    #[test]
+    fn prefill_group_cold_expert_union_coalesces_duplicates() {
+        let n_routed = ds41::N_ROUTED_EXPERTS;
+        let make_meta = |entries: &[(i32, i32, i32)]| -> Vec<i32> {
+            let mut m = vec![0i32; 1 + 3 * n_routed];
+            m[0] = i32::try_from(entries.len()).unwrap();
+            for (i, &(e, ts, te)) in entries.iter().enumerate() {
+                m[1 + i] = e;
+                m[1 + n_routed + i] = ts;
+                m[1 + 2 * n_routed + i] = te;
+            }
+            m
+        };
+        // 4 chunks sharing cold experts 5, 12, 99 plus disjoint cold experts 7, 40.
+        let m0 = make_meta(&[(5, 100, 102), (12, 102, 105), (99, 105, 106)]);
+        let m1 = make_meta(&[(5, 200, 201), (7, 201, 204), (12, 204, 205), (99, 205, 208)]);
+        let m2 = make_meta(&[(12, 300, 302), (40, 302, 303), (99, 303, 304)]);
+        let m3 = make_meta(&[(5, 400, 403), (99, 403, 405)]);
+
+        let union = merge_cold_expert_routes(&[&m0, &m1, &m2, &m3], n_routed);
+        let ids: Vec<i32> = union.iter().map(|u| u.expert_id).collect();
+        // 12 total per-chunk cold expert hits coalesce into just 5 unique DMA transfers!
+        assert_eq!(ids, vec![5, 7, 12, 40, 99]);
+
+        // Batch 0 = [5, 7, 12] (first 3 experts), Batch 1 = [40, 99] (last 2 experts).
+        let b0 = &union[0..3];
+        assert_eq!(batch_chunk_tile_range(b0, 0), Some((100, 105)));
+        assert_eq!(batch_chunk_tile_range(b0, 1), Some((200, 205)));
+        assert_eq!(batch_chunk_tile_range(b0, 2), Some((300, 302)));
+        assert_eq!(batch_chunk_tile_range(b0, 3), Some((400, 403)));
+
+        let b1 = &union[3..5];
+        assert_eq!(batch_chunk_tile_range(b1, 0), Some((105, 106)));
+        assert_eq!(batch_chunk_tile_range(b1, 1), Some((205, 208)));
+        assert_eq!(batch_chunk_tile_range(b1, 2), Some((302, 304)));
+        assert_eq!(batch_chunk_tile_range(b1, 3), Some((403, 405)));
+
+        // A batch containing only expert 40 hits chunk 2 and returns None for chunks 0, 1, 3.
+        let b_only_40 = &union[3..4];
+        assert_eq!(batch_chunk_tile_range(b_only_40, 0), None);
+        assert_eq!(batch_chunk_tile_range(b_only_40, 1), None);
+        assert_eq!(batch_chunk_tile_range(b_only_40, 2), Some((302, 303)));
+        assert_eq!(batch_chunk_tile_range(b_only_40, 3), None);
+    }
