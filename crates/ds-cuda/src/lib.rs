@@ -8828,4 +8828,660 @@ mod tests {
             assert_eq!(hc, hp, "MLA MXFP8 paged vs contiguous mismatch at M={m_mla}");
         }
     }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "end-to-end 518k paged KV indexer regression test")]
+    fn gb300_long_context_518k_paged_kv_bit_exact() {
+        let dev = Gb300Device::init().expect("init GB300 SM103");
+        let stream = dev.create_stream().expect("stream");
+
+        let idx_dim = 128usize;
+        let n_idx_heads = 32usize;
+        let window_size = 128usize;
+        let index_topk = 512usize;
+        let cand_block_size = 8usize;
+        let cand_topk_blocks = 256usize;
+        let page_size = 256usize;
+
+        // 518,108 tokens at ratio=1 -> 2,024 logical pages; use max_pages=2048 (max_comp_len=524,288)
+        // and place physical pages in a scrambled non-identity table spanning up to phys_page=2047.
+        let max_pages = 2048usize;
+        let max_comp_len = max_pages * page_size; // 524,288
+        let max_cand_blocks = max_comp_len / cand_block_size; // 65,536
+        let n_slots = 1usize;
+
+        let mut pt_host: Vec<i32> = (0..max_pages).map(|p| d32(max_pages - 1 - p)).collect();
+        for i in (0..max_pages).step_by(7) {
+            let j = (i * 13 + 5) % max_pages;
+            pt_host.swap(i, j);
+        }
+        let mut pt_uva = UvaPinnedBuf::<i32>::alloc(n_slots * max_pages).unwrap();
+        pt_uva.as_mut_slice().copy_from_slice(&pt_host);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        // Allocate contiguous and paged index_k pools (35 MiB each, in Node 0 ATS UVA).
+        let idx_bytes = max_comp_len * INDEX_K_BYTES;
+        let mut contig_idx_k = UvaAtsBuf::<u8>::alloc(idx_bytes).unwrap();
+        let mut paged_idx_k = UvaAtsBuf::<u8>::alloc(idx_bytes).unwrap();
+        let _ = contig_idx_k.bind_range_node0(0, idx_bytes);
+        let _ = paged_idx_k.bind_range_node0(0, idx_bytes);
+
+        {
+            let c_sl = contig_idx_k.as_mut_slice();
+            let p_sl = paged_idx_k.as_mut_slice();
+            for (lp, &pp_i) in pt_host.iter().enumerate() {
+                let pp = uz(pp_i);
+                let c_base = lp * page_size * INDEX_K_BYTES;
+                let p_base = pp * page_size * INDEX_K_BYTES;
+                for r in 0..page_size {
+                    let g_idx = lp * page_size + r;
+                    let seed = u64::try_from(g_idx).unwrap().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    let c_row =
+                        &mut c_sl[c_base + r * INDEX_K_BYTES..c_base + (r + 1) * INDEX_K_BYTES];
+                    for (b, dst) in c_row.iter_mut().take(64).enumerate() {
+                        let byte = u8::try_from((seed >> ((b & 7) * 8)) & 0xFF).unwrap();
+                        *dst = byte ^ u8::try_from(b).unwrap();
+                    }
+                    for s_i in 0..4 {
+                        c_row[64 + s_i] = 125 + u8::try_from((g_idx + s_i) & 3).unwrap();
+                    }
+                }
+                p_sl[p_base..p_base + page_size * INDEX_K_BYTES]
+                    .copy_from_slice(&c_sl[c_base..c_base + page_size * INDEX_K_BYTES]);
+            }
+            for &needle in &[51_810usize, 259_054usize, 466_297usize] {
+                let lp = needle >> 8;
+                let off = needle & 255;
+                let pp = uz(pt_host[lp]);
+                let c_off = needle * INDEX_K_BYTES;
+                let p_off = (pp * page_size + off) * INDEX_K_BYTES;
+                for b in 0..64 {
+                    c_sl[c_off + b] = 0x77;
+                    p_sl[p_off + b] = 0x77;
+                }
+                for s_i in 0..4 {
+                    c_sl[c_off + 64 + s_i] = 134;
+                    p_sl[p_off + 64 + s_i] = 134;
+                }
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        let m_c1 = 32usize;
+        let score_stride_c1 = 518_112usize;
+        let cand_stride_c1 = 64_768usize;
+        let q_h: Vec<u16> = (0..m_c1 * n_idx_heads * idx_dim)
+            .map(|_| bf16::from_f32(1.0).to_bits())
+            .collect();
+        let w_h: Vec<f32> = vec![1.0f32; m_c1 * n_idx_heads];
+        let pos_h: Vec<i32> = (0..m_c1).map(|i| d32(518_076 + i)).collect();
+        let slot_h: Vec<i32> = vec![0i32; m_c1];
+        let q_d = DeviceBuf::from_slice(&q_h, &stream).unwrap();
+        let w_d = DeviceBuf::from_slice(&w_h, &stream).unwrap();
+        let pos_d = DeviceBuf::from_slice(&pos_h, &stream).unwrap();
+        let slot_d = DeviceBuf::from_slice(&slot_h, &stream).unwrap();
+
+        let mut score_ws = DeviceBuf::<f32>::alloc(m_c1 * score_stride_c1).unwrap();
+        let mut cand_sc_ws = DeviceBuf::<f32>::alloc(m_c1 * cand_stride_c1).unwrap();
+        let mut cand_c = DeviceBuf::<i32>::alloc(m_c1 * cand_topk_blocks).unwrap();
+        let mut cand_p = DeviceBuf::<i32>::alloc(m_c1 * cand_topk_blocks).unwrap();
+        let topk_row = window_size + index_topk;
+        let mut tk_c = DeviceBuf::<i32>::alloc(m_c1 * topk_row).unwrap();
+        let mut tk_p = DeviceBuf::<i32>::alloc(m_c1 * topk_row).unwrap();
+
+        check_cuda(
+            // SAFETY: all device/UVA buffers are live and sized for m_c1 tokens at 518k scale.
+            unsafe {
+                ffi::ds_indexer_score_topk_candidates_ring_strided_fp4(
+                    q_d.as_ptr(),
+                    w_d.as_ptr(),
+                    contig_idx_k.as_ptr(),
+                    pos_d.as_ptr(),
+                    slot_d.as_ptr(),
+                    score_ws.as_mut_ptr(),
+                    cand_sc_ws.as_mut_ptr(),
+                    cand_c.as_mut_ptr(),
+                    tk_c.as_mut_ptr(),
+                    d32(m_c1),
+                    d32(window_size),
+                    1024,
+                    d32(index_topk),
+                    1,
+                    d32(max_comp_len),
+                    d32(score_stride_c1),
+                    d32(max_cand_blocks),
+                    d32(cand_stride_c1),
+                    d32(cand_topk_blocks),
+                    d32(cand_block_size),
+                    1,
+                    d32(n_idx_heads),
+                    d32(idx_dim),
+                    stream.raw(),
+                )
+            },
+            "idx_518k_m1_contig",
+        )
+        .unwrap();
+        check_cuda(
+            // SAFETY: all device/UVA buffers are live and sized for m_c1 tokens at 518k scale.
+            unsafe {
+                ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
+                    q_d.as_ptr(),
+                    w_d.as_ptr(),
+                    paged_idx_k.as_ptr(),
+                    pt_uva.as_ptr(),
+                    d32(max_pages),
+                    pos_d.as_ptr(),
+                    slot_d.as_ptr(),
+                    score_ws.as_mut_ptr(),
+                    cand_sc_ws.as_mut_ptr(),
+                    cand_p.as_mut_ptr(),
+                    tk_p.as_mut_ptr(),
+                    d32(m_c1),
+                    d32(window_size),
+                    1024,
+                    d32(index_topk),
+                    1,
+                    d32(max_comp_len),
+                    d32(score_stride_c1),
+                    d32(max_cand_blocks),
+                    d32(cand_stride_c1),
+                    d32(cand_topk_blocks),
+                    d32(cand_block_size),
+                    1,
+                    d32(n_idx_heads),
+                    d32(idx_dim),
+                    stream.raw(),
+                )
+            },
+            "idx_518k_m1_paged",
+        )
+        .unwrap();
+        let mut h_cand_c = vec![0i32; m_c1 * cand_topk_blocks];
+        let mut h_cand_p = vec![0i32; m_c1 * cand_topk_blocks];
+        let mut h_tk_c = vec![0i32; m_c1 * topk_row];
+        let mut h_tk_p = vec![0i32; m_c1 * topk_row];
+        cand_c.copy_to_host(&mut h_cand_c, &stream).unwrap();
+        cand_p.copy_to_host(&mut h_cand_p, &stream).unwrap();
+        tk_c.copy_to_host(&mut h_tk_c, &stream).unwrap();
+        tk_p.copy_to_host(&mut h_tk_p, &stream).unwrap();
+        stream.sync().unwrap();
+        assert_eq!(h_cand_c, h_cand_p, "518k cand_mode=1 cand_blocks mismatch");
+        assert_eq!(h_tk_c, h_tk_p, "518k cand_mode=1 topk_idxs mismatch");
+        for &needle in &[51_810i32, 259_054i32, 466_297i32] {
+            let last_row = &h_tk_p[(m_c1 - 1) * topk_row..m_c1 * topk_row];
+            assert!(
+                last_row[window_size..].contains(&(1024 + needle)),
+                "518k cand_mode=1 missed needle {needle}"
+            );
+        }
+
+        let score_stride_c2 = cand_topk_blocks * cand_block_size; // 2048
+        check_cuda(
+            // SAFETY: all device/UVA buffers are live and sized for m_c1 tokens in cand_mode=2.
+            unsafe {
+                ffi::ds_indexer_score_topk_candidates_ring_strided_fp4(
+                    q_d.as_ptr(),
+                    w_d.as_ptr(),
+                    contig_idx_k.as_ptr(),
+                    pos_d.as_ptr(),
+                    slot_d.as_ptr(),
+                    score_ws.as_mut_ptr(),
+                    cand_sc_ws.as_mut_ptr(),
+                    cand_c.as_mut_ptr(),
+                    tk_c.as_mut_ptr(),
+                    d32(m_c1),
+                    d32(window_size),
+                    1024,
+                    d32(index_topk),
+                    1,
+                    d32(max_comp_len),
+                    d32(score_stride_c2),
+                    d32(max_cand_blocks),
+                    d32(cand_stride_c1),
+                    d32(cand_topk_blocks),
+                    d32(cand_block_size),
+                    2,
+                    d32(n_idx_heads),
+                    d32(idx_dim),
+                    stream.raw(),
+                )
+            },
+            "idx_518k_m2_contig",
+        )
+        .unwrap();
+        check_cuda(
+            // SAFETY: all device/UVA buffers are live and sized for m_c1 tokens in cand_mode=2.
+            unsafe {
+                ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
+                    q_d.as_ptr(),
+                    w_d.as_ptr(),
+                    paged_idx_k.as_ptr(),
+                    pt_uva.as_ptr(),
+                    d32(max_pages),
+                    pos_d.as_ptr(),
+                    slot_d.as_ptr(),
+                    score_ws.as_mut_ptr(),
+                    cand_sc_ws.as_mut_ptr(),
+                    cand_p.as_mut_ptr(),
+                    tk_p.as_mut_ptr(),
+                    d32(m_c1),
+                    d32(window_size),
+                    1024,
+                    d32(index_topk),
+                    1,
+                    d32(max_comp_len),
+                    d32(score_stride_c2),
+                    d32(max_cand_blocks),
+                    d32(cand_stride_c1),
+                    d32(cand_topk_blocks),
+                    d32(cand_block_size),
+                    2,
+                    d32(n_idx_heads),
+                    d32(idx_dim),
+                    stream.raw(),
+                )
+            },
+            "idx_518k_m2_paged",
+        )
+        .unwrap();
+        tk_c.copy_to_host(&mut h_tk_c, &stream).unwrap();
+        tk_p.copy_to_host(&mut h_tk_p, &stream).unwrap();
+        stream.sync().unwrap();
+        assert_eq!(h_tk_c, h_tk_p, "518k cand_mode=2 topk_idxs mismatch");
+        for &needle in &[51_810i32, 259_054i32, 466_297i32] {
+            let last_row = &h_tk_p[(m_c1 - 1) * topk_row..m_c1 * topk_row];
+            assert!(
+                last_row[window_size..].contains(&(1024 + needle)),
+                "518k cand_mode=2 missed needle {needle}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "384-expert 2-chunk staged cold MoE differential test")]
+    fn gb300_group_moe_384_staged_cold_accum_exact() {
+        let dev = Gb300Device::init().expect("init GB300 SM103");
+        let stream = dev.create_stream().expect("stream");
+        let swap_stream = dev.create_stream().expect("swap_stream");
+        let mut rng = SplitMix64(0x3840_C01D_CAFE_1234);
+
+        let hidden = 5120usize;
+        let inter = 2304usize;
+        let topk = 6usize;
+        let n_exp = 384usize;
+        let chunk_ms = [8192usize, 6891usize];
+        let max_m = 8192usize;
+
+        let w1_bytes = inter * (hidden / 2);
+        let w1_sc_bytes = inter * (hidden / 32);
+        let w2_bytes = hidden * (inter / 2);
+        let w2_sc_bytes = hidden * (inter / 32);
+        let exp_stride = w1_bytes + w1_sc_bytes + w2_bytes + w2_sc_bytes + w1_bytes + w1_sc_bytes;
+        assert_eq!(exp_stride, 18_800_640);
+
+        let n_templates = 16usize;
+        let mut uva_slab = UvaAtsBuf::<u8>::alloc(n_templates * exp_stride).unwrap();
+        let _ = uva_slab.bind_range_node0(0, n_templates * exp_stride);
+        {
+            let sl = uva_slab.as_mut_slice();
+            for t in 0..n_templates {
+                let tb = u8::try_from(t).unwrap();
+                let base = t * exp_stride;
+                let w1_off = base;
+                let w1_sc_off = w1_off + w1_bytes;
+                let w2_off = w1_sc_off + w1_sc_bytes;
+                let w2_sc_off = w2_off + w2_bytes;
+                let w3_off = w2_sc_off + w2_sc_bytes;
+                let w3_sc_off = w3_off + w1_bytes;
+                let pat1 = (tb.wrapping_mul(3) & 0x07) | (((tb.wrapping_mul(5) + 1) & 0x07) << 4);
+                let pat2 = (tb.wrapping_mul(7) & 0x07) | (((tb.wrapping_mul(2) + 2) & 0x07) << 4);
+                let pat3 = (tb.wrapping_mul(11) & 0x07) | (((tb.wrapping_mul(3) + 1) & 0x07) << 4);
+                sl[w1_off..w1_sc_off].fill(pat1);
+                sl[w1_sc_off..w2_off].fill(125 + (tb & 3));
+                sl[w2_off..w2_sc_off].fill(pat2);
+                sl[w2_sc_off..w3_off].fill(125 + ((tb + 1) & 3));
+                sl[w3_off..w3_sc_off].fill(pat3);
+                sl[w3_sc_off..base + exp_stride].fill(125 + ((tb + 2) & 3));
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        let mut hbm_mask_h = [0u64; 6];
+        let mut ptrs_h = Vec::with_capacity(n_exp);
+        let mut backing_slot = vec![0usize; n_exp];
+        for (e, slot_out) in backing_slot.iter_mut().enumerate() {
+            let is_hbm = (e % 3) != 0;
+            if is_hbm {
+                hbm_mask_h[e >> 6] |= 1u64 << (e & 63);
+            }
+            let t = e % n_templates;
+            *slot_out = t;
+            // SAFETY: pointer inside live uva_slab.
+            let base = unsafe { uva_slab.as_ptr().add(t * exp_stride) };
+            let w1 = base;
+            // SAFETY: offset stays inside template t of uva_slab.
+            let w1_sc = unsafe { w1.add(w1_bytes) };
+            // SAFETY: offset stays inside template t of uva_slab.
+            let w2 = unsafe { w1_sc.add(w1_sc_bytes) };
+            // SAFETY: offset stays inside template t of uva_slab.
+            let w2_sc = unsafe { w2.add(w2_bytes) };
+            // SAFETY: offset stays inside template t of uva_slab.
+            let w3 = unsafe { w2_sc.add(w2_sc_bytes) };
+            // SAFETY: offset stays inside template t of uva_slab.
+            let w3_sc = unsafe { w3.add(w1_bytes) };
+            ptrs_h.push(ffi::DsMxfp4ExpertPtrs {
+                w1,
+                w1_scale: w1_sc,
+                w2,
+                w2_scale: w2_sc,
+                w3,
+                w3_scale: w3_sc,
+                is_hbm: i32::from(is_hbm),
+            });
+        }
+        let ptrs_d = DeviceBuf::from_slice(&ptrs_h, &stream).unwrap();
+        let hbm_mask_d = DeviceBuf::from_slice(&hbm_mask_h, &stream).unwrap();
+
+        let mut a_devs = Vec::new();
+        let mut idx_devs = Vec::new();
+        let mut w_devs = Vec::new();
+        for (ci, &m) in chunk_ms.iter().enumerate() {
+            let a_h: Vec<u16> = (0..m * hidden)
+                .map(|i| {
+                    let v = f32::from(u16::try_from((i * 17 + m) % 31).unwrap());
+                    bf16::from_f32((v - 15.0) * 0.05).to_bits()
+                })
+                .collect();
+            let mut idx_h = Vec::with_capacity(m * topk);
+            let mut w_h = Vec::with_capacity(m * topk);
+            for tok in 0..m {
+                for r in 0..topk {
+                    let e = if r == 0 && tok < 600 {
+                        if ci == 0 { 3 } else { 6 }
+                    } else {
+                        let raw = (usize::try_from(rng.next_u64() % u64::try_from(n_exp - 40).unwrap()).unwrap()
+                            + tok * 7
+                            + r * 53)
+                            % (n_exp - 40);
+                        if ci == 0 { raw } else { raw + 40 }
+                    };
+                    idx_h.push(d32(e));
+                    w_h.push(0.1 + 0.05 * f32::from(u8::try_from(r).unwrap()));
+                }
+            }
+            a_devs.push(DeviceBuf::from_slice(&a_h, &stream).unwrap());
+            idx_devs.push(DeviceBuf::from_slice(&idx_h, &stream).unwrap());
+            w_devs.push(DeviceBuf::from_slice(&w_h, &stream).unwrap());
+        }
+
+        let mut act_ws =
+            DeviceBuf::<u16>::alloc(max_m * topk * (inter + (inter >> 5)).div_ceil(2)).unwrap();
+
+        let mut ref_outs = Vec::new();
+        for (g, &m) in chunk_ms.iter().enumerate() {
+            let mut a_ws =
+                DeviceBuf::<u16>::alloc((m * (hidden + (hidden >> 5))).div_ceil(2)).unwrap();
+            let mut g_ws = DeviceBuf::<i32>::alloc(65_536).unwrap();
+            let mut c_meta = UvaPinnedBuf::<i32>::alloc(1 + 3 * n_exp).unwrap();
+            let mut partials = DeviceBuf::<f32>::alloc(m * topk * hidden).unwrap();
+            let ev_r = CudaEvent::new().unwrap();
+            check_cuda(
+                // SAFETY: all device/UVA buffers are live and sized for m tokens on stream.
+                unsafe {
+                    ffi::ds_moe_prefill_mxfp4_prepare_and_hbm_partials(
+                        a_devs[g].as_ptr(),
+                        ptrs_d.as_ptr(),
+                        hbm_mask_d.as_ptr(),
+                        idx_devs[g].as_ptr(),
+                        w_devs[g].as_ptr(),
+                        a_ws.as_mut_ptr(),
+                        act_ws.as_mut_ptr(),
+                        partials.as_mut_ptr(),
+                        g_ws.as_mut_ptr(),
+                        c_meta.as_mut_ptr(),
+                        ev_r.raw(),
+                        d32(m),
+                        d32(topk),
+                        d32(n_exp),
+                        d32(hidden),
+                        d32(inter),
+                        10.0,
+                        stream.raw(),
+                    )
+                },
+                "ref384_hbm",
+            )
+            .unwrap();
+            ev_r.sync().unwrap();
+            let n_uva = uz(c_meta.as_slice()[0]);
+            assert!(n_uva > 0);
+            let ts = c_meta.as_slice()[1 + n_exp];
+            let te = c_meta.as_slice()[1 + 2 * n_exp + (n_uva - 1)];
+            check_cuda(
+                // SAFETY: all device/UVA buffers are live and sized for m tokens on stream.
+                unsafe {
+                    ffi::ds_moe_prefill_mxfp4_cold_range_partials(
+                        a_ws.as_ptr(),
+                        ptrs_d.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        w_devs[g].as_ptr(),
+                        act_ws.as_mut_ptr(),
+                        partials.as_mut_ptr(),
+                        g_ws.as_ptr(),
+                        ts,
+                        te,
+                        d32(m),
+                        d32(topk),
+                        d32(hidden),
+                        d32(inter),
+                        10.0,
+                        stream.raw(),
+                    )
+                },
+                "ref384_cold",
+            )
+            .unwrap();
+            let mut p_host = vec![0.0f32; m * topk * hidden];
+            partials.copy_to_host(&mut p_host, &stream).unwrap();
+            stream.sync().unwrap();
+            let mut sampled = Vec::new();
+            for tok in (0..m).step_by(64) {
+                for d_i in (0..hidden).step_by(64) {
+                    let mut acc = 0.0f32;
+                    for s in 0..topk {
+                        acc += p_host[(tok * topk + s) * hidden + d_i];
+                    }
+                    sampled.push(acc);
+                }
+            }
+            ref_outs.push(sampled);
+        }
+
+        let num_banks = 2usize;
+        let per_bank = 16usize;
+        let stage_slab = DeviceBuf::<u8>::alloc(num_banks * per_bank * exp_stride).unwrap();
+        let ev_routes = CudaEvent::new().unwrap();
+        let ev_dma = [CudaEvent::new().unwrap(), CudaEvent::new().unwrap()];
+        let ev_comp = [CudaEvent::new().unwrap(), CudaEvent::new().unwrap()];
+        let mut bank_used = [false, false];
+
+        let mut a_ws_g = Vec::new();
+        let mut g_ws_g = Vec::new();
+        let mut c_meta_g = Vec::new();
+        let mut acc_g = Vec::new();
+        for &m in &chunk_ms {
+            a_ws_g.push(
+                DeviceBuf::<u16>::alloc((m * (hidden + (hidden >> 5))).div_ceil(2)).unwrap(),
+            );
+            g_ws_g.push(DeviceBuf::<i32>::alloc(65_536).unwrap());
+            c_meta_g.push(UvaPinnedBuf::<i32>::alloc(1 + 3 * n_exp).unwrap());
+            let mut acc = DeviceBuf::<f32>::alloc(m * hidden).unwrap();
+            acc.zero_async(&stream).unwrap();
+            acc_g.push(acc);
+        }
+        for (g, &m) in chunk_ms.iter().enumerate() {
+            let r_ev = if g == 1 { ev_routes.raw() } else { std::ptr::null_mut() };
+            check_cuda(
+                // SAFETY: all device/UVA buffers are live and sized for m tokens on stream.
+                unsafe {
+                    ffi::ds_moe_prefill_mxfp4_prepare_and_hbm_accum(
+                        a_devs[g].as_ptr(),
+                        ptrs_d.as_ptr(),
+                        hbm_mask_d.as_ptr(),
+                        idx_devs[g].as_ptr(),
+                        w_devs[g].as_ptr(),
+                        a_ws_g[g].as_mut_ptr(),
+                        act_ws.as_mut_ptr(),
+                        acc_g[g].as_mut_ptr(),
+                        g_ws_g[g].as_mut_ptr(),
+                        c_meta_g[g].as_mut_ptr(),
+                        r_ev,
+                        d32(m),
+                        d32(topk),
+                        d32(n_exp),
+                        d32(hidden),
+                        d32(inter),
+                        10.0,
+                        stream.raw(),
+                    )
+                },
+                "grp384_hbm",
+            )
+            .unwrap();
+        }
+        ev_routes.sync().unwrap();
+
+        let mut curs = [0usize; 2];
+        let lens = [uz(c_meta_g[0].as_slice()[0]), uz(c_meta_g[1].as_slice()[0])];
+        let mut union_cold: Vec<(i32, [(i32, i32); 2])> = Vec::new();
+        loop {
+            let mut min_e: Option<i32> = None;
+            for g in 0..2 {
+                if curs[g] < lens[g] {
+                    let e = c_meta_g[g].as_slice()[1 + curs[g]];
+                    min_e = Some(min_e.map_or(e, |c| c.min(e)));
+                }
+            }
+            let Some(e_id) = min_e else { break };
+            let mut tiles = [(0i32, 0i32); 2];
+            for g in 0..2 {
+                if curs[g] < lens[g] && c_meta_g[g].as_slice()[1 + curs[g]] == e_id {
+                    let u = curs[g];
+                    tiles[g] = (
+                        c_meta_g[g].as_slice()[1 + n_exp + u],
+                        c_meta_g[g].as_slice()[1 + 2 * n_exp + u],
+                    );
+                    curs[g] += 1;
+                }
+            }
+            union_cold.push((e_id, tiles));
+        }
+
+        let mut u_idx = 0usize;
+        let mut cursor = 0usize;
+        while u_idx < union_cold.len() {
+            let b_end = (u_idx + per_bank).min(union_cold.len());
+            let batch = &union_cold[u_idx..b_end];
+            let b_len = batch.len();
+            let bank = cursor % num_banks;
+            cursor += 1;
+            if bank_used[bank] {
+                ev_comp[bank].wait_on(&swap_stream).unwrap();
+            }
+            // SAFETY: bank * per_bank * exp_stride stays inside live stage_slab.
+            let bank_base = unsafe { stage_slab.as_ptr().add(bank * per_bank * exp_stride) };
+            let mut se = [-1i32; 16];
+            for (j, &(e_id, _)) in batch.iter().enumerate() {
+                se[j] = e_id;
+                let t = backing_slot[uz(e_id)];
+                // SAFETY: j < per_bank stays inside bank_base.
+                let dst_p = unsafe { bank_base.cast_mut().add(j * exp_stride) };
+                // SAFETY: t < n_templates stays inside uva_slab.
+                let src_p = unsafe { uva_slab.as_ptr().add(t * exp_stride) };
+                check_cuda(
+                    // SAFETY: dst_p and src_p are non-overlapping live buffers of exp_stride bytes.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_h2d(
+                            dst_p.cast(),
+                            src_p.cast(),
+                            exp_stride,
+                            swap_stream.raw(),
+                        )
+                    },
+                    "grp384_stage_h2d",
+                )
+                .unwrap();
+            }
+            ev_dma[bank].record(&swap_stream).unwrap();
+            ev_dma[bank].wait_on(&stream).unwrap();
+            for (g, &m) in chunk_ms.iter().enumerate() {
+                let mut range: Option<(i32, i32)> = None;
+                for &(_, tiles) in batch {
+                    let (ts, te) = tiles[g];
+                    if te > ts {
+                        range = Some(match range {
+                            None => (ts, te),
+                            Some((rs, re)) => {
+                                assert_eq!(re, ts);
+                                (rs, te)
+                            }
+                        });
+                    }
+                }
+                if let Some((t_start, t_end)) = range {
+                    check_cuda(
+                        // SAFETY: all device/UVA buffers are live and sized for m tokens on stream.
+                        unsafe {
+                            ffi::ds_moe_prefill_mxfp4_cold_range_accum(
+                                a_ws_g[g].as_ptr(),
+                                ptrs_d.as_ptr(),
+                                bank_base,
+                                se.as_ptr(),
+                                d32(b_len),
+                                w_devs[g].as_ptr(),
+                                act_ws.as_mut_ptr(),
+                                acc_g[g].as_mut_ptr(),
+                                g_ws_g[g].as_ptr(),
+                                t_start,
+                                t_end,
+                                d32(m),
+                                d32(topk),
+                                d32(hidden),
+                                d32(inter),
+                                10.0,
+                                stream.raw(),
+                            )
+                        },
+                        "grp384_cold_accum",
+                    )
+                    .unwrap();
+                }
+            }
+            ev_comp[bank].record(&stream).unwrap();
+            bank_used[bank] = true;
+            u_idx = b_end;
+        }
+
+        for (g, &m) in chunk_ms.iter().enumerate() {
+            let mut got = vec![0.0f32; m * hidden];
+            acc_g[g].copy_to_host(&mut got, &stream).unwrap();
+            stream.sync().unwrap();
+            let mut max_diff = 0.0f32;
+            let mut idx_s = 0usize;
+            for tok in (0..m).step_by(64) {
+                for d_i in (0..hidden).step_by(64) {
+                    let diff = (got[tok * hidden + d_i] - ref_outs[g][idx_s]).abs();
+                    max_diff = max_diff.max(diff);
+                    idx_s += 1;
+                }
+            }
+            assert!(
+                max_diff <= 1e-2,
+                "chunk {g} (m={m}) 384-expert staged cold accum diverged: max_diff={max_diff}"
+            );
+        }
+    }
 }

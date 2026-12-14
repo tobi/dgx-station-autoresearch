@@ -301,28 +301,90 @@ impl DeepSeekTokenizer {
 
 impl TokenizerEncoder for DeepSeekTokenizer {
     fn encode_ids(&self, text: &str, special_ranges: &[Range<usize>]) -> Result<Vec<u32>, String> {
-        let mut regions = Vec::with_capacity(special_ranges.len() + 1);
-        let mut start = 0;
+        const PAR_CHUNK_BYTES: usize = 32 * 1024;
+        enum WorkItem<'a> {
+            Special(u32),
+            Text(&'a str),
+        }
+
+        let mut items: Vec<WorkItem<'_>> = Vec::with_capacity(special_ranges.len() * 2 + 8);
+        let mut text_bytes = 0usize;
+        let mut text_items = 0usize;
+        let mut start = 0usize;
+
         for range in special_ranges {
-            regions.push(&text[start..range.start]);
+            let slice = &text[start..range.start];
+            if !slice.is_empty() {
+                text_bytes += slice.len();
+                if slice.len() > PAR_CHUNK_BYTES {
+                    for chunk in split_exact_bpe_chunks(slice, PAR_CHUNK_BYTES) {
+                        if !chunk.is_empty() {
+                            items.push(WorkItem::Text(chunk));
+                            text_items += 1;
+                        }
+                    }
+                } else {
+                    items.push(WorkItem::Text(slice));
+                    text_items += 1;
+                }
+            }
+            let spelling = &text[range.start..range.end];
+            let id = self.added_vocab.get(spelling).copied().ok_or_else(|| {
+                format!("special token {spelling:?} is not in the added vocabulary")
+            })?;
+            items.push(WorkItem::Special(id));
             start = range.end;
         }
-        regions.push(&text[start..]);
+        let tail = &text[start..];
+        if !tail.is_empty() {
+            text_bytes += tail.len();
+            if tail.len() > PAR_CHUNK_BYTES {
+                for chunk in split_exact_bpe_chunks(tail, PAR_CHUNK_BYTES) {
+                    if !chunk.is_empty() {
+                        items.push(WorkItem::Text(chunk));
+                        text_items += 1;
+                    }
+                }
+            } else {
+                items.push(WorkItem::Text(tail));
+                text_items += 1;
+            }
+        }
 
-        let encodings = self
-            .plain
-            .encode_batch_fast(regions, false)
-            .map_err(|e| format!("plain-text batch tokenize failed: {e}"))?;
+        if text_items >= 2 && text_bytes >= PAR_CHUNK_BYTES {
+            let parts: Result<Vec<Vec<u32>>, String> = items
+                .par_iter()
+                .map(|item| match *item {
+                    WorkItem::Special(id) => Ok(vec![id]),
+                    WorkItem::Text(s) => {
+                        let enc = self
+                            .plain
+                            .encode(s, false)
+                            .map_err(|e| format!("plain-text parallel tokenize failed: {e}"))?;
+                        Ok(enc.get_ids().to_vec())
+                    }
+                })
+                .collect();
+            let parts = parts?;
+            let total_len: usize = parts.iter().map(Vec::len).sum();
+            let mut ids = Vec::with_capacity(total_len);
+            for part in parts {
+                ids.extend_from_slice(&part);
+            }
+            return Ok(ids);
+        }
 
-        let mut ids = Vec::new();
-        for (idx, enc) in encodings.into_iter().enumerate() {
-            ids.extend_from_slice(enc.get_ids());
-            if let Some(range) = special_ranges.get(idx) {
-                let spelling = &text[range.start..range.end];
-                let id = self.added_vocab.get(spelling).copied().ok_or_else(|| {
-                    format!("special token {spelling:?} is not in the added vocabulary")
-                })?;
-                ids.push(id);
+        let mut ids = Vec::with_capacity(text_bytes / 3 + special_ranges.len() + 8);
+        for item in items {
+            match item {
+                WorkItem::Special(id) => ids.push(id),
+                WorkItem::Text(s) => {
+                    let enc = self
+                        .plain
+                        .encode(s, false)
+                        .map_err(|e| format!("plain-text tokenize failed: {e}"))?;
+                    ids.extend_from_slice(enc.get_ids());
+                }
             }
         }
         Ok(ids)
@@ -404,6 +466,65 @@ impl IncrementalDecoder {
             out
         } else {
             String::new()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn encode_rendered_parallel_matches_single_region_and_benchmarks() {
+        let model_dir = std::path::Path::new(
+            "/home/tobi/src/deepseek-scratch/models/deepseek-4.1-flash-1214",
+        );
+        if !model_dir.exists() {
+            return;
+        }
+        let tok = DeepSeekTokenizer::from_model_dir(model_dir).expect("load tokenizer");
+        let rec = "Log 0464cb-000001: subsystem=telemetry cluster=us-east state=nominal latency=1234us sequence=56789 digest=deadbeef\n";
+        for &(label, reps) in &[("15k", 415usize), ("518k", 14_000usize)] {
+            let mut prompt = String::with_capacity(reps * rec.len() + 64);
+            let bos = "<｜begin▁of▁sentence｜>";
+            let usr = "<｜User｜>";
+            let asst = "<｜Assistant｜>";
+            let r0 = 0..bos.len();
+            prompt.push_str(bos);
+            let r1 = prompt.len()..prompt.len() + usr.len();
+            prompt.push_str(usr);
+            for i in 0..reps {
+                prompt.push_str(&rec.replace("000001", &format!("{i:06}")));
+            }
+            let r2 = prompt.len()..prompt.len() + asst.len();
+            prompt.push_str(asst);
+            let special_ranges = vec![r0, r1, r2];
+
+            let t0 = Instant::now();
+            let ids_par = tok.encode_ids(&prompt, &special_ranges).expect("encode_ids");
+            let ms_par = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t1 = Instant::now();
+            let mut ids_ref = Vec::with_capacity(ids_par.len());
+            let mut start = 0usize;
+            for r in &special_ranges {
+                let enc = tok.plain.encode(&prompt[start..r.start], false).expect("ref");
+                ids_ref.extend_from_slice(enc.get_ids());
+                ids_ref.push(tok.added_vocab[&prompt[r.start..r.end]]);
+                start = r.end;
+            }
+            let enc_tail = tok.plain.encode(&prompt[start..], false).expect("ref tail");
+            ids_ref.extend_from_slice(enc_tail.get_ids());
+            let ms_ref = t1.elapsed().as_secs_f64() * 1000.0;
+
+            eprintln!(
+                "[{label}] tokens={} bytes={}: parallel encode_ids={ms_par:.1}ms vs single-thread={ms_ref:.1}ms (speedup={:.1}x)",
+                ids_par.len(),
+                prompt.len(),
+                ms_ref / ms_par.max(0.001)
+            );
+            assert_eq!(ids_par, ids_ref, "{label} parallel vs single-thread mismatch");
         }
     }
 }

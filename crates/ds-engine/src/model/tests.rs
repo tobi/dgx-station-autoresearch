@@ -779,3 +779,161 @@
             false
         ));
     }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "4-layer real-weight prefill_group vs prefill_chunk regression test")]
+    fn gb300_prefill_group_vs_chunk_equivalence() {
+        let model_dir = std::path::Path::new("/home/tobi/src/deepseek-scratch/models/deepseek-4.1-flash-1214");
+        if !model_dir.exists() {
+            eprintln!("skipping: {} not found", model_dir.display());
+            return;
+        }
+        let store = SafetensorsStore::open(model_dir, 12).expect("open safetensors");
+        let mut runner = Gb300ModelRunner::load_single_layer_probe(&store, 2).expect("load probe");
+
+        // Load Layer 2 (with real compressor + indexer -> writes paged_kv[0] & d_active_topk_idxs)
+        // and Layer 3 (no indexer, compress_ratio=2 -> REUSES Layer 2's d_active_topk_idxs!).
+        let mut staging = UvaPinnedBuf::<u8>::alloc(12 * EXP_STRIDE).expect("staging");
+        let (mut l2, _, _) = load_layer_slabs(
+            &store, 2, 16, 12, None, &mut staging, &runner.stream, &mut |_| {},
+        )
+        .expect("load layer 2");
+        l2.compressor = Some(CompressorWeights {
+            ratio: 2,
+            kv_src_idx: 0,
+            wkv: load_u16_hbm(&store, "layers.2.attn.compressor.wkv.weight", &runner.stream).expect("wkv"),
+            wgate: Some(load_u16_hbm(&store, "layers.2.attn.compressor.wgate.weight", &runner.stream).expect("wgate")),
+            norm: load_u16_hbm(&store, "layers.2.attn.compressor.norm.weight", &runner.stream).expect("norm"),
+        });
+        l2.indexer = Some(IndexerWeights {
+            wq_b: load_fp8_hbm(&store, "layers.2.attn.indexer.wq_b", &runner.stream).expect("wq_b"),
+            weights_proj: load_u16_hbm(&store, "layers.2.attn.indexer.weights_proj.weight", &runner.stream).expect("wp"),
+            wk: Some(load_u16_hbm(&store, "layers.2.attn.indexer.wk.weight", &runner.stream).expect("wk")),
+            k_norm: Some(load_u16_hbm(&store, "layers.2.attn.indexer.k_norm.weight", &runner.stream).expect("kn")),
+            ratio: 2,
+            kv_src_idx: 0,
+        });
+        let (l3, _, _) = load_layer_slabs(
+            &store, 3, 16, 12, None, &mut staging, &runner.stream, &mut |_| {},
+        )
+        .expect("load layer 3");
+        assert!(l3.indexer.is_none() && l3.compress_ratio == 2);
+        let (mut l8, _, _) = load_layer_slabs(
+            &store, 8, 16, 12, None, &mut staging, &runner.stream, &mut |_| {},
+        )
+        .expect("load layer 8");
+        l8.compressor = Some(CompressorWeights {
+            ratio: 2,
+            kv_src_idx: 1,
+            wkv: load_u16_hbm(&store, "layers.8.attn.compressor.wkv.weight", &runner.stream).expect("wkv8"),
+            wgate: Some(load_u16_hbm(&store, "layers.8.attn.compressor.wgate.weight", &runner.stream).expect("wgate8")),
+            norm: load_u16_hbm(&store, "layers.8.attn.compressor.norm.weight", &runner.stream).expect("norm8"),
+        });
+        l8.indexer = Some(IndexerWeights {
+            wq_b: load_fp8_hbm(&store, "layers.8.attn.indexer.wq_b", &runner.stream).expect("wq_b8"),
+            weights_proj: load_u16_hbm(&store, "layers.8.attn.indexer.weights_proj.weight", &runner.stream).expect("wp8"),
+            wk: Some(load_u16_hbm(&store, "layers.8.attn.indexer.wk.weight", &runner.stream).expect("wk8")),
+            k_norm: Some(load_u16_hbm(&store, "layers.8.attn.indexer.k_norm.weight", &runner.stream).expect("kn8")),
+            ratio: 2,
+            kv_src_idx: 1,
+        });
+        runner.layers.push(l2);
+        runner.layers.push(l3);
+        runner.layers.push(l8);
+
+        // Synthetic tiny embedding table [64, 5120] BF16 (0.6 MiB)
+        let mut embed_uva = UvaPinnedBuf::<u16>::alloc(64 * ds41::HIDDEN_SIZE).expect("embed");
+        for (i, dst) in embed_uva.as_mut_slice().iter_mut().enumerate() {
+            let v = f32::from(u16::try_from((i * 13) % 29).unwrap());
+            *dst = bf16::from_f32((v - 14.0) * 0.04).to_bits();
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        runner.embed_weight = Some(embed_uva);
+
+        // Full paged KV scratch (4 layers, 2 slots, vocab=1024) + PrefillScratch(max_m=1024)
+        runner.scratch = ScratchBuffers::alloc(4, 2, 1024).expect("scratch");
+        runner.scratch.window_kv.zero_async(&runner.stream).expect("zero win");
+        let mut ps = PrefillScratch::alloc(1024, &runner.stream).expect("prefill_scratch");
+        while ps.group_slots.len() < 2 {
+            ps.group_slots
+                .push(PrefillGroupSlot::alloc(1024).expect("group_slot"));
+        }
+        runner.prefill_scratch = Some(ps);
+        runner.stream.sync().expect("sync init");
+        assert!(
+            runner.max_prefill_group() >= 2,
+            "need >=2 group slots, got {}",
+            runner.max_prefill_group()
+        );
+
+        let tokens: Vec<u32> = (0..1536u32).map(|i| (i * 7 + 3) % 64).collect();
+        let mut rng0 = 42u64;
+        let mut rng1 = 42u64;
+
+        // Slot 0: sequential G=1 chunks [1024, 512]
+        let (_, h0) = runner
+            .forward_real_prefill_chunk(
+                0, 0, &tokens[..1024], Some(&tokens[1024..]), [2, 2, 2],
+                0.0, 1.0, false, 1536, None, None, &mut rng0,
+            )
+            .expect("chunk 0");
+        let (_, h1) = runner
+            .forward_real_prefill_chunk(
+                0, 1024, &tokens[1024..], None, h0,
+                0.0, 1.0, true, 1536, None, None, &mut rng0,
+            )
+            .expect("chunk 1");
+        let mut h_norm_ref = vec![0u16; 1024 * ds41::HIDDEN_SIZE];
+        runner.prefill_scratch.as_ref().unwrap().h_norm.copy_to_host(&mut h_norm_ref, &runner.stream).expect("copy ref");
+        runner.stream.sync().expect("sync ref");
+
+        // Slot 1: layer-major G=2 group [1024, 512] (exercises Layer 2 -> Layer 3 non-indexer
+        // d_active_topk_idxs reuse across BOTH chunk 0 [0..1024] and chunk 1 [1024..1536]!)
+        let (_, hg) = runner
+            .forward_real_prefill_group(
+                1, 0, &tokens, &[1024, 512], None, [2, 2, 2],
+                0.0, 1.0, true, 1536, None, None, &mut rng1,
+            )
+            .expect("group");
+        let mut h_norm_grp = vec![0u16; 1024 * ds41::HIDDEN_SIZE];
+        runner.prefill_scratch.as_ref().unwrap().h_norm.copy_to_host(&mut h_norm_grp, &runner.stream).expect("copy grp");
+        runner.stream.sync().expect("sync grp");
+        assert_eq!(h1, hg);
+
+        // Compare paged_kv[1] (Layer 8 — AFTER Layer 3 reused Layer 2's d_active_topk_idxs!)
+        // Without per-slot d_active_topk_idxs, chunk 0's [0..512] tokens (comp 0..256) are massively
+        // corrupted (~95% of bytes differ); with the fix, >99.9% of bytes match bit-for-bit!
+        let pkv = &runner.scratch.paged_kv[1];
+        let pt = pkv.page_table.as_slice();
+        let max_pages = pkv.max_pages();
+        let c_sl = pkv.compress_kv_pool.as_slice();
+        let mut c0_byte_diffs = 0usize;
+        let mut c1_byte_diffs = 0usize;
+        for comp in 0..768 {
+            let lp = comp >> KV_PAGE_SHIFT;
+            let off = comp & KV_PAGE_MASK;
+            let p0 = usize::try_from(pt[lp]).unwrap();
+            let p1 = usize::try_from(pt[max_pages + lp]).unwrap();
+            let c0 = &c_sl[(p0 * KV_PAGE_SIZE + off) * COMP_KV_BYTES..(p0 * KV_PAGE_SIZE + off + 1) * COMP_KV_BYTES];
+            let c1 = &c_sl[(p1 * KV_PAGE_SIZE + off) * COMP_KV_BYTES..(p1 * KV_PAGE_SIZE + off + 1) * COMP_KV_BYTES];
+            let d = c0.iter().zip(c1).filter(|(a, b)| a != b).count();
+            if comp < 512 { c0_byte_diffs += d; } else { c1_byte_diffs += d; }
+        }
+        let c0_total = 512 * COMP_KV_BYTES;
+        let c1_total = 256 * COMP_KV_BYTES;
+        let max_h_diff = h_norm_ref[..ds41::HIDDEN_SIZE].iter().zip(&h_norm_grp[..ds41::HIDDEN_SIZE])
+            .map(|(&a, &b)| (bf16::from_bits(a).to_f32() - bf16::from_bits(b).to_f32()).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "Layer 8 paged_kv[1] byte diffs: chunk0={c0_byte_diffs}/{c0_total} chunk1={c1_byte_diffs}/{c1_total} max_h_diff={max_h_diff}"
+        );
+        assert!(
+            c0_byte_diffs * 50 < c0_total,
+            "chunk 0 (non-last!) Layer 8 compress_kv diverged after Layer 3 topk reuse: {c0_byte_diffs}/{c0_total}"
+        );
+        assert!(
+            c1_byte_diffs * 50 < c1_total,
+            "chunk 1 (last) Layer 8 compress_kv diverged: {c1_byte_diffs}/{c1_total}"
+        );
+        assert!(max_h_diff <= 5e-2, "final h_norm diverged: {max_h_diff}");
+    }

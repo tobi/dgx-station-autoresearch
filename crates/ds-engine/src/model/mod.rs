@@ -1390,6 +1390,9 @@ pub struct PrefillGroupSlot {
     pub post_mix: DeviceBuf<f32>,
     /// `[max_m, 16]` FP32 `comb_mix` for post-FFN HC combine.
     pub comb_mix: DeviceBuf<f32>,
+    /// `[max_m, SLIDING_WINDOW + INDEX_TOPK]` I32 active sparse attention `topk_idxs` carried across
+    /// non-indexer compressed layers (`3..7`, `9..13`, `15..19`, `21..23`, `25..27`, `29..31`, `33..35`, `37..39`).
+    pub d_active_topk_idxs: DeviceBuf<i32>,
     /// `[1 + 3 * 384]` ATS-pinned cold-expert tile metadata (Grace RAM, 0 HBM).
     pub cold_meta_uva: UvaPinnedBuf<i32>,
     /// Token/pos/slot + Engram gather bank (Grace RAM, 0 HBM).
@@ -1408,7 +1411,8 @@ impl PrefillGroupSlot {
         let weights_bytes = max_m * ds41::NUM_EXPERTS_PER_TOK * 4;
         let group_ws_bytes = 65_536 * 4;
         let mixes_bytes = max_m * (hc + hc + hc * hc) * 4;
-        hc_bytes + ffn_acc_bytes + moe_a_bytes + weights_bytes + group_ws_bytes + mixes_bytes
+        let topk_bytes = max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK) * 4;
+        hc_bytes + ffn_acc_bytes + moe_a_bytes + weights_bytes + group_ws_bytes + mixes_bytes + topk_bytes
     }
 
     fn alloc(max_m: usize) -> Result<Self> {
@@ -1428,6 +1432,7 @@ impl PrefillGroupSlot {
             pre_mix: DeviceBuf::alloc(max_m * hc)?,
             post_mix: DeviceBuf::alloc(max_m * hc)?,
             comb_mix: DeviceBuf::alloc(max_m * hc * hc)?,
+            d_active_topk_idxs: DeviceBuf::alloc(max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?,
             cold_meta_uva,
             input_bank: PrefillInputBank::alloc(max_m)?,
             cand_blocks_uva,

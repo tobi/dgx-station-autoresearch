@@ -895,8 +895,8 @@ impl Gb300ModelRunner {
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 let slot_s = unsafe { slot_l.add(so) };
                 let topk_s =
-                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    unsafe { prefill.d_active_topk_idxs.as_ptr().cast_mut().add(so * topk_row) };
+                    // SAFETY: l_off + so + sub_m <= k <= max_m keeps the sliced pointer inside d_active_topk_idxs.
+                    unsafe { prefill.d_active_topk_idxs.as_ptr().cast_mut().add((l_off + so) * topk_row) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 let cand_s = unsafe { cand_l.add(so * ds41::CANDIDATE_TOPK_BLOCKS) };
 
@@ -2924,9 +2924,13 @@ impl Gb300ModelRunner {
                         let pos_strip = unsafe { pos_l.add(so) };
                         // SAFETY: so + sub_m <= l_k keeps every strip pointer in bounds.
                         let slot_s = unsafe { slot_l.add(so) };
-                        // SAFETY: so + sub_m <= l_k keeps every strip pointer in bounds.
-                        let topk_s =
-                            unsafe { prefill.d_active_topk_idxs.as_ptr().cast_mut().add(so * topk_row) };
+                        // SAFETY: l_off + so + sub_m <= k <= max_m keeps every strip pointer in bounds.
+                        let topk_s = unsafe {
+                            slot.d_active_topk_idxs
+                                .as_ptr()
+                                .cast_mut()
+                                .add((l_off + so) * topk_row)
+                        };
                         // SAFETY: so + sub_m <= l_k keeps every strip pointer in bounds.
                         let cand_s = unsafe { cand_l.add(so * ds41::CANDIDATE_TOPK_BLOCKS) };
 
@@ -3892,7 +3896,9 @@ impl Gb300ModelRunner {
                         }
                     } else {
                         check_cuda(
-                            // SAFETY: non-aliasing live HBM buffers (out_hc = h_b_shared != h_slot_l).
+                            // SAFETY: hc_post_prefill_f32_5120_kernel loads all 4 residual streams
+                            // into registers before writing out_hc (no __restrict__ aliasing), so
+                            // in-place out_hc == h_slot_l is well-defined and eliminates the 320 MiB D2D copy.
                             unsafe {
                                 ffi::ds_hc_post_add_f32_bf16(
                                     std::ptr::null(),
@@ -3900,7 +3906,7 @@ impl Gb300ModelRunner {
                                     h_slot_l,
                                     slot.post_mix.as_ptr(),
                                     slot.comb_mix.as_ptr(),
-                                    h_b_shared,
+                                    h_slot_l,
                                     l_m,
                                     d,
                                     hc,
@@ -3908,18 +3914,6 @@ impl Gb300ModelRunner {
                                 )
                             },
                             "prefill_group_hc_post_ffn_add_f32",
-                        )?;
-                        check_cuda(
-                            // SAFETY: non-overlapping live HBM buffers on stream s.
-                            unsafe {
-                                ffi::ds_cuda_memcpy_d2d(
-                                    h_slot_l.cast(),
-                                    h_b_shared.cast(),
-                                    l_k * hc_u * d_u * 2,
-                                    s,
-                                )
-                            },
-                            "prefill_group_store_ha",
                         )?;
                     }
                 }

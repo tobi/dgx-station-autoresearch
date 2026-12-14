@@ -1504,10 +1504,10 @@ __global__ void hc_post_kernel(
 // - 640 threads (1 CTA/token, 5x fewer CTAs than 128t grid) + native Blackwell fma.rn.f32x2 (FFMA2)!
 __global__ void __launch_bounds__(320, 3) hc_post_prefill_f32_5120_kernel(
     const float* __restrict__ sub_out_f32,
-    const uint16_t* __restrict__ residual,
+    const uint16_t* residual,
     const float* __restrict__ post_mix,
     const float* __restrict__ comb_mix,
-    uint16_t* __restrict__ out_hc) {
+    uint16_t* out_hc) {
     constexpr int DIM = 5120;
     constexpr int DIM8 = 640;
     const int tok = static_cast<int>(blockIdx.y);
