@@ -2,6 +2,16 @@
 //! [`ds_arena::ArenaString`] (`std::alloc::Allocator`) — zero Jinja or template parser overhead.
 
 use anyhow::Result;
+use deepseek_recipe_core::conversation::{
+    Conversation, ReasoningEffort as RecipeReasoningEffort, ResponseFormat as RecipeResponseFormat,
+};
+use deepseek_recipe_core::messages::{InputMessage, ToolCall as RecipeToolCall};
+use deepseek_recipe_core::prompt::Prompt as RecipePrompt;
+use deepseek_recipe_core::tools::{
+    ToolChoice as RecipeToolChoice, ToolDefinition as RecipeToolDefinition,
+};
+use deepseek_recipe_encoding::dsv41::DeepseekV41Encoding;
+use deepseek_recipe_encoding::{PromptEncoding, RenderedPrompt};
 use ds_arena::{ArenaString, BumpArena};
 use ds_config::ds41;
 use serde_json::{Map, Value};
@@ -180,7 +190,7 @@ impl PromptSink for SegmentWriter<'_> {
 }
 
 /// Resolve DeepSeek-V4.1 reasoning effort into `(thinking_enabled, numeric_budget_1_to_100)`,
-/// matching `models/deepseek-4.1-flash-1017/encoding/encoding.py`:
+/// matching `models/deepseek-4.1-flash-1214/encoding/encoding.py`:
 /// - `"none" | "off" | "disabled" | "0"` -> `(false, 0)` (chat mode: `<｜Assistant｜></think>`)
 /// - `"minimal"` -> `(true, 25)`
 /// - `"low"` -> `(true, 50)`
@@ -238,6 +248,173 @@ fn write_v41_request_into<S: PromptSink>(out: &mut S, req: &ResponsesRequest) ->
         out.push_special(THINK_END, THINK_END_TOKEN_ID);
     }
     thinking_enabled
+}
+
+/// Render an `OpenAI` Responses API request into an official DeepSeek-V4.1 [`RenderedPrompt`]
+/// (including 1214 span-aware `special_ranges` and grounding-token boundaries) using
+/// `deepseek-recipe-encoding`.
+///
+/// Returns `(rendered_prompt, thinking_enabled)`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single linear ResponsesRequest -> deepseek-recipe Conversation translation preserving turn order and tool/reasoning mapping"
+)]
+pub fn render_deepseek_v41_prompt(req: &ResponsesRequest) -> (RenderedPrompt, bool) {
+    let (thinking_enabled, effort_budget) = resolve_v41_reasoning_effort(
+        req.reasoning.as_ref().and_then(|r| r.effort.as_deref()),
+    );
+    let reasoning_effort = if thinking_enabled {
+        Some(match effort_budget {
+            0..=50 => RecipeReasoningEffort::Low,
+            51..=80 => RecipeReasoningEffort::High,
+            81..=95 => RecipeReasoningEffort::Xhigh,
+            _ => RecipeReasoningEffort::Max,
+        })
+    } else {
+        None
+    };
+
+    let tool_choice = match req.tool_choice.as_ref().and_then(Value::as_str) {
+        Some("none") => RecipeToolChoice::None,
+        Some("required") => RecipeToolChoice::Required,
+        _ => RecipeToolChoice::Auto,
+    };
+
+    let tools: Vec<RecipeToolDefinition> = req
+        .tools
+        .iter()
+        .filter_map(|t| {
+            let name = t.resolved_name()?.to_string();
+            Some(RecipeToolDefinition {
+                name,
+                description: t.resolved_description().map(str::to_string),
+                parameters: t
+                    .resolved_parameters()
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new())),
+                strict: None,
+                defer_loading: false,
+            })
+        })
+        .collect();
+
+    let mut messages = Vec::new();
+    if let Some(instr) = req.instructions.as_deref()
+        && !instr.is_empty()
+    {
+        messages.push(InputMessage::System {
+            content: RecipePrompt::plain(instr),
+            image_sources: Vec::new(),
+            tools: None,
+        });
+    }
+
+    match &req.input {
+        ResponsesInput::Text(text) => {
+            messages.push(InputMessage::User {
+                content: RecipePrompt::plain(text.as_str()),
+                image_sources: Vec::new(),
+            });
+        }
+        ResponsesInput::Items(items) => {
+            let mut i = 0;
+            while i < items.len() {
+                match &items[i] {
+                    ResponseInputItem::Message { role, content }
+                        if role == "system" || role == "developer" =>
+                    {
+                        let mut text = String::new();
+                        let _ = content.write_text(&mut text);
+                        messages.push(InputMessage::System {
+                            content: RecipePrompt::plain(text),
+                            image_sources: Vec::new(),
+                            tools: None,
+                        });
+                        i += 1;
+                    }
+                    ResponseInputItem::Message { role, content } if role == "user" => {
+                        let mut text = String::new();
+                        let _ = content.write_text(&mut text);
+                        messages.push(InputMessage::User {
+                            content: RecipePrompt::plain(text),
+                            image_sources: Vec::new(),
+                        });
+                        i += 1;
+                    }
+                    ResponseInputItem::FunctionCallOutput { call_id, output, .. } => {
+                        let mut text = String::new();
+                        let _ = output.write_text(&mut text);
+                        messages.push(InputMessage::Tool {
+                            content: RecipePrompt::plain(text),
+                            image_sources: Vec::new(),
+                            tool_call_id: Some(call_id.clone()),
+                        });
+                        i += 1;
+                    }
+                    ResponseInputItem::Reasoning { .. }
+                    | ResponseInputItem::FunctionCall { .. }
+                    | ResponseInputItem::Message { .. } => {
+                        let mut reasoning = String::new();
+                        let mut visible = String::new();
+                        let mut tool_calls = Vec::new();
+                        while i < items.len() {
+                            match &items[i] {
+                                ResponseInputItem::Reasoning {
+                                    content, summary, ..
+                                } => {
+                                    for p in content.iter().chain(summary.iter()) {
+                                        reasoning.push_str(&p.text);
+                                    }
+                                    i += 1;
+                                }
+                                ResponseInputItem::FunctionCall {
+                                    call_id,
+                                    name,
+                                    arguments,
+                                    ..
+                                } => {
+                                    tool_calls.push(RecipeToolCall {
+                                        id: call_id.clone(),
+                                        name: name.clone(),
+                                        arguments: arguments.clone(),
+                                    });
+                                    i += 1;
+                                }
+                                ResponseInputItem::Message { role, content }
+                                    if role == "assistant" =>
+                                {
+                                    if !visible.is_empty() {
+                                        visible.push('\n');
+                                    }
+                                    let _ = content.write_text(&mut visible);
+                                    i += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        messages.push(InputMessage::Assistant {
+                            content: visible,
+                            reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                            tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+                            prefix: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let conversation = Conversation {
+        messages,
+        thinking_mode: thinking_enabled,
+        tools,
+        tool_choice,
+        reasoning_effort,
+        response_format: RecipeResponseFormat::Text,
+    };
+
+    let rendered = DeepseekV41Encoding::new().render_conversation(&conversation);
+    (rendered, thinking_enabled)
 }
 
 /// Format an `OpenAI` Responses API request directly into DeepSeek-V4.1 prompt text

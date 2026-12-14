@@ -1,11 +1,14 @@
 //! Direct `HuggingFace` `tokenizer.json` wrapper with incremental UTF-8 streaming decoder.
 
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
+use deepseek_recipe_encoding::{RenderedPrompt, TokenizerEncoder};
 use rayon::prelude::*;
-use tokenizers::Tokenizer;
+use tokenizers::{AddedVocabulary, Tokenizer};
 
 /// One structured segment of a formatted `DeepSeek`-V4.1 prompt:
 /// either an explicit template-inserted special token ID or an ordinary text byte span
@@ -25,18 +28,6 @@ pub enum PromptSegment {
         /// Exclusive end byte offset in the prompt buffer.
         end: usize,
     },
-}
-
-/// Build a plain BPE tokenizer from `raw_json` with `"added_tokens"` cleared so ordinary text
-/// encoding skips the added-token matcher and can NEVER emit injected control tokens.
-fn build_plain_tokenizer(raw_json: &[u8]) -> Option<Tokenizer> {
-    let mut val: serde_json::Value = serde_json::from_slice(raw_json).ok()?;
-    let obj = val.as_object_mut()?;
-    if let Some(arr) = obj.get_mut("added_tokens").and_then(serde_json::Value::as_array_mut) {
-        arr.clear();
-    }
-    let stripped = serde_json::to_vec(&val).ok()?;
-    Tokenizer::from_bytes(&stripped).ok()
 }
 
 /// Split a long ordinary text span into sub-chunks of ~`target_bytes` strictly at bit-exact
@@ -77,9 +68,10 @@ fn split_exact_bpe_chunks(text: &str, target_bytes: usize) -> Vec<&str> {
 pub struct DeepSeekTokenizer {
     /// The loaded `tokenizer.json` engine (with added/special tokens), shared across requests.
     inner: Arc<Tokenizer>,
-    /// Identical BPE model with `added_tokens` cleared so ordinary text segments encode faster
-    /// and cannot inject control tokens (`<｜User｜>`, `</think>`, `｜DSML｜`, `<｜deepseek_image｜>`).
-    plain_inner: Arc<Tokenizer>,
+    /// Clone of `inner` with its added vocabulary cleared, for encoding plain-text spans.
+    plain: Arc<Tokenizer>,
+    /// Map of added-vocabulary special token spellings to their token IDs.
+    added_vocab: Arc<HashMap<String, u32>>,
 }
 
 impl std::fmt::Debug for DeepSeekTokenizer {
@@ -89,19 +81,33 @@ impl std::fmt::Debug for DeepSeekTokenizer {
 }
 
 impl DeepSeekTokenizer {
+    /// Construct from an already-loaded `Tokenizer`.
+    fn from_tokenizer(tok: Tokenizer) -> Self {
+        let added_vocab: HashMap<String, u32> = tok
+            .get_added_vocabulary()
+            .get_vocab()
+            .iter()
+            .map(|(token, &id)| (token.clone(), id))
+            .collect();
+        let mut plain = tok.clone();
+        plain.with_added_vocabulary(AddedVocabulary::new());
+        Self {
+            inner: Arc::new(tok),
+            plain: Arc::new(plain),
+            added_vocab: Arc::new(added_vocab),
+        }
+    }
+
     /// From model dir.
     ///
     /// # Errors
     /// Returns an error if `tokenizer.json` cannot be read from `model_dir` or does not parse.
     pub fn from_model_dir(model_dir: impl AsRef<Path>) -> Result<Self> {
         let path = model_dir.as_ref().join("tokenizer.json");
-        let raw = std::fs::read(&path)
-            .with_context(|| format!("failed to read tokenizer path: {}", path.display()))?;
-        let tok = Tokenizer::from_bytes(&raw)
-            .map_err(|e| anyhow!("failed to parse {}: {e}", path.display()))?;
-        let inner = Arc::new(tok);
-        let plain_inner = build_plain_tokenizer(&raw).map_or_else(|| Arc::clone(&inner), Arc::new);
-        Ok(Self { inner, plain_inner })
+        let tok = Tokenizer::from_file(&path)
+            .map_err(|e| anyhow!("failed to load {}: {e}", path.display()))
+            .with_context(|| format!("tokenizer path: {}", path.display()))?;
+        Ok(Self::from_tokenizer(tok))
     }
 
     /// From json str.
@@ -112,9 +118,7 @@ impl DeepSeekTokenizer {
         let raw = json.as_bytes();
         let tok = Tokenizer::from_bytes(raw)
             .map_err(|e| anyhow!("failed to parse tokenizer json: {e}"))?;
-        let inner = Arc::new(tok);
-        let plain_inner = build_plain_tokenizer(raw).map_or_else(|| Arc::clone(&inner), Arc::new);
-        Ok(Self { inner, plain_inner })
+        Ok(Self::from_tokenizer(tok))
     }
 
     /// Inner.
@@ -146,7 +150,7 @@ impl DeepSeekTokenizer {
         }
         if text.len() <= PAR_CHUNK_BYTES {
             let enc = self
-                .plain_inner
+                .plain
                 .encode(text, false)
                 .map_err(|e| anyhow!("plain tokenize failed: {e}"))?;
             return Ok(enc.get_ids().to_vec());
@@ -154,7 +158,7 @@ impl DeepSeekTokenizer {
         let chunks = split_exact_bpe_chunks(text, PAR_CHUNK_BYTES);
         if chunks.len() == 1 {
             let enc = self
-                .plain_inner
+                .plain
                 .encode(chunks[0], false)
                 .map_err(|e| anyhow!("plain tokenize failed: {e}"))?;
             return Ok(enc.get_ids().to_vec());
@@ -163,7 +167,7 @@ impl DeepSeekTokenizer {
             .par_iter()
             .map(|chunk| {
                 let enc = self
-                    .plain_inner
+                    .plain
                     .encode(*chunk, false)
                     .map_err(|e| anyhow!("plain tokenize failed: {e}"))?;
                 Ok(enc.get_ids().to_vec())
@@ -224,7 +228,7 @@ impl DeepSeekTokenizer {
                     WorkItem::Special(id) => Ok(vec![*id]),
                     WorkItem::Text(s) => {
                         let enc = self
-                            .plain_inner
+                            .plain
                             .encode(*s, false)
                             .map_err(|e| anyhow!("segment tokenize failed: {e}"))?;
                         Ok(enc.get_ids().to_vec())
@@ -246,7 +250,7 @@ impl DeepSeekTokenizer {
                 WorkItem::Special(id) => out.push(id),
                 WorkItem::Text(s) => {
                     let enc = self
-                        .plain_inner
+                        .plain
                         .encode(s, false)
                         .map_err(|e| anyhow!("segment tokenize failed: {e}"))?;
                     out.extend_from_slice(enc.get_ids());
@@ -254,6 +258,25 @@ impl DeepSeekTokenizer {
             }
         }
         Ok(out)
+    }
+
+    /// Reports whether this tokenizer carries an added-token special vocabulary (false only for
+    /// minimal synthetic test tokenizers with `"added_tokens": []`).
+    #[must_use]
+    pub fn has_added_vocab(&self) -> bool {
+        !self.added_vocab.is_empty()
+    }
+
+    /// Encode a [`RenderedPrompt`] using 1214 span-aware special-token boundaries:
+    /// explicit `special_ranges` map directly to added-vocabulary IDs, while all plain-text
+    /// regions between them are tokenized without the added vocabulary.
+    ///
+    /// # Errors
+    /// Returns an error if any plain-text region fails to encode or a special range is not
+    /// present in the tokenizer's added vocabulary.
+    pub fn encode_rendered(&self, rendered: &RenderedPrompt) -> Result<Vec<u32>> {
+        self.encode_ids(&rendered.prompt, &rendered.special_ranges)
+            .map_err(|e| anyhow!("span-aware tokenize failed: {e}"))
     }
 
     /// Decode all.
@@ -273,6 +296,36 @@ impl DeepSeekTokenizer {
             tokens: Vec::with_capacity(256),
             emitted_bytes: 0,
         }
+    }
+}
+
+impl TokenizerEncoder for DeepSeekTokenizer {
+    fn encode_ids(&self, text: &str, special_ranges: &[Range<usize>]) -> Result<Vec<u32>, String> {
+        let mut regions = Vec::with_capacity(special_ranges.len() + 1);
+        let mut start = 0;
+        for range in special_ranges {
+            regions.push(&text[start..range.start]);
+            start = range.end;
+        }
+        regions.push(&text[start..]);
+
+        let encodings = self
+            .plain
+            .encode_batch_fast(regions, false)
+            .map_err(|e| format!("plain-text batch tokenize failed: {e}"))?;
+
+        let mut ids = Vec::new();
+        for (idx, enc) in encodings.into_iter().enumerate() {
+            ids.extend_from_slice(enc.get_ids());
+            if let Some(range) = special_ranges.get(idx) {
+                let spelling = &text[range.start..range.end];
+                let id = self.added_vocab.get(spelling).copied().ok_or_else(|| {
+                    format!("special token {spelling:?} is not in the added vocabulary")
+                })?;
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 }
 

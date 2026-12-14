@@ -1,4 +1,4 @@
-//! DeepSeek-V4.1-Flash-1017 GPU model loader and SM103 forward executor on DGX Station GB300.
+//! DeepSeek-V4.1-Flash-1214 GPU model loader and SM103 forward executor on DGX Station GB300.
 //!
 //! Uses `ds_cuda::PinnedArena` (`std::alloc::Allocator` over coherent Grace NVLink-C2C UVA RAM)
 //! for zero-churn per-step metadata staging, `HBM3e` for dense + hot experts, Grace UVA for cold
@@ -214,7 +214,7 @@ pub const WINDOW_RING_CAP: usize = 256;
 /// Enables race-free causal multi-token compressor pooling and zero-cost `DSpark` rollback!
 pub const COMP_STATE_RING: usize = 32;
 
-/// Full native DeepSeek-V4.1-Flash-1017 per-request context window (`1,048,576` tokens = 1M).
+/// Full native DeepSeek-V4.1-Flash-1214 per-request context window (`1,048,576` tokens = 1M).
 /// Backed by demand-paged ATS-coherent Grace-C2C UVA native `BF16` compressed MLA KV + Indexer K
 /// (4 KV source layers `[2, 8, 14, 20]`, ratios `[2, 2, 2, 1]` = 3.125 GiB per full 1M stream,
 /// 50.0 GiB virtual across 16 concurrent slots, 0 `HBM3e` cost, zero extra quantization), full 1M
@@ -1945,7 +1945,7 @@ enum IdleWarmupTask {
     PrefillLargeStrip(usize),
 }
 
-/// Real DeepSeek-V4.1-Flash-1017 runner on NVIDIA GB300 SM103.
+/// Real DeepSeek-V4.1-Flash-1214 runner on NVIDIA GB300 SM103.
 #[derive(Debug)]
 pub struct Gb300ModelRunner {
     /// Fixed GB300 `ATS` devic handle the runner owns.
@@ -2914,7 +2914,7 @@ impl DsparkState {
 }
 
 impl Gb300ModelRunner {
-    /// Load a single real DeepSeek-V4.1-Flash-1017 layer (Layer 0, full attention + shared expert +
+    /// Load a single real DeepSeek-V4.1-Flash-1214 layer (Layer 0, full attention + shared expert +
     /// 16 real `MXFP4` experts: 12 in `HBM3e` + 4 in Grace `LPDDR5x` C2C UVA = 75%/25%) using <1.5 GiB HBM!
     /// That 12/4 split is a fixed probe fixture, not a mirror of production residency: production is
     /// `hw::DEFAULT_HOT_EXPERTS_PER_LAYER` = 330/384 (85.9%) and is dynamic at runtime.
@@ -3050,7 +3050,7 @@ impl Gb300ModelRunner {
         })
     }
 
-    /// Load the full 40-layer DeepSeek-V4.1-Flash-1017 checkpoint onto GB300 `HBM3e` + Grace C2C UVA.
+    /// Load the full 40-layer DeepSeek-V4.1-Flash-1214 checkpoint onto GB300 `HBM3e` + Grace C2C UVA.
     /// Requires >= 220 GiB free `HBM3e` (stop `vllm-current.service` first).
     /// # Errors
     ///
@@ -3094,7 +3094,7 @@ impl Gb300ModelRunner {
         let free_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0);
         if free_gib < 215.0 {
             bail!(
-                "Full DeepSeek-V4.1-Flash-1017 requires >=215 GiB free HBM3e on GB300, but only {:.2}/{:.2} GiB is free (another process such as vllm-current.service is holding HBM). Use `--engine probe` or free GB300 HBM first.",
+                "Full DeepSeek-V4.1-Flash-1214 requires >=215 GiB free HBM3e on GB300, but only {:.2}/{:.2} GiB is free (another process such as vllm-current.service is holding HBM). Use `--engine probe` or free GB300 HBM first.",
                 free_gib,
                 size_f64(total_b) / (1024.0 * 1024.0 * 1024.0)
             );
@@ -3384,7 +3384,7 @@ impl Gb300ModelRunner {
             hbm_experts = hbm_total,
             uva_experts = uva_total,
             dspark_enabled = dspark.is_some(),
-            "Loaded full 40-layer DeepSeek-V4.1-Flash-1017 on GB300 SM103"
+            "Loaded full 40-layer DeepSeek-V4.1-Flash-1214 on GB300 SM103"
         );
 
         let engram_table_ptrs = if let Some(ref st) = owned_store {

@@ -20,6 +20,7 @@ use ds_frontend::{
     InputTokensDetails,
     OutputTextPart, OutputTokensDetails, ParsedEvent, ReasoningTextPart, ResponseOutputItem,
     ResponseUsage, ResponsesRequest, ResponsesResponse, encode_deepseek_v41_prompt,
+    render_deepseek_v41_prompt,
 };
 use serde_json::{Value, json};
 use std::fmt::{self, Debug};
@@ -166,7 +167,7 @@ pub(crate) fn error_response(
 /// submission used by both `POST /v1/responses` and `POST /v1/chat/completions`.
 /// Validate the requested sampling parameters (`temperature`, `top_p`) against the model card.
 fn validate_sampling(req: &ResponsesRequest) -> std::result::Result<(f32, f32), HttpResponse> {
-    // DeepSeek-V4.1-Flash-1017 model card recommended defaults: temperature=1.0, top_p=1.0.
+    // DeepSeek-V4.1-Flash-1214 model card recommended defaults: temperature=1.0, top_p=1.0.
     let temperature = req.temperature.unwrap_or(1.0);
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(error_response(
@@ -195,7 +196,20 @@ fn tokenize_prompt(
     state: &AppState,
     req: &ResponsesRequest,
 ) -> std::result::Result<(Vec<u32>, bool), HttpResponse> {
-    // DeepSeek Recipe special-token-safe segmented prompt encoding with parallel BPE.
+    if req.collect_image_urls().is_empty() && state.tokenizer.has_added_vocab() {
+        let (rendered, thinking) = render_deepseek_v41_prompt(req);
+        return match state.tokenizer.encode_rendered(&rendered) {
+            Ok(ids) => Ok((ids, thinking)),
+            Err(e) => Err(error_response(
+                500,
+                format!("tokenization failed: {e}"),
+                "server_error",
+                None,
+                "tokenization_error",
+            )),
+        };
+    }
+    // Multimodal requests keep the arena formatter for image-placeholder expansion.
     let arena = state.arenas.checkout();
     match encode_deepseek_v41_prompt(req, &state.tokenizer, &arena) {
         Ok((ids, thinking)) => Ok((ids, thinking)),
@@ -1536,7 +1550,7 @@ mod tests {
             arenas: ArenaPool::new(256 * 1024, 2, 4),
             served_models: vec![
                 "current".into(),
-                "deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214".into(),
             ],
             usage: None,
         });

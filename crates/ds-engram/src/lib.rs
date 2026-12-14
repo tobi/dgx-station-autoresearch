@@ -20,7 +20,7 @@ use tokenizers::normalizers::{
 use tokenizers::{NormalizedString, Normalizer, Tokenizer};
 
 /// Exact hash multipliers matching `engram.py` (`np.random.default_rng(10007 * layer_id)`)
-/// for DeepSeek-V4.1-Flash-1017 (`engram_layer_ids = [1, 14]`, `engram_compressed_vocab_size = 99092`).
+/// for DeepSeek-V4.1-Flash-1214 (`engram_layer_ids = [1, 14]`, `engram_compressed_vocab_size = 99092`).
 pub const ENGRAM_MULTIPLIERS: [[i64; ds41::ENGRAM_MAX_NGRAM_SIZE]; 2] = [
     [76_632_096_046_245, 4_839_876_093_313, 35_959_672_319_349, 73_987_337_458_391],
     [67_716_810_739_261, 51_510_806_800_915, 30_921_347_202_721, 82_619_226_485_591],
@@ -130,7 +130,7 @@ fn build_layer(seen: &mut HashSet<u64>) -> (LayerPrimes, LayerOffsets, u64) {
 }
 
 impl EngramLayout {
-    /// Build the fixed DeepSeek-V4.1-Flash-1017 prime bucket layout (bit-exact to `engram.py`).
+    /// Build the fixed DeepSeek-V4.1-Flash-1214 prime bucket layout (bit-exact to `engram.py`).
     ///
     /// # Panics
     /// Panics if the checkpoint's compressed vocab size does not fit in `u64`; imppossible for
@@ -775,7 +775,7 @@ mod tests {
     #[test]
     fn engram_prime_layout_matches_checkpoint_rows() {
         let layout = EngramLayout::deepseek_v41();
-        // Verify exact row counts match DeepSeek-V4.1-Flash-1017 config.json!
+        // Verify exact row counts match DeepSeek-V4.1-Flash-1214 config.json!
         assert_eq!(
             usize::try_from(layout.total_rows[0]).expect("layer 0 rows fit usize"),
             ds41::ENGRAM_NUM_EMBEDDINGS[0]

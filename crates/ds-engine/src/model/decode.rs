@@ -336,7 +336,7 @@ impl Gb300ModelRunner {
         Ok(next_tokens)
     }
 
-    /// Execute ONE 100%-exact DeepSeek-V4.1-Flash-1017 inference step with:
+    /// Execute ONE 100%-exact DeepSeek-V4.1-Flash-1214 inference step with:
     /// - Grace-CPU Engram n-gram lookup at layers 1 & 14 (189.1 GiB mmap, 0 HBM!)
     /// - Exact dual `RoPE` (10k SW for L0..1, 160k `YaRN` for L2..39)
     /// - Per-sequence sliding-window KV (`128`), 4-source Compressor, 8-source Lightning Indexer & dual-KV MLA

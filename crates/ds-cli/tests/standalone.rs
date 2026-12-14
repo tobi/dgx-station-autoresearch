@@ -335,11 +335,11 @@ fn invalid_model_entries_fail_before_starting_local_inference() {
             assert!(stderr.contains("symlink"), "{stderr}");
             if matches!(state, "missing" | "broken") {
                 assert!(
-                    stderr.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+                    stderr.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1214"),
                     "{stderr}"
                 );
                 assert!(
-                    stderr.contains("./models/deepseek-4.1-flash-1017"),
+                    stderr.contains("./models/deepseek-4.1-flash-1214"),
                     "{stderr}"
                 );
             } else {
@@ -691,7 +691,7 @@ fn exec_falls_back_to_local_when_no_server_is_available() {
             "--port",
             "0",
             "--model",
-            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
             "--",
             "sh",
             "-c",
@@ -707,7 +707,7 @@ fn exec_falls_back_to_local_when_no_server_is_available() {
     assert_ne!(child_port, 0);
     assert_eq!(
         parts.next().unwrap(),
-        "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214"
     );
 }
 

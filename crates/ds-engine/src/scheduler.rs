@@ -68,7 +68,7 @@ fn seed_sequence_rng(seed: Option<u64>) -> u64 {
     reason = "a new engine mode must be wired into admission, KV and startup here, not wildcarded"
 )]
 pub enum EngineMode {
-    /// Full 40-layer DeepSeek-V4.1-Flash-1017 on GB300 `HBM3e` + Grace C2C UVA.
+    /// Full 40-layer DeepSeek-V4.1-Flash-1214 on GB300 `HBM3e` + Grace C2C UVA.
     Gb300Full,
     /// Real Layer-0 DeepSeek-V4.1 SM103 GPU execution (<1.2 GiB HBM, safe alongside vllm-current).
     Gb300Probe,
@@ -383,7 +383,7 @@ pub struct EngineHandle {
     core: Arc<EngineCore>,
     mode: EngineMode,
     /// Model id the engine reports on `/v1/models` (`current` and
-    /// `deepseek-ai/DeepSeek-V4.1-Flash-1017` both resolve to the loaded checkpoint).
+    /// `deepseek-ai/DeepSeek-V4.1-Flash-1214` both resolve to the loaded checkpoint).
     pub model_name: String,
     /// Concurrent sequences the engine admits before further requests queue.
     pub max_num_seqs: usize,
@@ -1721,7 +1721,7 @@ impl EngineHandle {
                 join: Some(join),
             }),
             mode,
-            model_name: "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
+            model_name: "deepseek-ai/DeepSeek-V4.1-Flash-1214".to_string(),
             max_num_seqs: max_batch,
         })
     }

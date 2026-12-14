@@ -7,9 +7,11 @@ pub mod tokenizer;
 pub mod types;
 pub mod vision;
 
+pub use deepseek_recipe_encoding::RenderedPrompt;
 pub use parser::{DeepSeekV41OutputParser, ParsedEvent, Thinking};
 pub use template::{
     encode_deepseek_v41_prompt, format_deepseek_v41_prompt, format_deepseek_v41_segments,
+    render_deepseek_v41_prompt,
 };
 pub use tokenizer::{DeepSeekTokenizer, IncrementalDecoder, PromptSegment, SpecialTok};
 pub use types::*;

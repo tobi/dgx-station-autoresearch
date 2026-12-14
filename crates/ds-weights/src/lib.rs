@@ -1,6 +1,6 @@
 //! Zero-copy `mmap` safetensors loader and GB300 `HBM3e` / Grace `LPDDR5x` tiered residency planner.
 //!
-//! DeepSeek-V4.1-Flash-1017 ships as 48 safetensors shards (475.24 GiB, 96,085 tensors):
+//! DeepSeek-V4.1-Flash-1214 ships as 48 safetensors shards (475.24 GiB, 96,085 tensors):
 //! - Dense / attention / shared experts / norms / HC / embed / head (~8.2 GiB) -> `HBM3e` pinned
 //! - Hot routed MXFP4 experts (`hw::DEFAULT_HOT_EXPERTS_PER_LAYER` = 330/384 per layer,
 //!   231.1 GiB at `18,800,640 B`/expert) -> `HBM3e` pinned
@@ -56,7 +56,7 @@ use serde::Deserialize;
     reason = "the dtype set is fixed by the checkpoint; a new variant must break every match"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-/// Safetensors on-disk element formats used by the DeepSeek-V4.1-Flash-1017 shards.
+/// Safetensors on-disk element formats used by the DeepSeek-V4.1-Flash-1214 shards.
 pub enum DType {
     /// BF16 brain-float (8 exponent + 8 mantissa bits): dense, attention, embeddings, head.
     BF16,
@@ -153,7 +153,7 @@ struct RawTensorInfo {
     data_offsets: [usize; 2],
 }
 
-/// Zero-copy mmap view across all safetensors shards of DeepSeek-V4.1-Flash-1017.
+/// Zero-copy mmap view across all safetensors shards of DeepSeek-V4.1-Flash-1214.
 pub struct SafetensorsStore {
     model_dir: PathBuf,
     shards: Vec<Mmap>,
@@ -283,7 +283,7 @@ impl SafetensorsStore {
         })
     }
 
-    /// Open the `./models/deepseek-4.1-flash-1017` store with the hardcoded GB300 resident-expert split.
+    /// Open the `./models/deepseek-4.1-flash-1214` store with the hardcoded GB300 resident-expert split.
     ///
     /// # Errors
     ///

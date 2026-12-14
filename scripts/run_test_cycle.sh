@@ -80,8 +80,8 @@ emit_fallback_receipt() {
   git_short="$(timeout --kill-after=1 2 git rev-parse --short HEAD 2>/dev/null || true)"
   git_dirty_bool="null"
   model_snap=""
-  if [[ -L "models/deepseek-4.1-flash-1017" ]]; then
-    model_snap="$(basename "$(readlink models/deepseek-4.1-flash-1017)")"
+  if [[ -L "models/deepseek-4.1-flash-1214" ]]; then
+    model_snap="$(basename "$(readlink models/deepseek-4.1-flash-1214)")"
   fi
 
   local smi_raw="" free_gib="null" used_gib="null" total_gib="null" gpu_src="not measured (skipped near deadline)"
@@ -163,7 +163,7 @@ emit_fallback_receipt() {
         git_sha: (if ($git_sha | length) > 0 then $git_sha else null end),
         git_short_sha: (if ($git_short | length) > 0 then $git_short else null end),
         git_dirty: $git_dirty,
-        model_symlink: "models/deepseek-4.1-flash-1017",
+        model_symlink: "models/deepseek-4.1-flash-1214",
         model_snapshot: (if ($model_snap | length) > 0 then $model_snap else null end)
       },
       stages: {
