@@ -106,6 +106,26 @@ use tracing::info;
 pub(crate) const HBM_HOT_EXPERTS_TARGET: usize =
     ds41::NUM_HIDDEN_LAYERS * ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(12);
 
+/// Estimated `HBM3e` bytes for all 40 backbone layers' non-routed weights (`MLA`, shared `MLP`,
+/// router, norms, indexer, compressor, `Engram`) loaded alongside routed experts.
+const HBM_BACKBONE_DENSE_ESTIMATE_BYTES: usize = 7 * 1024 * 1024 * 1024;
+
+/// Explicit `HBM3e` reserve kept free after the 40 backbone layers finish loading:
+/// covers `128/128` `DSpark-5` `MTP` experts + dense (`~7.5 GiB`), dual 1M `RoPE` (`~0.1 GiB`),
+/// 32k/slot hot `MLA` `KV` + decode scratch (`~3.1 GiB`), `M=8192` prefill scratch + staging
+/// (`~1.5 GiB`), and CUDA graph capture + safety margin (`~0.8 GiB`).
+const HBM_POST_BACKBONE_RESERVE_BYTES: usize = 13 * 1024 * 1024 * 1024;
+
+/// Computes the safe routed-expert `HBM3e` budget from live `device.mem_info()` measured after
+/// `embed`/`norm`/`head` weights are loaded, capped at [`HBM_HOT_EXPERTS_TARGET`].
+/// Trims cold routed experts when external Node-1 allocations reduce free `HBM3e` rather than
+/// starving `DSpark-5`, `M=8192` prefill scratch, or CUDA graph capture.
+pub(crate) fn compute_hbm_expert_budget(free_after_head_bytes: usize) -> usize {
+    let reserved = HBM_BACKBONE_DENSE_ESTIMATE_BYTES + HBM_POST_BACKBONE_RESERVE_BYTES;
+    let avail_for_experts = free_after_head_bytes.saturating_sub(reserved);
+    (avail_for_experts / EXP_STRIDE).min(HBM_HOT_EXPERTS_TARGET)
+}
+
 /// Hard SM103 kernel batch bound (`ARGMAX_MAX_M = 64` in `ds_moe.cu` and 64-entry
 /// shared-memory grouping tables in `ds_moe.cu` / `ds_megakernel.cu` / `ds_cublaslt.cu`).
 pub const MAX_RUNNER_TOKENS: usize = 64;
@@ -3115,23 +3135,37 @@ impl Gb300ModelRunner {
         on_phase("Preparing 40-layer weight staging (HBM + Grace UVA)");
         store.advise_engram_random();
         // Global-optimal water-filling per-layer HBM expert budget from `hot-experts-v1.bin`:
-        // ranks all 40*384 experts globally by observed hit count and pins the top `HBM_HOT_EXPERTS_TARGET`
-        // (12,720 = 40x318, clamped to [256, 384] per layer -> mathematically minimizes total cold
-        // Grace-C2C expert misses across all 40 layers, 100% lossless!).
-        let total_hbm_budget: usize = HBM_HOT_EXPERTS_TARGET;
+        // ranks all 40*384 experts globally by observed hit count and pins up to `HBM_HOT_EXPERTS_TARGET`
+        // (12,720 = 40x318, clamped to [min_hot, 384] per layer), capped dynamically by live
+        // `device.mem_info()` minus our explicit dense + DSpark + prefill + CUDA-graph reserve.
+        let (free_after_head_b, _) = device.mem_info()?;
+        let total_hbm_budget: usize = compute_hbm_expert_budget(free_after_head_b);
+        if total_hbm_budget < HBM_HOT_EXPERTS_TARGET {
+            tracing::warn!(
+                free_after_head_gib = size_f64(free_after_head_b) / (1024.0 * 1024.0 * 1024.0),
+                total_hbm_budget,
+                target_hbm_budget = HBM_HOT_EXPERTS_TARGET,
+                trimmed_experts = HBM_HOT_EXPERTS_TARGET - total_hbm_budget,
+                "Live HBM3e headroom below clean target; trimming cold routed experts to preserve DSpark, M=8192 prefill, and CUDA graphs"
+            );
+        }
         let seed_cache = load_hot_expert_cache(ds41::NUM_HIDDEN_LAYERS, ds41::N_ROUTED_EXPERTS);
-        let mut per_layer_hot = [ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(12);
-            ds41::NUM_HIDDEN_LAYERS];
+        let base_hot = (total_hbm_budget / ds41::NUM_HIDDEN_LAYERS).min(ds41::N_ROUTED_EXPERTS);
+        let rem_hot = total_hbm_budget % ds41::NUM_HIDDEN_LAYERS;
+        let mut per_layer_hot = [base_hot; ds41::NUM_HIDDEN_LAYERS];
+        for slot in per_layer_hot.iter_mut().take(rem_hot) {
+            *slot = (*slot + 1).min(ds41::N_ROUTED_EXPERTS);
+        }
         if let Some(ref counts) = seed_cache {
-            const MIN_HOT: usize = 256;
-            per_layer_hot = [MIN_HOT; ds41::NUM_HIDDEN_LAYERS];
+            let min_hot = 256usize.min(base_hot);
+            per_layer_hot = [min_hot; ds41::NUM_HIDDEN_LAYERS];
             let mut extra: Vec<(u64, usize)> = Vec::with_capacity(
-                ds41::NUM_HIDDEN_LAYERS * (ds41::N_ROUTED_EXPERTS - MIN_HOT),
+                ds41::NUM_HIDDEN_LAYERS * (ds41::N_ROUTED_EXPERTS - min_hot),
             );
             for (lid, row) in counts.iter().enumerate() {
                 let mut sorted = row.clone();
                 sorted.sort_unstable_by(|a, b| b.cmp(a));
-                for &hits in &sorted[MIN_HOT..ds41::N_ROUTED_EXPERTS] {
+                for &hits in &sorted[min_hot..ds41::N_ROUTED_EXPERTS] {
                     extra.push((hits, lid));
                 }
             }
@@ -3139,7 +3173,8 @@ impl Gb300ModelRunner {
                 clippy::unnecessary_sort_by,
                 reason = "the comparator sorts the hottest layer first, and an ascending key sort cannot express that order"
             )]
-            extra.sort_unstable_by(|a, b| b.0.cmp(&a.0));            let rem_budget = total_hbm_budget.saturating_sub(ds41::NUM_HIDDEN_LAYERS * MIN_HOT);
+            extra.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let rem_budget = total_hbm_budget.saturating_sub(ds41::NUM_HIDDEN_LAYERS * min_hot);
             for &(_, lid) in extra.iter().take(rem_budget) {
                 per_layer_hot[lid] += 1;
             }

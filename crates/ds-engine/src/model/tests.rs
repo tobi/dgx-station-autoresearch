@@ -599,3 +599,27 @@
         assert_eq!(capped[0], 2, "seq 0 capped at 1 extra draft");
         assert_eq!(capped.iter().sum::<usize>(), 16, "reallocated budget still fills 16");
     }
+
+    #[test]
+    fn live_hbm_expert_budget_trims_cold_experts_under_pressure() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        // Clean GB300 (~248 GiB free after head_weight): hits full target without over-allocating.
+        assert_eq!(compute_hbm_expert_budget(248 * GIB), HBM_HOT_EXPERTS_TARGET);
+
+        // 10 GiB occupied on Node 1 (~238 GiB free after head_weight): trims cold experts
+        // so DSpark-5 (128/128), M=8192 prefill scratch, and CUDA graphs retain full reserve.
+        let under_10g = compute_hbm_expert_budget(238 * GIB);
+        assert!(under_10g < HBM_HOT_EXPERTS_TARGET);
+        assert!(under_10g > ds41::NUM_HIDDEN_LAYERS * 256);
+        assert!(
+            under_10g * EXP_STRIDE + HBM_BACKBONE_DENSE_ESTIMATE_BYTES + HBM_POST_BACKBONE_RESERVE_BYTES
+                <= 238 * GIB
+        );
+
+        // Extreme low memory saturates cleanly to 0 without underflow.
+        assert_eq!(compute_hbm_expert_budget(0), 0);
+        assert_eq!(
+            compute_hbm_expert_budget(HBM_BACKBONE_DENSE_ESTIMATE_BYTES + HBM_POST_BACKBONE_RESERVE_BYTES),
+            0
+        );
+    }
