@@ -36,6 +36,7 @@ const CU_STEMS = [
 const COMMON_HEADERS = [
   "crates/ds-cuda/csrc/ds_kernels.h",
   "crates/ds-cuda/csrc/ds_common.cuh",
+  "crates/ds-cuda/csrc/ds_pdl.cuh",
 ] as const;
 
 const BUILD_RS_NVCC_FLAGS = [

@@ -190,6 +190,7 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
     int lane = tid & 31;
 
     __shared__ int s_is_last;
+    ds_pdl_wait();
 
     if (blockIdx.x < 384) {
         int row = blockIdx.x;
@@ -496,6 +497,8 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
             }
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 // B = 9..16 Zero-Stall, Zero-Fence FFN-Router + HC Megakernel (2 passes of <=8 tokens -> 0B spills!)
@@ -529,6 +532,7 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
     int lane = tid & 31;
 
     __shared__ int s_is_last;
+    ds_pdl_wait();
 
     if (blockIdx.x < 384) {
         int row = blockIdx.x;
@@ -854,6 +858,8 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
             }
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 template <int M_CONST>
@@ -884,6 +890,7 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_kernel(
     float2 acc[M_CONST];
 #pragma unroll
     for (int m = 0; m < M_CONST; ++m) acc[m] = make_float2(0.0f, 0.0f);
+    ds_pdl_wait();
 
     if (row < 24) {
         const float4* fn4 = reinterpret_cast<const float4*>(
@@ -958,6 +965,8 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_kernel(
                 s_mixes[warp], warp, norm_eps, hc_eps, lane);
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_16_kernel(
@@ -987,6 +996,7 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_16_kernel(
 
     __shared__ float s_w[8][8];
     __shared__ int s_is_last;
+    ds_pdl_wait();
     for (int base_m = 0; base_m < m_tot; base_m += 8) {
         int m_cnt = min(8, m_tot - base_m);
         float2 acc[8];
@@ -1071,6 +1081,8 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_16_kernel(
             }
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 // Zero-fence 128-CTA fused DSpark-5 MoE router megakernel (N=128, topk=3, M=5):
@@ -1098,6 +1110,7 @@ __global__ void __launch_bounds__(256, 4) dspark_router_128_3_megakernel(
     float acc[M_CONST];
 #pragma unroll
     for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
+    ds_pdl_wait();
 
     for (int i = tid; i < 640; i += 256) {
         uint4 bv = mega_ld128_na(br + i);
@@ -1276,6 +1289,8 @@ __global__ void __launch_bounds__(256, 4) dspark_router_128_3_megakernel(
             }
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 extern "C" {
@@ -1296,10 +1311,10 @@ int ds_dspark_router_megakernel(
     if (m != 5) return -1;
     auto st = static_cast<cudaStream_t>(stream);
     DsRouterHcSync* sync = get_router_hc_sync(layer_id);
-    dspark_router_128_3_megakernel<5><<<128, 256, 0, st>>>(
+    return static_cast<int>(ds_launch_pdl(
+        dspark_router_128_3_megakernel<5>, 128, 256, 0, st,
         h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, gate_logits_f32,
-        moe_weights_f32, moe_indices_i32, group_ws, sync, route_scale);
-    return static_cast<int>(cudaGetLastError());
+        moe_weights_f32, moe_indices_i32, group_ws, sync, route_scale));
 }
 
 int ds_ffn_router_hc_megakernel(
@@ -1332,18 +1347,19 @@ int ds_ffn_router_hc_megakernel(
     DsRouterHcSync* sync = get_router_hc_sync(layer_id);
     float* partials = get_mega_hc_partials();
     const int n_ctas = (h_b_hc != nullptr) ? (384 + MEGA_HC_CTAS) : 384;
+    cudaError_t err;
     switch (m) {
-        case 1: ffn_router_hc_megakernel<1><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 2: ffn_router_hc_megakernel<2><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 3: ffn_router_hc_megakernel<3><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 4: ffn_router_hc_megakernel<4><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 5: ffn_router_hc_megakernel<5><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 6: ffn_router_hc_megakernel<6><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 7: ffn_router_hc_megakernel<7><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        case 8: ffn_router_hc_megakernel<8><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        default: ffn_router_hc_megakernel_16<<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, m, route_scale, norm_eps, hc_eps); break;
+        case 1: err = ds_launch_pdl(ffn_router_hc_megakernel<1>, n_ctas, 256, 0, st, h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 2: err = ds_launch_pdl(ffn_router_hc_megakernel<2>, n_ctas, 256, 0, st, h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 3: err = ds_launch_pdl(ffn_router_hc_megakernel<3>, n_ctas, 256, 0, st, h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 4: err = ds_launch_pdl(ffn_router_hc_megakernel<4>, n_ctas, 256, 0, st, h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 5: err = ds_launch_pdl(ffn_router_hc_megakernel<5>, n_ctas, 256, 0, st, h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 6: err = ds_launch_pdl(ffn_router_hc_megakernel<6>, n_ctas, 256, 0, st, h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 7: err = ds_launch_pdl(ffn_router_hc_megakernel<7>, n_ctas, 256, 0, st, h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        case 8: err = ds_launch_pdl(ffn_router_hc_megakernel<8>, n_ctas, 256, 0, st, h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
+        default: err = ds_launch_pdl(ffn_router_hc_megakernel_16, n_ctas, 256, 0, st, h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, m, route_scale, norm_eps, hc_eps); break;
     }
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(err);
 }
 
 static DsRouterHcSync* g_attn_hc_sync = nullptr;
@@ -1372,18 +1388,19 @@ int ds_hc_mixes_sinkhorn_fused_bf16(
     }
     auto st = static_cast<cudaStream_t>(stream);
     DsRouterHcSync* sync = g_attn_hc_sync + (layer_id % MEGA_MAX_LAYERS);
+    cudaError_t err;
     switch (m) {
-        case 1: hc_mixes_sinkhorn_fused_kernel<1><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 2: hc_mixes_sinkhorn_fused_kernel<2><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 3: hc_mixes_sinkhorn_fused_kernel<3><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 4: hc_mixes_sinkhorn_fused_kernel<4><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 5: hc_mixes_sinkhorn_fused_kernel<5><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 6: hc_mixes_sinkhorn_fused_kernel<6><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 7: hc_mixes_sinkhorn_fused_kernel<7><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 8: hc_mixes_sinkhorn_fused_kernel<8><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        default: hc_mixes_sinkhorn_fused_16_kernel<<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, m, norm_eps, hc_eps); break;
+        case 1: err = ds_launch_pdl(hc_mixes_sinkhorn_fused_kernel<1>, MEGA_HC_CTAS, 256, 0, st, x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 2: err = ds_launch_pdl(hc_mixes_sinkhorn_fused_kernel<2>, MEGA_HC_CTAS, 256, 0, st, x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 3: err = ds_launch_pdl(hc_mixes_sinkhorn_fused_kernel<3>, MEGA_HC_CTAS, 256, 0, st, x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 4: err = ds_launch_pdl(hc_mixes_sinkhorn_fused_kernel<4>, MEGA_HC_CTAS, 256, 0, st, x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 5: err = ds_launch_pdl(hc_mixes_sinkhorn_fused_kernel<5>, MEGA_HC_CTAS, 256, 0, st, x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 6: err = ds_launch_pdl(hc_mixes_sinkhorn_fused_kernel<6>, MEGA_HC_CTAS, 256, 0, st, x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 7: err = ds_launch_pdl(hc_mixes_sinkhorn_fused_kernel<7>, MEGA_HC_CTAS, 256, 0, st, x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        case 8: err = ds_launch_pdl(hc_mixes_sinkhorn_fused_kernel<8>, MEGA_HC_CTAS, 256, 0, st, x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
+        default: err = ds_launch_pdl(hc_mixes_sinkhorn_fused_16_kernel, MEGA_HC_CTAS, 256, 0, st, x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, m, norm_eps, hc_eps); break;
     }
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(err);
 }
 
 } // extern "C"

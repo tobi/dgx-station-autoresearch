@@ -27,6 +27,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=csrc/ds_kernels.h");
     println!("cargo:rerun-if-changed=csrc/ds_common.cuh");
+    println!("cargo:rerun-if-changed=csrc/ds_pdl.cuh");
     for f in &cu_files {
         println!("cargo:rerun-if-changed={f}");
     }

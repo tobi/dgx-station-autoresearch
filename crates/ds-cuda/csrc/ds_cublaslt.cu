@@ -87,6 +87,7 @@ __global__ void act_quant_mxfp8_swizzled_kernel(
     if (row >= m || blk >= k_blks) return;
 
     int col8 = (blk << 5) + (slane << 3);
+    ds_pdl_wait();
     uint4 av = __ldg(reinterpret_cast<const uint4*>(
         a_bf16 + static_cast<size_t>(row) * k + col8));
     const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
@@ -122,6 +123,7 @@ __global__ void act_quant_mxfp8_swizzled_kernel(
     if (slane == 0) {
         s_swizzled[swizzle_sf_idx(row, blk, pad_k)] = ue8m0;
     }
+    ds_pdl_trigger();
 }
 
 // Fast block-16 dynamic NVFP4 (E2M1x2 + UE4M3) activation quantizer directly into Blackwell 128x4 layout!
@@ -229,6 +231,7 @@ __global__ void swiglu_stacked_w13_bf16_kernel(
     int row = idx / inter_dim;
     int col = idx - row * inter_dim;
     size_t row_off = static_cast<size_t>(row) * (inter_dim * 2);
+    ds_pdl_wait();
     float g = bf16_to_f32(w13_out[row_off + col]);
     float u = bf16_to_f32(w13_out[row_off + inter_dim + col]);
     if (swiglu_limit > 0.0f) {
@@ -238,6 +241,7 @@ __global__ void swiglu_stacked_w13_bf16_kernel(
     float val = (g / (1.0f + expf(-g))) * u;
     if (row_weight) val *= row_weight[row];
     out_bf16[idx] = f32_to_bf16(val);
+    ds_pdl_trigger();
 }
 
 // Vectorized 4-lane uint4 fused SwiGLU + MXFP8 block-32 swizzled quantizer for shared_w2_aux!
@@ -258,6 +262,7 @@ __global__ void swiglu_stacked_w13_mxfp8_swizzled_kernel(
 
     int col8 = (blk << 5) + (slane << 3);
     size_t row_off = static_cast<size_t>(row) * (inter_dim * 2);
+    ds_pdl_wait();
     uint4 gv = __ldg(reinterpret_cast<const uint4*>(w13_out + row_off + col8));
     uint4 uv = __ldg(reinterpret_cast<const uint4*>(w13_out + row_off + inter_dim + col8));
     const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gv);
@@ -309,6 +314,7 @@ __global__ void swiglu_stacked_w13_mxfp8_swizzled_kernel(
     if (slane == 0) {
         s_swizzled[swizzle_sf_idx(row, blk, pad_k)] = ue8m0;
     }
+    ds_pdl_trigger();
 }
 
 // Persistent cuBLASLt state + 8 worker streams for concurrent HBM+UVA NVFP4 experts!
@@ -548,9 +554,9 @@ int ds_swiglu_stacked_bf16(
     ds_stream_t stream) {
     int total = m * inter_dim;
     if (total <= 0) return 0;
-    swiglu_stacked_w13_bf16_kernel<<<(total + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        w13_out, nullptr, out_bf16, m, inter_dim, swiglu_limit);
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(ds_launch_pdl(
+        swiglu_stacked_w13_bf16_kernel, (total + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream),
+        w13_out, nullptr, out_bf16, m, inter_dim, swiglu_limit));
 }
 
 int ds_swiglu_stacked_mxfp8_aux(
@@ -565,9 +571,9 @@ int ds_swiglu_stacked_mxfp8_aux(
     int pad_k = ((k_blks + 3) / 4) * 4;
     int blks_per_cta = (m >= 32) ? 32 : 8; // 128t for M>=32, 32t for M<=16
     dim3 qgrid((k_blks + blks_per_cta - 1) / blks_per_cta, m);
-    swiglu_stacked_w13_mxfp8_swizzled_kernel<<<qgrid, blks_per_cta * 4, 0, static_cast<cudaStream_t>(stream)>>>(
-        w13_out, lt_ctx().act_fp8_aux, lt_ctx().act_sf_aux, m, inter_dim, pad_k, swiglu_limit);
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(ds_launch_pdl(
+        swiglu_stacked_w13_mxfp8_swizzled_kernel, qgrid, blks_per_cta * 4, 0, static_cast<cudaStream_t>(stream),
+        w13_out, lt_ctx().act_fp8_aux, lt_ctx().act_sf_aux, m, inter_dim, pad_k, swiglu_limit));
 }
 
 int ds_cublaslt_init(void) {
@@ -939,9 +945,9 @@ static int cublaslt_mxfp8_gemm_bf16_impl(
         int pad_k = ((k_blks + 3) / 4) * 4;
         int blks_per_cta = (m >= 32) ? 32 : 8; // 128t for M>=32, 32t for M<=16
         dim3 qgrid((k_blks + blks_per_cta - 1) / blks_per_cta, m);
-        act_quant_mxfp8_swizzled_kernel<<<qgrid, blks_per_cta * 4, 0, st>>>(
+        cudaError_t qerr = ds_launch_pdl(
+            act_quant_mxfp8_swizzled_kernel, qgrid, blks_per_cta * 4, 0, st,
             a_bf16, a_fp8, a_sf, m, k, pad_k);
-        cudaError_t qerr = cudaGetLastError();
         if (qerr != cudaSuccess) return static_cast<int>(qerr);
     }
 
@@ -1051,8 +1057,9 @@ __global__ void __launch_bounds__(160, 6) rmsnorm_act_quant_mxfp8_1280_v160_kern
     const int slane = tid & 3;   // 4 threads = 32 elements = 1 MXFP8 block
     const int blk = tid >> 2;    // 0..39
 
-    const uint4 av = __ldg(reinterpret_cast<const uint4*>(a_bf16 + static_cast<size_t>(row) * in_stride) + tid);
     const uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_w) + tid);
+    ds_pdl_wait();
+    const uint4 av = __ldg(reinterpret_cast<const uint4*>(a_bf16 + static_cast<size_t>(row) * in_stride) + tid);
     const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
     const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
 
@@ -1111,6 +1118,7 @@ __global__ void __launch_bounds__(160, 6) rmsnorm_act_quant_mxfp8_1280_v160_kern
     if (slane == 0) {
         out_sf[swizzle_sf_idx(row, blk, pad_k)] = e8m0;
     }
+    ds_pdl_trigger();
 }
 
 __global__ void rmsnorm_act_quant_mxfp8_1280_kernel(
@@ -1257,7 +1265,8 @@ int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
     int k_blks = k >> 5;
     int pad_k = ((k_blks + 3) / 4) * 4;
     if (k == 1280 && (in_stride & 7) == 0) {
-        rmsnorm_act_quant_mxfp8_1280_v160_kernel<<<m, 160, 0, st>>>(
+        ds_launch_pdl(
+            rmsnorm_act_quant_mxfp8_1280_v160_kernel, m, 160, 0, st,
             a_bf16, in_stride, norm_w, lt_ctx().act_fp8, lt_ctx().act_sf, pad_k, eps);
     } else if (k == 1280) {
         rmsnorm_act_quant_mxfp8_1280_kernel<<<m, 640, 0, st>>>(

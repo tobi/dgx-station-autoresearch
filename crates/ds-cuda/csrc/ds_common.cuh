@@ -7,6 +7,8 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "ds_pdl.cuh"
+
 // Fast UE8M0 (float8_e8m0fnu) -> float via single integer shift
 __device__ __forceinline__ float ue8m0_to_f32(uint8_t b) {
     if (b == 0xFF) return 0.0f;

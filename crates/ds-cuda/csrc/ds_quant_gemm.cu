@@ -308,6 +308,7 @@ __global__ void __launch_bounds__(128, 8) moe_routed_w13_swiglu_bf_m1_kernel(
     int r1 = r0 + 1;
     if (blockIdx.y * 16 >= inter_dim) return;
 
+    ds_pdl_wait();
     int raw_e = moe_indices[slot];
     int e = (raw_e >= 0 ? raw_e : 0) % n_loaded_experts;
     DsMxfp4ExpertPtrs ep = experts[e];
@@ -400,6 +401,7 @@ __global__ void __launch_bounds__(128, 8) moe_routed_w13_swiglu_bf_m1_kernel(
         emit(r0, ag0, au0);
         if (r1 < inter_dim) emit(r1, ag1, au1);
     }
+    ds_pdl_trigger();
 }
 
 // Direct M=1 zero-spill 2-row 8-lane sub-warp (32 rows/block = 960 blocks, LDS.128 + ld128_na!) w2 -> partial!
@@ -420,6 +422,7 @@ __global__ void __launch_bounds__(128, 7) moe_routed_w2_bf_m1_kernel(
     int r1 = r0 + 1;
     if (blockIdx.y * 32 >= hidden_dim) return;
 
+    ds_pdl_wait();
     int raw_e = moe_indices[slot];
     int e = (raw_e >= 0 ? raw_e : 0) % n_loaded_experts;
     DsMxfp4ExpertPtrs ep = experts[e];
@@ -481,6 +484,7 @@ __global__ void __launch_bounds__(128, 7) moe_routed_w2_bf_m1_kernel(
         sub_out_f32[base + r0] = v0;
         if (r1 < hidden_dim) sub_out_f32[base + r1] = v1;
     }
+    ds_pdl_trigger();
 }
 
 __global__ void moe_w2_m1_reduce_kernel(
@@ -490,11 +494,13 @@ __global__ void moe_w2_m1_reduce_kernel(
     int hidden_dim) {
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= hidden_dim) return;
+    ds_pdl_wait();
     float sum = 0.0f;
     for (int s = 0; s < topk; ++s) {
         sum += partial[static_cast<size_t>(s) * hidden_dim + row];
     }
     sub_out_f32[row] = sum;
+    ds_pdl_trigger();
 }
 
 // Grouped W13: 16 lanes per row, 20 KiB of activation tiles and 5 KiB of scales.
@@ -514,6 +520,7 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
         inter_dim = 2304;
     }
     int g_idx = blockIdx.y;
+    ds_pdl_wait();
     int num_u = group_ws[0];
     if (g_idx >= num_u) return;
     int count = group_ws[1 + MAX_MOE_GROUPS + g_idx];
@@ -856,6 +863,8 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w13_swiglu_bf_stream_kerne
         base_m += m_cnt;
         if (base_m < count) __syncthreads();
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 // Zero-spill M_PASS=2 2x-pipelined 2-row 8-lane sub-warp LDS.128 + L1::no_allocate + SM103a fp4x8 w2!
@@ -871,6 +880,7 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
     int hidden_dim,
     int inter_dim) {
     if constexpr (NATIVE_SHAPE) {
+        ds_pdl_wait();
         hidden_dim = 5120;
         inter_dim = 2304;
     }
@@ -1146,6 +1156,9 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
         base_m += m_cnt;
         if (base_m < count) __syncthreads();
     }
+    if constexpr (NATIVE_SHAPE) {
+        ds_pdl_trigger();
+    }
 }
 
 static constexpr int WARPS_PER_BLOCK = 4;
@@ -1179,6 +1192,7 @@ __global__ void moe_bf16_to_fp16_kernel(
     int idx8 = blockIdx.x * blockDim.x + threadIdx.x;
     int n8 = n_elems >> 3;
     if (idx8 >= n8) return;
+    ds_pdl_wait();
     uint4 v = reinterpret_cast<const uint4*>(src)[idx8];
     const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
     uint4 out;
@@ -1188,6 +1202,7 @@ __global__ void moe_bf16_to_fp16_kernel(
         h2[i] = bf162_to_half2(b2[i]);
     }
     reinterpret_cast<uint4*>(dst)[idx8] = out;
+    ds_pdl_trigger();
 }
 
 // Zero-bank-conflict shared memory layout:
@@ -3697,6 +3712,7 @@ __global__ void moe_group_routes_kernel(
     __shared__ int32_t s_cnt[MAX_MOE_GROUPS];
     __shared__ int32_t s_pairs[MAX_MOE_GROUPS][MAX_TOKS_PER_GROUP];
     __shared__ int32_t s_num_u;
+    ds_pdl_wait();
 
     if (threadIdx.x == 0) {
         int num_u = 0;
@@ -3752,6 +3768,8 @@ __global__ void moe_group_routes_kernel(
         u_cnt[g] = c;
         for (int p = 0; p < c; ++p) u_pairs[g * MAX_TOKS_PER_GROUP + p] = s_pairs[g][p];
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 // High-occupancy 8-warp (256 threads, 1 row/warp -> ~38 regs -> 6 blocks/SM = 75% occupancy!)
@@ -4735,6 +4753,7 @@ __global__ void __launch_bounds__(128, 8) fp8_block32_gemv_bf_m1_kernel(
 
     __shared__ uint4 s_a[MAX_KBLKS][4];
     float act_scale = FP8_ACT_PRESCALE;
+    ds_pdl_wait();
 
     if constexpr (FUSED_RMSNORM) {
         __shared__ float s_wsq[4];
@@ -4831,6 +4850,7 @@ __global__ void __launch_bounds__(128, 8) fp8_block32_gemv_bf_m1_kernel(
         c_bf16[r0] = f32_to_bf16(acc0);
         if (r1 < n) c_bf16[r1] = f32_to_bf16(acc1);
     }
+    ds_pdl_trigger();
 }
 
 __global__ void __launch_bounds__(128, 8) grouped_wo_a_fp8_bf_m1_kernel(
@@ -4852,6 +4872,7 @@ __global__ void __launch_bounds__(128, 8) grouped_wo_a_fp8_bf_m1_kernel(
 
     __shared__ uint4 s_a[128][4]; // group_in_dim = 4096 -> 128 K-blocks -> 8KB SMEM!
     const uint4* a4 = reinterpret_cast<const uint4*>(o_bf16 + static_cast<size_t>(g) * group_in_dim);
+    ds_pdl_wait();
     for (int i = threadIdx.x; i < k8; i += 128) {
         uint4 av = __ldg(a4 + i);
         const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&av);
@@ -4915,6 +4936,7 @@ __global__ void __launch_bounds__(128, 8) grouped_wo_a_fp8_bf_m1_kernel(
         out_bf16[row0] = f32_to_bf16(acc0);
         if (lr1 < o_lora_rank) out_bf16[row1] = f32_to_bf16(acc1);
     }
+    ds_pdl_trigger();
 }
 
 extern "C" {
@@ -4936,15 +4958,15 @@ int ds_rmsnorm_fp8_block32_gemm_bf16_strided(
     auto st = static_cast<cudaStream_t>(stream);
     if (m == 1 && k == 1280) {
         int g1 = (n + 31) / 32;
-        fp8_block32_gemv_bf_m1_kernel<40, 8, true><<<g1, 128, 0, st>>>(
-            a_bf16, norm_w, b_fp8, b_scale, c_bf16, n, k, eps);
-        return static_cast<int>(cudaGetLastError());
+        return static_cast<int>(ds_launch_pdl(
+            fp8_block32_gemv_bf_m1_kernel<40, 8, true>, g1, 128, 0, st,
+            a_bf16, norm_w, b_fp8, b_scale, c_bf16, n, k, eps));
     }
     if (m == 1 && k <= 8192 && (k & 255) == 0) {
         int g1 = (n + 31) / 32;
-        fp8_block32_gemv_bf_m1_kernel<256, 8, true><<<g1, 128, 0, st>>>(
-            a_bf16, norm_w, b_fp8, b_scale, c_bf16, n, k, eps);
-        return static_cast<int>(cudaGetLastError());
+        return static_cast<int>(ds_launch_pdl(
+            fp8_block32_gemv_bf_m1_kernel<256, 8, true>, g1, 128, 0, st,
+            a_bf16, norm_w, b_fp8, b_scale, c_bf16, n, k, eps));
     }
     return static_cast<int>(cudaErrorInvalidValue);
 }
@@ -4964,28 +4986,34 @@ int ds_fp8_block32_gemm_bf16(
     if (m == 1) {
         if (k == 1280) {
             int g1 = (n + 31) / 32;
-            fp8_block32_gemv_bf_m1_kernel<40, 8, false><<<g1, 128, 0, st>>>(
-                a_bf16, nullptr, b_fp8, b_scale, c_bf16, n, k, 0.0f);
+            return static_cast<int>(ds_launch_pdl(
+                fp8_block32_gemv_bf_m1_kernel<40, 8, false>, g1, 128, 0, st,
+                a_bf16, nullptr, b_fp8, b_scale, c_bf16, n, k, 0.0f));
         } else if (k == 2304) {
             int g1 = (n + 31) / 32;
-            fp8_block32_gemv_bf_m1_kernel<72, 8, false><<<g1, 128, 0, st>>>(
-                a_bf16, nullptr, b_fp8, b_scale, c_bf16, n, k, 0.0f);
+            return static_cast<int>(ds_launch_pdl(
+                fp8_block32_gemv_bf_m1_kernel<72, 8, false>, g1, 128, 0, st,
+                a_bf16, nullptr, b_fp8, b_scale, c_bf16, n, k, 0.0f));
         } else if (k == 5120) {
             int g1 = (n + 7) / 8;
-            fp8_block32_gemv_bf_m1_kernel<160, 32, false><<<g1, 128, 0, st>>>(
-                a_bf16, nullptr, b_fp8, b_scale, c_bf16, n, k, 0.0f);
+            return static_cast<int>(ds_launch_pdl(
+                fp8_block32_gemv_bf_m1_kernel<160, 32, false>, g1, 128, 0, st,
+                a_bf16, nullptr, b_fp8, b_scale, c_bf16, n, k, 0.0f));
         } else if (k == 6144) {
             int g1 = (n + 15) / 16;
-            fp8_block32_gemv_bf_m1_kernel<192, 16, false><<<g1, 128, 0, st>>>(
-                a_bf16, nullptr, b_fp8, b_scale, c_bf16, n, k, 0.0f);
+            return static_cast<int>(ds_launch_pdl(
+                fp8_block32_gemv_bf_m1_kernel<192, 16, false>, g1, 128, 0, st,
+                a_bf16, nullptr, b_fp8, b_scale, c_bf16, n, k, 0.0f));
         } else if (k == 8192) {
             int g1 = (n + 7) / 8;
-            fp8_block32_gemv_bf_m1_kernel<256, 32, false><<<g1, 128, 0, st>>>(
-                a_bf16, nullptr, b_fp8, b_scale, c_bf16, n, k, 0.0f);
+            return static_cast<int>(ds_launch_pdl(
+                fp8_block32_gemv_bf_m1_kernel<256, 32, false>, g1, 128, 0, st,
+                a_bf16, nullptr, b_fp8, b_scale, c_bf16, n, k, 0.0f));
         } else if (k <= 8192 && (k & 255) == 0) {
             int g1 = (n + 31) / 32;
-            fp8_block32_gemv_bf_m1_kernel<256, 8, false><<<g1, 128, 0, st>>>(
-                a_bf16, nullptr, b_fp8, b_scale, c_bf16, n, k, 0.0f);
+            return static_cast<int>(ds_launch_pdl(
+                fp8_block32_gemv_bf_m1_kernel<256, 8, false>, g1, 128, 0, st,
+                a_bf16, nullptr, b_fp8, b_scale, c_bf16, n, k, 0.0f));
         } else {
             fp8_block32_gemm_hfma2_kernel<1><<<dim3(gx, 1), WARPS_PER_BLOCK * 32, 0, st>>>(
                 a_bf16, b_fp8, b_scale, c_bf16, m, n, k);
@@ -5091,15 +5119,18 @@ int ds_moe_grouped_mxfp4_forward(
         }
         __half* moe_act_f16 = reinterpret_cast<__half*>(moe_act_bf16);
         dim3 g1(topk, (inter_dim + 15) / 16);
-        moe_routed_w13_swiglu_bf_m1_kernel<<<g1, 128, 0, st>>>(
+        ds_launch_pdl(
+            moe_routed_w13_swiglu_bf_m1_kernel, g1, 128, 0, st,
             a_bf16, experts, moe_indices, moe_weights, moe_act_f16,
             n_loaded_experts, inter_dim, hidden_dim, swiglu_limit);
         dim3 g2(topk, (hidden_dim + 31) / 32);
-        moe_routed_w2_bf_m1_kernel<<<g2, 128, 0, st>>>(
+        ds_launch_pdl(
+            moe_routed_w2_bf_m1_kernel, g2, 128, 0, st,
             moe_act_f16, experts, moe_indices, moe_w2_partial_f32,
             n_loaded_experts, hidden_dim, inter_dim);
         if (sub_out_f32 != nullptr) {
-            moe_w2_m1_reduce_kernel<<<(hidden_dim + 255) / 256, 256, 0, st>>>(
+            ds_launch_pdl(
+                moe_w2_m1_reduce_kernel, (hidden_dim + 255) / 256, 256, 0, st,
                 moe_w2_partial_f32, sub_out_f32, topk, hidden_dim);
             if (dst_add_bf16 != nullptr) {
                 add_f32_to_bf16_inplace_kernel<<<(hidden_dim + 255) / 256, 256, 0, st>>>(
@@ -5111,12 +5142,16 @@ int ds_moe_grouped_mxfp4_forward(
         if (a_bf16 != nullptr) {
             int a_elems = m * hidden_dim;
             int n8 = a_elems >> 3;
-            moe_bf16_to_fp16_kernel<<<(n8 + 255) / 256, 256, 0, st>>>(a_bf16, a_f16, a_elems);
+            ds_launch_pdl(
+                moe_bf16_to_fp16_kernel, (n8 + 255) / 256, 256, 0, st,
+                a_bf16, a_f16, a_elems);
         }
 
         int max_groups = min(m * topk, min(n_loaded_experts, MAX_MOE_GROUPS));
         if (moe_indices != nullptr) {
-            moe_group_routes_kernel<<<1, 32, 0, st>>>(moe_indices, experts, group_ws, m, topk, n_loaded_experts);
+            ds_launch_pdl(
+                moe_group_routes_kernel, 1, 32, 0, st,
+                moe_indices, experts, group_ws, m, topk, n_loaded_experts);
         }
         __half* moe_act_f16 = reinterpret_cast<__half*>(moe_act_bf16);
         // UVA-first wave-aligned grid dim3(n_blocks, max_groups) with 2-UVA+4-HBM interleaving:
@@ -5128,21 +5163,32 @@ int ds_moe_grouped_mxfp4_forward(
         const bool native = hidden_dim == 5120 && inter_dim == 2304;
         auto w13 = native ? moe_grouped_w13_swiglu_bf_stream_kernel<true>
                           : moe_grouped_w13_swiglu_bf_stream_kernel<false>;
-        w13<<<g1, 256, 0, st>>>(
+        ds_launch_pdl(
+            w13, g1, 256, 0, st,
             a_f16, experts, moe_weights, group_ws, moe_act_f16, topk, inter_dim, hidden_dim, swiglu_limit);
         dim3 g2((hidden_dim + 63) / 64, max_groups);
         if (sub_out_f32 == nullptr && moe_w2_partial_f32 != nullptr && dst_add_bf16 == nullptr) {
             // Zero-atomic, zero-memset, 100% deterministic direct partial writes [M*topk, hidden_dim]!
-            auto w2 = native ? moe_grouped_w2_bf_stream_kernel<true, true>
-                             : moe_grouped_w2_bf_stream_kernel<true, false>;
-            w2<<<g2, 256, 0, st>>>(
-                moe_act_f16, experts, group_ws, moe_w2_partial_f32, topk, hidden_dim, inter_dim);
+            if (native) {
+                ds_launch_pdl(
+                    moe_grouped_w2_bf_stream_kernel<true, true>, g2, 256, 0, st,
+                    moe_act_f16, experts, group_ws, moe_w2_partial_f32, topk, hidden_dim, inter_dim);
+            } else {
+                moe_grouped_w2_bf_stream_kernel<true, false><<<g2, 256, 0, st>>>(
+                    moe_act_f16, experts, group_ws, moe_w2_partial_f32, topk, hidden_dim, inter_dim);
+            }
         } else {
             if (dst_add_bf16 != nullptr) {
                 cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
             }
-            moe_grouped_w2_bf_stream_kernel<false><<<g2, 256, 0, st>>>(
-                moe_act_f16, experts, group_ws, sub_out_f32, topk, hidden_dim, inter_dim);
+            if (native) {
+                ds_launch_pdl(
+                    moe_grouped_w2_bf_stream_kernel<false, true>, g2, 256, 0, st,
+                    moe_act_f16, experts, group_ws, sub_out_f32, topk, hidden_dim, inter_dim);
+            } else {
+                moe_grouped_w2_bf_stream_kernel<false, false><<<g2, 256, 0, st>>>(
+                    moe_act_f16, experts, group_ws, sub_out_f32, topk, hidden_dim, inter_dim);
+            }
             if (dst_add_bf16 != nullptr) {
                 int total = m * hidden_dim;
                 add_f32_to_bf16_inplace_kernel<<<(total + 255) / 256, 256, 0, st>>>(
@@ -5617,8 +5663,9 @@ int ds_grouped_wo_a_fp8_bf16(
     if (m == 1) {
         if (group_in_dim <= 4096 && (group_in_dim & 511) == 0) {
             dim3 g1((o_lora_rank + 15) / 16, o_groups);
-            grouped_wo_a_fp8_bf_m1_kernel<<<g1, 128, 0, st>>>(
-                o_bf16, wo_a_fp8, wo_a_scale, out_bf16, o_lora_rank, group_in_dim);
+            return static_cast<int>(ds_launch_pdl(
+                grouped_wo_a_fp8_bf_m1_kernel, g1, 128, 0, st,
+                o_bf16, wo_a_fp8, wo_a_scale, out_bf16, o_lora_rank, group_in_dim));
         } else {
             grouped_wo_a_fp8_hfma2_kernel<1><<<dim3(gx, 1), WARPS_PER_BLOCK * 32, 0, st>>>(
                 o_bf16, wo_a_fp8, wo_a_scale, out_bf16, m, o_groups, o_lora_rank, group_in_dim);

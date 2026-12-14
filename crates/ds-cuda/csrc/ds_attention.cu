@@ -143,6 +143,7 @@ __global__ void sparse_mla_attn_bf16_warp_split_kernel(
     int h_idx = blockIdx.y;
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
+    ds_pdl_wait();
 
     // Special fast path for DeepSeek-V4.1 head_dim == 512 (16 BF16 = 2 uint4 per lane!)
     const uint4* q4 = reinterpret_cast<const uint4*>(
@@ -420,6 +421,8 @@ __global__ void sparse_mla_attn_bf16_warp_split_kernel(
             o4[lane + 32] = ov1;
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 // Ultra-fast 1-warp-per-head (4 heads/block = 128 threads, 0B SMEM, 0 __syncthreads(), 8x fewer Q loads!)
@@ -453,6 +456,7 @@ __global__ void sparse_mla_attn_bf16_1warp_kernel(
     int lane = threadIdx.x & 31;
     int h_idx = blockIdx.y * (blockDim.x >> 5) + warp;
     if (h_idx >= n_heads) return;
+    ds_pdl_wait();
 
     const uint4* q4 = reinterpret_cast<const uint4*>(
         q_bf16 + (static_cast<size_t>(m_idx) * n_heads + h_idx) * head_dim);
@@ -678,6 +682,7 @@ __global__ void sparse_mla_attn_bf16_1warp_kernel(
         o4[lane] = ov0;
         o4[lane + 32] = ov1;
     }
+    ds_pdl_trigger();
 }
 
 __device__ __forceinline__ void mla_ldmatrix_x4(
@@ -753,6 +758,7 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
         s_max[tid] = -1e30f;
         s_sum[tid] = 0.0f;
     }
+    ds_pdl_wait();
 
     const int32_t* idx_row = topk_idxs + static_cast<size_t>(m_idx) * topk;
     const uint16_t* kv_bf16 = reinterpret_cast<const uint16_t*>(kv_bf16_raw);
@@ -1036,6 +1042,8 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
     if (tid < 16) {
         split_ml[sp_slot * n_heads + h_base + tid] = make_float2(s_max[tid], s_sum[tid]);
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 // Stage 2 Split-KV Merge: 2 CTAs per head (dim3(m, n_heads, 2) = 128 CTAs at B=1!), 2 warps/CTA = 64t!
@@ -1065,6 +1073,7 @@ __global__ void __launch_bounds__(64, 16) sparse_mla_tc_splitkv_merge_kernel(
     int lane = threadIdx.x & 31;              // 4 dims per lane = 1 float4!
 
     size_t base_slot = static_cast<size_t>(m_idx) * num_splits;
+    ds_pdl_wait();
     float2 ml = (lane < num_splits)
         ? __ldg(split_ml + (base_slot + lane) * n_heads + h_idx)
         : make_float2(-1e30f, 0.0f);
@@ -1235,6 +1244,7 @@ __global__ void __launch_bounds__(64, 16) sparse_mla_tc_splitkv_merge_kernel(
         uint16_t* dst = o_bf16 + (static_cast<size_t>(global_m) * n_heads + h_idx) * 512 + d_off;
         *reinterpret_cast<uint2*>(dst) = ov;
     }
+    ds_pdl_trigger();
 }
 
 // ============================================================================
@@ -1948,6 +1958,7 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
         sm.s_max[tid >> 4][tid & 15] = -1e30f;
         sm.s_sum[tid >> 4][tid & 15] = 0.0f;
     }
+    ds_pdl_wait();
 
     const int32_t* idx_row = topk_idxs + static_cast<size_t>(m_idx) * topk;
     const uint16_t* kv_bf16 = reinterpret_cast<const uint16_t*>(kv_bf16_raw);
@@ -2210,6 +2221,8 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
     if (tid < 64) {
         split_ml[sp_slot * n_heads + tid] = make_float2(sm.s_max[tid >> 4][tid & 15], sm.s_sum[tid >> 4][tid & 15]);
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 // 4-Head Q-batched Causal Sliding-Window SM103 Tensor Core FlashMLA (4 heads x 16 Q-tokens = 64 Q-vectors/CTA!).
@@ -4208,7 +4221,8 @@ static inline int sparse_mla_attn_rope_dual_bf16_impl(
             int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
             int sp = choose_mla_splits(sub_m, n_heads, topk);
             dim3 g1(sp, n_heads >> 4, sub_m);
-            sparse_mla_tc_splitkv_stage1_kernel<true, true, QKV><<<g1, 128, 0, st>>>(
+            ds_launch_pdl(
+                sparse_mla_tc_splitkv_stage1_kernel<true, true, QKV>, g1, 128, 0, st,
                 q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
                 win_kv_base, comp_kv_base, seq_slots + m0,
                 topk_idxs + static_cast<size_t>(m0) * topk,
@@ -4216,18 +4230,19 @@ static inline int sparse_mla_attn_rope_dual_bf16_impl(
                 g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale,
                 comp_page_table, comp_max_pages);
             dim3 g2(sub_m, n_heads, 2);
-            sparse_mla_tc_splitkv_merge_kernel<true, false><<<g2, 64, 0, st>>>(
+            ds_launch_pdl(
+                sparse_mla_tc_splitkv_merge_kernel<true, false>, g2, 64, 0, st,
                 g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, o_bf16,
                 nullptr, nullptr, m, m0, n_heads, rope_dim, 1, sp);
         }
         return static_cast<int>(cudaGetLastError());
     }
     dim3 grid(m, n_heads);
-    sparse_mla_attn_bf16_warp_split_kernel<true, false, true, MLA_WARPS, QKV><<<grid, MLA_WARPS * 32, 0, st>>>(
+    return static_cast<int>(ds_launch_pdl(
+        sparse_mla_attn_bf16_warp_split_kernel<true, false, true, MLA_WARPS, QKV>, grid, MLA_WARPS * 32, 0, st,
         q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, o_bf16,
         nullptr, nullptr, m, n_heads, head_dim, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale,
-        comp_page_table, comp_max_pages);
-    return static_cast<int>(cudaGetLastError());
+        comp_page_table, comp_max_pages));
 }
 
 template <bool QKV>
@@ -4297,46 +4312,70 @@ static inline int sparse_mla_attn_rope_dual_mxfp8_impl(
                 auto k64 = sparse_mla_tc_splitkv_64h_stage1_kernel<true, true, QKV>;
                 ensure_mla_smem_attr(reinterpret_cast<const void*>(k64), sizeof(MlaWgSmem<4>));
                 dim3 g1(sp, sub_m);
-                k64<<<g1, 512, sizeof(MlaWgSmem<4>), st>>>(
+                ds_launch_pdl(
+                    k64, g1, 512, sizeof(MlaWgSmem<4>), st,
                     q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
                     win_kv_base, comp_kv_base, seq_slots + m0,
                     topk_idxs + static_cast<size_t>(m0) * topk,
                     cos_sin, pos_ids + m0,
                     g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale,
                     comp_page_table, comp_max_pages);
+                dim3 g2(sub_m, n_heads, 2);
+                ds_launch_pdl(
+                    sparse_mla_tc_splitkv_merge_kernel<true, true>, g2, 64, 0, st,
+                    g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, nullptr,
+                    dst_fp8, dst_sf, m, m0, n_heads, rope_dim, o_groups, sp);
             } else {
                 sp = choose_mla_splits(sub_m, n_heads, topk);
                 dim3 g1(sp, n_heads >> 4, sub_m);
-                sparse_mla_tc_splitkv_stage1_kernel<true, true, QKV><<<g1, 128, 0, st>>>(
-                    q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
-                    win_kv_base, comp_kv_base, seq_slots + m0,
-                    topk_idxs + static_cast<size_t>(m0) * topk,
-                    cos_sin, pos_ids + m0,
-                    g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale,
-                    comp_page_table, comp_max_pages);
+                dim3 g2(sub_m, n_heads, 2);
+                if (sub_m <= 8) {
+                    ds_launch_pdl(
+                        sparse_mla_tc_splitkv_stage1_kernel<true, true, QKV>, g1, 128, 0, st,
+                        q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                        win_kv_base, comp_kv_base, seq_slots + m0,
+                        topk_idxs + static_cast<size_t>(m0) * topk,
+                        cos_sin, pos_ids + m0,
+                        g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale,
+                        comp_page_table, comp_max_pages);
+                    ds_launch_pdl(
+                        sparse_mla_tc_splitkv_merge_kernel<true, true>, g2, 64, 0, st,
+                        g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, nullptr,
+                        dst_fp8, dst_sf, m, m0, n_heads, rope_dim, o_groups, sp);
+                } else {
+                    sparse_mla_tc_splitkv_stage1_kernel<true, true, QKV><<<g1, 128, 0, st>>>(
+                        q_bf16 + static_cast<size_t>(m0) * n_heads * 512,
+                        win_kv_base, comp_kv_base, seq_slots + m0,
+                        topk_idxs + static_cast<size_t>(m0) * topk,
+                        cos_sin, pos_ids + m0,
+                        g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale,
+                        comp_page_table, comp_max_pages);
+                    sparse_mla_tc_splitkv_merge_kernel<true, true><<<g2, 64, 0, st>>>(
+                        g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, nullptr,
+                        dst_fp8, dst_sf, m, m0, n_heads, rope_dim, o_groups, sp);
+                }
             }
-            dim3 g2(sub_m, n_heads, 2);
-            sparse_mla_tc_splitkv_merge_kernel<true, true><<<g2, 64, 0, st>>>(
-                g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, nullptr,
-                dst_fp8, dst_sf, m, m0, n_heads, rope_dim, o_groups, sp);
         }
         return static_cast<int>(cudaGetLastError());
     }
     if (topk <= 16 && head_dim == 512 && m > 8) {
         dim3 grid(m, (n_heads + 3) / 4);
-        sparse_mla_attn_bf16_1warp_kernel<true, true, true, QKV><<<grid, 4 * 32, 0, st>>>(
+        ds_launch_pdl(
+            sparse_mla_attn_bf16_1warp_kernel<true, true, true, QKV>, grid, 4 * 32, 0, st,
             q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
             dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale,
             comp_page_table, comp_max_pages);
     } else if (topk <= 16 && head_dim == 512) {
         dim3 grid(m, n_heads);
-        sparse_mla_attn_bf16_warp_split_kernel<true, true, true, 4, QKV><<<grid, 4 * 32, 0, st>>>(
+        ds_launch_pdl(
+            sparse_mla_attn_bf16_warp_split_kernel<true, true, true, 4, QKV>, grid, 4 * 32, 0, st,
             q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
             dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale,
             comp_page_table, comp_max_pages);
     } else {
         dim3 grid(m, n_heads);
-        sparse_mla_attn_bf16_warp_split_kernel<true, true, true, MLA_WARPS, QKV><<<grid, MLA_WARPS * 32, 0, st>>>(
+        ds_launch_pdl(
+            sparse_mla_attn_bf16_warp_split_kernel<true, true, true, MLA_WARPS, QKV>, grid, MLA_WARPS * 32, 0, st,
             q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
             dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale,
             comp_page_table, comp_max_pages);

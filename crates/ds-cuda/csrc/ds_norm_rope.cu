@@ -1224,6 +1224,8 @@ __global__ void hc_pre_rmsnorm_5120_kernel(
     const float* pm = pre_mix + static_cast<size_t>(tok) * 4;
     const uint4* w4 = reinterpret_cast<const uint4*>(weight);
     uint4* dst4 = reinterpret_cast<uint4*>(out_norm + static_cast<size_t>(tok) * 5120);
+    uint4 wv = __ldg(w4 + tid);
+    ds_pdl_wait();
 
     float2 p0 = make_float2(pm[0], pm[0]), p1 = make_float2(pm[1], pm[1]);
     float2 p2 = make_float2(pm[2], pm[2]), p3 = make_float2(pm[3], pm[3]);
@@ -1266,7 +1268,6 @@ __global__ void hc_pre_rmsnorm_5120_kernel(
     __syncthreads();
 
     float inv_rms = s_warp[0];
-    uint4 wv = __ldg(w4 + tid);
     const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
     uint4 ob, of16;
     __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&ob);
@@ -1286,6 +1287,7 @@ __global__ void hc_pre_rmsnorm_5120_kernel(
     if constexpr (WRITE_MXFP8) {
         emit_mxfp8_quad_8(ob2, out_fp8, out_sf, tok, tid);
     }
+    ds_pdl_trigger();
 }
 
 // Vectorized uint4 (128-bit, 8 BF16/load) 512-thread hc_pre + RMSNorm (generic fallback)
@@ -1720,6 +1722,8 @@ __global__ void hc_post_pre_rmsnorm_5120_kernel(
     const float* comb = comb_mix + static_cast<size_t>(tok) * 16;
     const float* pm = next_pre_mix + static_cast<size_t>(tok) * 4;
     uint4* dst4 = reinterpret_cast<uint4*>(out_hc + static_cast<size_t>(tok) * 4 * DIM);
+    uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_weight) + tid);
+    ds_pdl_wait();
 
     uint4 su = (st4 != nullptr) ? __ldg(st4 + tid) : make_uint4(0u, 0u, 0u, 0u);
     const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&su);
@@ -1854,7 +1858,6 @@ __global__ void hc_post_pre_rmsnorm_5120_kernel(
     __syncthreads();
 
     float inv_rms = s_warp[0];
-    uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_weight) + tid);
     const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
     uint4 ob, of16;
     __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&ob);
@@ -1874,6 +1877,7 @@ __global__ void hc_post_pre_rmsnorm_5120_kernel(
     if constexpr (WRITE_MXFP8) {
         emit_mxfp8_quad_8(ob2, out_fp8, out_sf, tok, tid);
     }
+    ds_pdl_trigger();
 }
 
 __global__ void engram_gate_kernel(
@@ -2069,6 +2073,7 @@ __global__ void kv_norm_rope_write_strided_bf16_kernel(
     __nv_bfloat162* d2 = reinterpret_cast<__nv_bfloat162*>(
         dst_kv_cur + static_cast<size_t>(tok) * head_dim);
     const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(kv_norm_w);
+    ds_pdl_wait();
 
     float2 x = (tid < dim2) ? __bfloat1622float2(s2[tid]) : make_float2(0.0f, 0.0f);
     float sq = x.x * x.x + x.y * x.y;
@@ -2105,6 +2110,7 @@ __global__ void kv_norm_rope_write_strided_bf16_kernel(
             reinterpret_cast<__nv_bfloat162*>(window_kv_slot0)[tid] = normed;
         }
     }
+    ds_pdl_trigger();
 }
 
 // Per-sequence strided kv_norm + RoPE + scatter directly into window_kv[seq_slot][pos % window_size]
@@ -2126,6 +2132,7 @@ __global__ void kv_norm_rope_scatter_strided_bf16_kernel(
     const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(
         src_kv + static_cast<size_t>(tok) * in_stride);
     const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(kv_norm_w);
+    ds_pdl_wait();
 
     float2 x = (tid < dim2) ? __bfloat1622float2(s2[tid]) : make_float2(0.0f, 0.0f);
     float sq = x.x * x.x + x.y * x.y;
@@ -2163,6 +2170,7 @@ __global__ void kv_norm_rope_scatter_strided_bf16_kernel(
             window_kv_layer + (static_cast<size_t>(seq_slot) * window_size + ring_slot) * head_dim);
         dst2[tid] = normed;
     }
+    ds_pdl_trigger();
 }
 
 // DeepInfer V41_FORMAT SWA KV writer: fused RMSNorm + RoPE + per-32 MXFP8 (512 FP8 + 16 UE8M0 = 528 B/tok).
@@ -2183,6 +2191,7 @@ __global__ void kv_norm_rope_write_strided_mxfp8_kernel(
     const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(
         src_kv + static_cast<size_t>(tok) * in_stride);
     const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(kv_norm_w);
+    ds_pdl_wait();
 
     float2 x = (tid < dim2) ? __bfloat1622float2(s2[tid]) : make_float2(0.0f, 0.0f);
     float sq = x.x * x.x + x.y * x.y;
@@ -2237,6 +2246,7 @@ __global__ void kv_norm_rope_write_strided_mxfp8_kernel(
             }
         }
     }
+    ds_pdl_trigger();
 }
 
 // DeepInfer V41_FP4_FORMAT (per-16 FP4 + E4M3 scale = 288 B/tok) KV norm+RoPE writer (for DSpark self_kv).
@@ -2256,6 +2266,7 @@ __global__ void kv_norm_rope_write_strided_fp4_kernel(
     const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(
         src_kv + static_cast<size_t>(tok) * in_stride);
     const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(kv_norm_w);
+    ds_pdl_wait();
 
     float2 x = (tid < dim2) ? __bfloat1622float2(s2[tid]) : make_float2(0.0f, 0.0f);
     float sq = x.x * x.x + x.y * x.y;
@@ -2301,6 +2312,7 @@ __global__ void kv_norm_rope_write_strided_fp4_kernel(
             dst[256 + (tid >> 3)] = sf;
         }
     }
+    ds_pdl_trigger();
 }
 
 __global__ void kv_norm_rope_scatter_strided_mxfp8_kernel(
@@ -2321,6 +2333,7 @@ __global__ void kv_norm_rope_scatter_strided_mxfp8_kernel(
     const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(
         src_kv + static_cast<size_t>(tok) * in_stride);
     const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(kv_norm_w);
+    ds_pdl_wait();
 
     float2 x = (tid < dim2) ? __bfloat1622float2(s2[tid]) : make_float2(0.0f, 0.0f);
     float sq = x.x * x.x + x.y * x.y;
@@ -2372,6 +2385,7 @@ __global__ void kv_norm_rope_scatter_strided_mxfp8_kernel(
             dst[512 + (tid >> 4)] = sf;
         }
     }
+    ds_pdl_trigger();
 }
 
 // DeepSeek-V4.1 Compressor: ratio=1 RMSNorm(wkv(x)) or ratio=2 softmax-gated 2-token pool + RMSNorm!
@@ -2837,6 +2851,7 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_add_argmax_s1_kernel(
     int vocab,
     int rank) {
     __shared__ float s_emb[256];
+    ds_pdl_wait();
     uint32_t prev_tok = prev_tok_ptr[0];
     if (prev_tok >= static_cast<uint32_t>(vocab)) {
         if (blockIdx.x == 0 && threadIdx.x == 0) {
@@ -2960,6 +2975,8 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_add_argmax_s1_kernel(
             if (lane == 0) out_tok_ptr[0] = ri;
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 __global__ void dspark_markov_argmax_s2_kernel(
@@ -3012,6 +3029,7 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_add_argmax_batch_kernel(
     int rank) {
     int s = static_cast<int>(blockIdx.y);
     float* logits_row = logits_base + static_cast<size_t>(s) * row_stride;
+    ds_pdl_wait();
     uint32_t prev_tok = prev_toks[s * tok_stride];
     uint32_t* out_tok_ptr = out_toks + s * tok_stride;
     float* part_val = part_val_base + s * DSPARK_AM_BLOCKS;
@@ -3141,6 +3159,8 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_add_argmax_batch_kernel(
             if (lane == 0) out_tok_ptr[0] = ri;
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 static constexpr int DSPARK_PRUNED_BLOCKS = 160; // Exact 1 CTA/SM on GB300!
@@ -3172,6 +3192,7 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_pruned_argmax_kernel(
     __shared__ float s_bv[8];
     __shared__ uint32_t s_bi[8];
     __shared__ int s_is_last;
+    ds_pdl_wait();
 
     uint32_t prev_tok = prev_tok_ptr[0];
     uint32_t v0 = base_v0_ptr[0];
@@ -3331,6 +3352,8 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_pruned_argmax_kernel(
             }
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 __device__ __forceinline__ uint32_t indexer_score_to_key(float f) {
@@ -3407,6 +3430,7 @@ indexer_score_tc_qtiled_32x128_kernel(
     const int lane = tid & 31;
     const int gid = lane >> 2;
     const int tid4 = lane & 3;
+    ds_pdl_wait();
 
     __shared__ int s_slots[Q_TILE];
     __shared__ int s_clens[Q_TILE];
@@ -3756,6 +3780,7 @@ indexer_score_tc_qtiled_32x128_kernel(
             }
         }
     }
+    ds_pdl_trigger();
 }
 
 // Multi-CTA SM103 BF16->FP32 Tensor Core Lightning Indexer Stage 1 (H=32, D=128).
@@ -3777,6 +3802,7 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_kernel(
     int max_comp_len,
     int score_stride) {
     int tok = blockIdx.y;
+    ds_pdl_wait();
     int pos = pos_ids[tok];
     int compress_len = min((pos + 1) / compress_ratio, max_comp_len);
     if (compress_len <= index_topk || static_cast<int>(blockIdx.x) * 8 >= compress_len) return;
@@ -3881,6 +3907,8 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_kernel(
             scores[t_base + tid] = s_wsum[0][tid] + s_wsum[1][tid];
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 // Exact 12-bit radix histogram, shared-memory cutoff refinement and stable top-k compaction.
@@ -3914,6 +3942,7 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
 
     const int tok = blockIdx.x;
     const int tid = threadIdx.x;
+    ds_pdl_wait();
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int pos = pos_ids[tok];
@@ -4198,6 +4227,7 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
         rem -= taken;
         __syncthreads();
     }
+    ds_pdl_trigger();
 }
 
 // Fast exact 4-pass 8-bit MSB radix histogram Top-K selection + single ascending-order compaction pass.
@@ -4400,6 +4430,7 @@ __global__ void __launch_bounds__(256, 4) indexer_select_candidate_blocks_kernel
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
+    ds_pdl_wait();
     int pos = pos_ids[tok];
     int compress_len = min((pos + 1) / compress_ratio, max_comp_len);
     if (compress_len <= cand_topk_blocks * cand_block_size) return;
@@ -4550,6 +4581,7 @@ __global__ void __launch_bounds__(256, 4) indexer_select_candidate_blocks_kernel
         out_written += sel_chunk;
         __syncthreads();
     }
+    ds_pdl_trigger();
 }
 
 // Level-2 Tensor Core Lightning Indexer Stage 1 (Layers 24, 28, 32, 36):
@@ -4572,6 +4604,7 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_candidates_kern
     int score_stride,
     int cand_topk_blocks) {
     int tok = blockIdx.y;
+    ds_pdl_wait();
     int pos = pos_ids[tok];
     int compress_len = min((pos + 1) / compress_ratio, max_comp_len);
     if (compress_len <= index_topk) return;
@@ -4687,6 +4720,8 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_candidates_kern
             }
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 // Level-2 Radix Top-K Stage 2 (Layers 24, 28, 32, 36):
@@ -5393,12 +5428,14 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
             if (n_tokens == 1 || (n_tokens > 8 && n_tokens <= 12)) {
                 int k_splits = max(1, 160 / n_tokens);
                 dim3 grid_s(k_splits, n_tokens);
-                indexer_score_tc_32x128_kernel<INDEX_FP4><<<grid_s, 64, 0, st>>>(
+                ds_launch_pdl(
+                    indexer_score_tc_32x128_kernel<INDEX_FP4>, grid_s, 64, 0, st,
                     q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages, pos_ids, seq_slots, score_scratch,
                     index_topk, compress_ratio, max_comp_len, score_stride);
             } else if (n_tokens <= 8) {
                 dim3 grid_s(1, 160);
-                indexer_score_tc_qtiled_32x128_kernel<false, 8, false, INDEX_FP4><<<grid_s, 256, 0, st>>>(
+                ds_launch_pdl(
+                    indexer_score_tc_qtiled_32x128_kernel<false, 8, false, INDEX_FP4>, grid_s, 256, 0, st,
                     q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages, pos_ids, seq_slots, nullptr, score_scratch,
                     n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
             } else if (n_tokens >= 32) {
@@ -5413,11 +5450,13 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
                 int q_tiles = (n_tokens + 15) / 16;
                 int k_splits = max(1, 148 / q_tiles);
                 dim3 grid_s(q_tiles, k_splits);
-                indexer_score_tc_qtiled_32x128_kernel<false, 16, false, INDEX_FP4><<<grid_s, 512, 0, st>>>(
+                ds_launch_pdl(
+                    indexer_score_tc_qtiled_32x128_kernel<false, 16, false, INDEX_FP4>, grid_s, 512, 0, st,
                     q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages, pos_ids, seq_slots, nullptr, score_scratch,
                     n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
             }
-            indexer_topk_radix12_v2_kernel<false, false><<<n_tokens, 256, 0, st>>>(
+            ds_launch_pdl(
+                indexer_topk_radix12_v2_kernel<false, false>, n_tokens, 256, 0, st,
                 pos_ids, score_scratch, nullptr, topk_idxs, window_size, ring_cap, index_topk,
                 compress_ratio, max_comp_len, score_stride, 0);
             return static_cast<int>(cudaGetLastError());
@@ -5431,12 +5470,14 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
         if (n_tokens == 1 || (n_tokens > 8 && n_tokens <= 12)) {
             int k_splits = max(1, 160 / n_tokens);
             dim3 grid_s(k_splits, n_tokens);
-            indexer_score_tc_32x128_kernel<INDEX_FP4><<<grid_s, 64, 0, st>>>(
+            ds_launch_pdl(
+                indexer_score_tc_32x128_kernel<INDEX_FP4>, grid_s, 64, 0, st,
                 q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages, pos_ids, seq_slots, score_scratch,
                 index_topk, compress_ratio, max_comp_len, score_stride);
         } else if (n_tokens <= 8) {
             dim3 grid_s(1, 160);
-            indexer_score_tc_qtiled_32x128_kernel<false, 8, false, INDEX_FP4><<<grid_s, 256, 0, st>>>(
+            ds_launch_pdl(
+                indexer_score_tc_qtiled_32x128_kernel<false, 8, false, INDEX_FP4>, grid_s, 256, 0, st,
                 q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages, pos_ids, seq_slots, nullptr, score_scratch,
                 n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
         } else if (n_tokens >= 32) {
@@ -5451,15 +5492,18 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
             int q_tiles = (n_tokens + 15) / 16;
             int k_splits = max(1, 148 / q_tiles);
             dim3 grid_s(q_tiles, k_splits);
-            indexer_score_tc_qtiled_32x128_kernel<false, 16, false, INDEX_FP4><<<grid_s, 512, 0, st>>>(
+            ds_launch_pdl(
+                indexer_score_tc_qtiled_32x128_kernel<false, 16, false, INDEX_FP4>, grid_s, 512, 0, st,
                 q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages, pos_ids, seq_slots, nullptr, score_scratch,
                 n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
         }
-        indexer_select_candidate_blocks_kernel<<<n_tokens, 256, 0, st>>>(
+        ds_launch_pdl(
+            indexer_select_candidate_blocks_kernel, n_tokens, 256, 0, st,
             pos_ids, score_scratch, cand_block_scores, cand_blocks,
             compress_ratio, max_comp_len, score_stride, max_cand_blocks, cand_block_stride,
             cand_topk_blocks, cand_block_size);
-        indexer_topk_radix12_v2_kernel<false, false><<<n_tokens, 256, 0, st>>>(
+        ds_launch_pdl(
+            indexer_topk_radix12_v2_kernel<false, false>, n_tokens, 256, 0, st,
             pos_ids, score_scratch, nullptr, topk_idxs, window_size, ring_cap, index_topk,
             compress_ratio, max_comp_len, score_stride, 0);
     } else {
@@ -5467,19 +5511,23 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
             && ((cand_block_stride <= cand_topk_blocks) || (score_stride > cand_topk_blocks * 8));
         if (n_tokens >= 2 && n_tokens <= 8 && score_stride >= max_comp_len) {
             dim3 grid_s(1, 160);
-            indexer_score_tc_qtiled_32x128_kernel<true, 8, true, INDEX_FP4><<<grid_s, 256, 0, st>>>(
+            ds_launch_pdl(
+                indexer_score_tc_qtiled_32x128_kernel<true, 8, true, INDEX_FP4>, grid_s, 256, 0, st,
                 q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages, pos_ids, seq_slots, cand_blocks, score_scratch,
                 n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
-            indexer_topk_radix12_v2_kernel<true, true><<<n_tokens, 256, 0, st>>>(
+            ds_launch_pdl(
+                indexer_topk_radix12_v2_kernel<true, true>, n_tokens, 256, 0, st,
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
         } else if (n_tokens <= 12) {
             int k_splits = max(1, 148 / n_tokens);
             dim3 grid_s(k_splits, n_tokens);
-            indexer_score_tc_32x128_candidates_kernel<INDEX_FP4><<<grid_s, 64, 0, st>>>(
+            ds_launch_pdl(
+                indexer_score_tc_32x128_candidates_kernel<INDEX_FP4>, grid_s, 64, 0, st,
                 q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages, pos_ids, seq_slots, cand_blocks, score_scratch,
                 index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
-            indexer_topk_radix12_v2_kernel<false, true><<<n_tokens, 256, 0, st>>>(
+            ds_launch_pdl(
+                indexer_topk_radix12_v2_kernel<false, true>, n_tokens, 256, 0, st,
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
         } else if (can_shared_tc5) {
@@ -5490,17 +5538,20 @@ static inline int indexer_score_topk_candidates_ring_strided_impl(
             indexer_score_tc5_shared_m128n256_kernel<INDEX_FP4><<<grid_s, 512, sizeof(IdxTc5SharedSmem), st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages, pos_ids, seq_slots, score_scratch,
                 n_tokens, index_topk, compress_ratio, max_comp_len, score_stride);
-            indexer_topk_radix12_v2_kernel<true, true><<<n_tokens, 256, 0, st>>>(
+            ds_launch_pdl(
+                indexer_topk_radix12_v2_kernel<true, true>, n_tokens, 256, 0, st,
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
         } else {
             int q_tiles = (n_tokens + 15) / 16;
             int k_splits = max(1, 148 / q_tiles);
             dim3 grid_s(q_tiles, k_splits);
-            indexer_score_tc_qtiled_32x128_kernel<true, 16, false, INDEX_FP4><<<grid_s, 512, 0, st>>>(
+            ds_launch_pdl(
+                indexer_score_tc_qtiled_32x128_kernel<true, 16, false, INDEX_FP4>, grid_s, 512, 0, st,
                 q_idx_bf16, w_idx_f32, index_k_cache, page_table, max_pages, pos_ids, seq_slots, cand_blocks, score_scratch,
                 n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
-            indexer_topk_radix12_v2_kernel<false, true><<<n_tokens, 256, 0, st>>>(
+            ds_launch_pdl(
+                indexer_topk_radix12_v2_kernel<false, true>, n_tokens, 256, 0, st,
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
         }
@@ -5616,8 +5667,9 @@ int ds_hc_pre_rmsnorm_bf16(
     if (n_tokens <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     if (dim == 5120 && hc_mult == 4) {
-        hc_pre_rmsnorm_5120_kernel<false, false><<<n_tokens, 640, 0, st>>>(
-            x_hc, pre_mix, weight, out_norm, nullptr, nullptr, nullptr, eps);
+        return static_cast<int>(ds_launch_pdl(
+            hc_pre_rmsnorm_5120_kernel<false, false>, n_tokens, 640, 0, st,
+            x_hc, pre_mix, weight, out_norm, nullptr, nullptr, nullptr, eps));
     } else {
         hc_pre_rmsnorm_bf16_kernel<false><<<n_tokens, 512, 0, st>>>(
             x_hc, pre_mix, weight, out_norm, nullptr, dim, hc_mult, eps);
@@ -5639,8 +5691,9 @@ int ds_hc_pre_rmsnorm_bf16_and_moe_f16(
     auto st = static_cast<cudaStream_t>(stream);
     __half* dst_f16 = ds_moe_get_a_f16_ptr();
     if (dim == 5120 && hc_mult == 4) {
-        hc_pre_rmsnorm_5120_kernel<true, false><<<n_tokens, 640, 0, st>>>(
-            x_hc, pre_mix, weight, out_norm, dst_f16, nullptr, nullptr, eps);
+        return static_cast<int>(ds_launch_pdl(
+            hc_pre_rmsnorm_5120_kernel<true, false>, n_tokens, 640, 0, st,
+            x_hc, pre_mix, weight, out_norm, dst_f16, nullptr, nullptr, eps));
     } else {
         hc_pre_rmsnorm_bf16_kernel<true><<<n_tokens, 512, 0, st>>>(
             x_hc, pre_mix, weight, out_norm, dst_f16, dim, hc_mult, eps);
@@ -5663,8 +5716,9 @@ int ds_hc_pre_rmsnorm_mxfp8_bf16(
     uint8_t *dst_fp8 = nullptr, *dst_sf = nullptr;
     ds_cublaslt_get_main_act_ptrs(&dst_fp8, &dst_sf);
     if (dim == 5120 && hc_mult == 4) {
-        hc_pre_rmsnorm_5120_kernel<false, true><<<n_tokens, 640, 0, st>>>(
-            x_hc, pre_mix, weight, out_norm, nullptr, dst_fp8, dst_sf, eps);
+        return static_cast<int>(ds_launch_pdl(
+            hc_pre_rmsnorm_5120_kernel<false, true>, n_tokens, 640, 0, st,
+            x_hc, pre_mix, weight, out_norm, nullptr, dst_fp8, dst_sf, eps));
     } else {
         hc_pre_rmsnorm_bf16_kernel<false><<<n_tokens, 512, 0, st>>>(
             x_hc, pre_mix, weight, out_norm, nullptr, dim, hc_mult, eps);
@@ -5825,43 +5879,51 @@ int ds_hc_post_pre_rmsnorm_5120_bf16(
     if (out_extra == 3 || out_extra == 4) ds_cublaslt_get_aux_act_ptrs(&dst_fp8, &dst_sf);
 
     if (add_mode == 0 && out_extra == 0) {
-        hc_post_pre_rmsnorm_5120_kernel<false, false, false, false><<<n_tokens, 640, 0, st>>>(
+        return static_cast<int>(ds_launch_pdl(
+            hc_post_pre_rmsnorm_5120_kernel<false, false, false, false>, n_tokens, 640, 0, st,
             sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
-            next_pre_mix, norm_weight, out_norm, nullptr, nullptr, nullptr, 0, eps);
+            next_pre_mix, norm_weight, out_norm, nullptr, nullptr, nullptr, 0, eps));
     } else if (add_mode == 0 && out_extra == 1) {
-        hc_post_pre_rmsnorm_5120_kernel<false, false, true, false><<<n_tokens, 640, 0, st>>>(
+        return static_cast<int>(ds_launch_pdl(
+            hc_post_pre_rmsnorm_5120_kernel<false, false, true, false>, n_tokens, 640, 0, st,
             sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
-            next_pre_mix, norm_weight, out_norm, dst_f16, nullptr, nullptr, 0, eps);
+            next_pre_mix, norm_weight, out_norm, dst_f16, nullptr, nullptr, 0, eps));
     } else if (add_mode == 0 && out_extra == 3) {
-        hc_post_pre_rmsnorm_5120_kernel<false, false, true, true><<<n_tokens, 640, 0, st>>>(
+        return static_cast<int>(ds_launch_pdl(
+            hc_post_pre_rmsnorm_5120_kernel<false, false, true, true>, n_tokens, 640, 0, st,
             sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
-            next_pre_mix, norm_weight, out_norm, dst_f16, dst_fp8, dst_sf, 0, eps);
+            next_pre_mix, norm_weight, out_norm, dst_f16, dst_fp8, dst_sf, 0, eps));
     } else if (add_mode == 0 && out_extra == 4) {
         if (n_tokens >= 64 && sub_out != nullptr) {
             hc_post_pre_rmsnorm_5120_prefill_320_mxfp8_kernel<<<n_tokens, 320, 0, st>>>(
                 sub_out, residual, post_mix, comb_mix, out_hc,
                 next_pre_mix, norm_weight, out_norm, dst_fp8, dst_sf, eps);
         } else {
-            hc_post_pre_rmsnorm_5120_kernel<false, false, false, true><<<n_tokens, 640, 0, st>>>(
+            return static_cast<int>(ds_launch_pdl(
+                hc_post_pre_rmsnorm_5120_kernel<false, false, false, true>, n_tokens, 640, 0, st,
                 sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
-                next_pre_mix, norm_weight, out_norm, nullptr, dst_fp8, dst_sf, 0, eps);
+                next_pre_mix, norm_weight, out_norm, nullptr, dst_fp8, dst_sf, 0, eps));
         }
     } else if (add_mode == 1 && out_extra == 0) {
-        hc_post_pre_rmsnorm_5120_kernel<true, false, false, false><<<n_tokens, 640, 0, st>>>(
+        return static_cast<int>(ds_launch_pdl(
+            hc_post_pre_rmsnorm_5120_kernel<true, false, false, false>, n_tokens, 640, 0, st,
             sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
-            next_pre_mix, norm_weight, out_norm, nullptr, nullptr, nullptr, 0, eps);
+            next_pre_mix, norm_weight, out_norm, nullptr, nullptr, nullptr, 0, eps));
     } else if (add_mode == 1 && out_extra == 2) {
-        hc_post_pre_rmsnorm_5120_kernel<true, false, false, true><<<n_tokens, 640, 0, st>>>(
+        return static_cast<int>(ds_launch_pdl(
+            hc_post_pre_rmsnorm_5120_kernel<true, false, false, true>, n_tokens, 640, 0, st,
             sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
-            next_pre_mix, norm_weight, out_norm, nullptr, dst_fp8, dst_sf, 0, eps);
+            next_pre_mix, norm_weight, out_norm, nullptr, dst_fp8, dst_sf, 0, eps));
     } else if (add_mode == 2 && out_extra == 0) {
-        hc_post_pre_rmsnorm_5120_kernel<false, true, false, false><<<n_tokens, 640, 0, st>>>(
+        return static_cast<int>(ds_launch_pdl(
+            hc_post_pre_rmsnorm_5120_kernel<false, true, false, false>, n_tokens, 640, 0, st,
             sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
-            next_pre_mix, norm_weight, out_norm, nullptr, nullptr, nullptr, topk_partials, eps);
+            next_pre_mix, norm_weight, out_norm, nullptr, nullptr, nullptr, topk_partials, eps));
     } else if (add_mode == 2 && out_extra == 2) {
-        hc_post_pre_rmsnorm_5120_kernel<false, true, false, true><<<n_tokens, 640, 0, st>>>(
+        return static_cast<int>(ds_launch_pdl(
+            hc_post_pre_rmsnorm_5120_kernel<false, true, false, true>, n_tokens, 640, 0, st,
             sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
-            next_pre_mix, norm_weight, out_norm, nullptr, dst_fp8, dst_sf, topk_partials, eps);
+            next_pre_mix, norm_weight, out_norm, nullptr, dst_fp8, dst_sf, topk_partials, eps));
     } else {
         return static_cast<int>(cudaErrorInvalidValue);
     }
@@ -5921,9 +5983,9 @@ int ds_kv_norm_rope_write_strided_bf16(
     float eps,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
-    kv_norm_rope_write_strided_bf16_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, dst_kv_cur, window_kv_slot0, head_dim, rope_dim, eps);
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(ds_launch_pdl(
+        kv_norm_rope_write_strided_bf16_kernel, n_tokens, 256, 0, static_cast<cudaStream_t>(stream),
+        src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, dst_kv_cur, window_kv_slot0, head_dim, rope_dim, eps));
 }
 
 int ds_kv_norm_rope_scatter_strided_bf16(
@@ -5941,10 +6003,10 @@ int ds_kv_norm_rope_scatter_strided_bf16(
     float eps,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
-    kv_norm_rope_scatter_strided_bf16_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    return static_cast<int>(ds_launch_pdl(
+        kv_norm_rope_scatter_strided_bf16_kernel, n_tokens, 256, 0, static_cast<cudaStream_t>(stream),
         src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, seq_slots, window_kv_layer,
-        window_size, head_dim, rope_dim, eps);
-    return static_cast<int>(cudaGetLastError());
+        window_size, head_dim, rope_dim, eps));
 }
 
 int ds_kv_norm_rope_write_strided_mxfp8(
@@ -5961,9 +6023,9 @@ int ds_kv_norm_rope_write_strided_mxfp8(
     float eps,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
-    kv_norm_rope_write_strided_mxfp8_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, dst_kv_cur, window_kv_slot0, head_dim, rope_dim, eps);
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(ds_launch_pdl(
+        kv_norm_rope_write_strided_mxfp8_kernel, n_tokens, 256, 0, static_cast<cudaStream_t>(stream),
+        src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, dst_kv_cur, window_kv_slot0, head_dim, rope_dim, eps));
 }
 
 int ds_kv_norm_rope_write_strided_fp4(
@@ -5979,9 +6041,9 @@ int ds_kv_norm_rope_write_strided_fp4(
     float eps,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
-    kv_norm_rope_write_strided_fp4_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, dst_kv_cur, head_dim, rope_dim, eps);
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(ds_launch_pdl(
+        kv_norm_rope_write_strided_fp4_kernel, n_tokens, 256, 0, static_cast<cudaStream_t>(stream),
+        src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, dst_kv_cur, head_dim, rope_dim, eps));
 }
 
 int ds_kv_norm_rope_scatter_strided_mxfp8(
@@ -5999,10 +6061,10 @@ int ds_kv_norm_rope_scatter_strided_mxfp8(
     float eps,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
-    kv_norm_rope_scatter_strided_mxfp8_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    return static_cast<int>(ds_launch_pdl(
+        kv_norm_rope_scatter_strided_mxfp8_kernel, n_tokens, 256, 0, static_cast<cudaStream_t>(stream),
         src_kv, in_stride, kv_norm_w, cos_sin, pos_ids, seq_slots, window_kv_layer,
-        window_size, head_dim, rope_dim, eps);
-    return static_cast<int>(cudaGetLastError());
+        window_size, head_dim, rope_dim, eps));
 }
 
 __global__ void prefill_window_kv_copy_ring_mxfp8_kernel(
@@ -6557,10 +6619,10 @@ int ds_dspark_markov_add_argmax_f32(
     ds_stream_t stream) {
     auto st = static_cast<cudaStream_t>(stream);
     ensure_dspark_am_ws();
-    dspark_markov_add_argmax_s1_kernel<<<DSPARK_AM_BLOCKS, 256, 0, st>>>(
+    return static_cast<int>(ds_launch_pdl(
+        dspark_markov_add_argmax_s1_kernel, DSPARK_AM_BLOCKS, 256, 0, st,
         logits_row, m_embed, m_head, prev_tok_ptr, g_dspark_am_val, g_dspark_am_idx,
-        g_dspark_am_done, out_tok_ptr, vocab, rank);
-    return static_cast<int>(cudaGetLastError());
+        g_dspark_am_done, out_tok_ptr, vocab, rank));
 }
 
 int ds_dspark_markov_add_argmax_batch_f32(
@@ -6581,10 +6643,10 @@ int ds_dspark_markov_add_argmax_batch_f32(
     ensure_dspark_am_ws();
     int n_blks = min(DSPARK_AM_BLOCKS, max(32, DSPARK_AM_BLOCKS / n_streams));
     dim3 g(n_blks, n_streams);
-    dspark_markov_add_argmax_batch_kernel<<<g, 256, 0, st>>>(
+    return static_cast<int>(ds_launch_pdl(
+        dspark_markov_add_argmax_batch_kernel, g, 256, 0, st,
         logits_base, m_embed, m_head, prev_toks, g_dspark_am_val, g_dspark_am_idx,
-        g_dspark_am_done, out_toks, row_stride, tok_stride, vocab, rank);
-    return static_cast<int>(cudaGetLastError());
+        g_dspark_am_done, out_toks, row_stride, tok_stride, vocab, rank));
 }
 
 int ds_dspark_markov_pruned_argmax_f32(
@@ -6604,10 +6666,10 @@ int ds_dspark_markov_pruned_argmax_f32(
             const_cast<float*>(logits_row), m_embed, m_head, prev_tok_ptr, out_tok_ptr, vocab, rank, stream);
     }
     ensure_dspark_am_ws();
-    dspark_markov_pruned_argmax_kernel<<<DSPARK_PRUNED_BLOCKS, 256, 0, st>>>(
+    return static_cast<int>(ds_launch_pdl(
+        dspark_markov_pruned_argmax_kernel, DSPARK_PRUNED_BLOCKS, 256, 0, st,
         logits_row, m_embed, m_head, m_head_norm, prev_tok_ptr, base_v0_ptr,
-        g_dspark_am_val, g_dspark_am_idx, g_dspark_am_done, out_tok_ptr, vocab);
-    return static_cast<int>(cudaGetLastError());
+        g_dspark_am_val, g_dspark_am_idx, g_dspark_am_done, out_tok_ptr, vocab));
 }
 
 } // extern "C"
@@ -7317,6 +7379,7 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_add_max_zero_kernel(
     uint32_t* __restrict__ done_counter,
     MbSampleWorkspace* __restrict__ ws,
     int vocab) {
+    ds_pdl_wait();
     uint32_t prev_tok = prev_tok_ptr[0];
     int tid = threadIdx.x;
     if (prev_tok >= static_cast<uint32_t>(vocab)) {
@@ -7474,6 +7537,8 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_add_max_zero_kernel(
             }
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 // Batched multi-stream Markov bigram add (in-place) + fused max/argmax + workspace zero!
@@ -7494,6 +7559,7 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_add_max_zero_batch_kerne
     int vocab) {
     int s = static_cast<int>(blockIdx.y);
     float* logits_row = logits_base + static_cast<size_t>(s) * row_stride;
+    ds_pdl_wait();
     uint32_t prev_tok = prev_toks[s * tok_stride];
     float* part_val = part_val_base + s * DSPARK_AM_BLOCKS;
     uint32_t* part_idx = part_idx_base + s * DSPARK_AM_BLOCKS;
@@ -7654,6 +7720,8 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_add_max_zero_batch_kerne
             }
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 // Stage 1a: dim3(n_blks, n_rows) -> per-block (max, argmax) with float4 LDG.E.128 vectorization
@@ -8500,7 +8568,8 @@ extern "C" int ds_dspark_markov_add_sample_save_meta_f32(
     if (rank == 256 && vocab >= 4096) {
         ensure_mb_ws();
         ensure_dspark_am_ws();
-        dspark_markov_add_max_zero_kernel<<<DSPARK_AM_BLOCKS, 256, 0, st>>>(
+        ds_launch_pdl(
+            dspark_markov_add_max_zero_kernel, DSPARK_AM_BLOCKS, 256, 0, st,
             logits_row, m_embed, m_head, prev_tok_ptr, temp_ptr,
             g_dspark_am_val, g_dspark_am_idx, g_dspark_am_done, g_mb_ws, vocab);
         int n_blks = 160; // Saturates all 160 SM103 SMs (2.5x fewer elements/CTA vs 64)!
@@ -8547,7 +8616,8 @@ extern "C" int ds_dspark_markov_add_sample_save_meta_batch_f32(
         ensure_dspark_am_ws();
         int n_blks_am = min(DSPARK_AM_BLOCKS, max(32, DSPARK_AM_BLOCKS / n_streams));
         dim3 g_am(n_blks_am, n_streams);
-        dspark_markov_add_max_zero_batch_kernel<<<g_am, 256, 0, st>>>(
+        ds_launch_pdl(
+            dspark_markov_add_max_zero_batch_kernel, g_am, 256, 0, st,
             logits_base, m_embed, m_head, prev_toks, temps,
             g_dspark_am_val, g_dspark_am_idx, g_dspark_am_done, g_mb_ws,
             row_stride, tok_stride, vocab);
@@ -8802,6 +8872,7 @@ __global__ void dspark_confidence_hc_f32_kernel(
     int tid = threadIdx.x;
     int lane = tid & 31;
     int warp = tid >> 5;
+    ds_pdl_wait();
 
     float pm[4];
     for (int c = 0; c < hc_mult && c < 4; ++c) {
@@ -8837,6 +8908,8 @@ __global__ void dspark_confidence_hc_f32_kernel(
             out_conf[step] = 1.0f / (1.0f + expf(-z));
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 // Batched multi-stream DSpark Confidence Head:
@@ -8864,6 +8937,7 @@ __global__ void dspark_confidence_hc_batch_f32_kernel(
     int tid = threadIdx.x;
     int lane = tid & 31;
     int warp = tid >> 5;
+    ds_pdl_wait();
 
     float pm[4];
     for (int c = 0; c < hc_mult && c < 4; ++c) {
@@ -8899,6 +8973,8 @@ __global__ void dspark_confidence_hc_batch_f32_kernel(
             out_conf[row] = 1.0f / (1.0f + expf(-z));
         }
     }
+    __syncthreads();
+    ds_pdl_trigger();
 }
 
 extern "C" int ds_dspark_confidence_hc_f32(
@@ -8917,10 +8993,10 @@ extern "C" int ds_dspark_confidence_hc_f32(
     ds_stream_t stream) {
     if (k_steps <= 0) return 0;
     float inv_temp = 1.0f / fmaxf(temperature, 1e-6f);
-    dspark_confidence_hc_f32_kernel<<<k_steps, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    return static_cast<int>(ds_launch_pdl(
+        dspark_confidence_hc_f32_kernel, k_steps, 256, 0, static_cast<cudaStream_t>(stream),
         x_hc, pre_mix, markov_embed, prev_tok_ids, conf_weight, out_conf,
-        hidden, hc_mult, markov_rank, vocab, inv_temp);
-    return static_cast<int>(cudaGetLastError());
+        hidden, hc_mult, markov_rank, vocab, inv_temp));
 }
 
 extern "C" int ds_dspark_confidence_hc_batch_f32(
@@ -8942,8 +9018,8 @@ extern "C" int ds_dspark_confidence_hc_batch_f32(
     ds_stream_t stream) {
     if (n_streams <= 0 || k_steps <= 0) return 0;
     float inv_temp = 1.0f / fmaxf(temperature, 1e-6f);
-    dspark_confidence_hc_batch_f32_kernel<<<n_streams * k_steps, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    return static_cast<int>(ds_launch_pdl(
+        dspark_confidence_hc_batch_f32_kernel, n_streams * k_steps, 256, 0, static_cast<cudaStream_t>(stream),
         x_hc, pre_mix, markov_embed, prev_tok_ids, conf_weight, out_conf,
-        k_steps, block_size, prev_tok_stride, hidden, hc_mult, markov_rank, vocab, inv_temp);
-    return static_cast<int>(cudaGetLastError());
+        k_steps, block_size, prev_tok_stride, hidden, hc_mult, markov_rank, vocab, inv_temp));
 }

@@ -9484,4 +9484,225 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end CUDA Graph capture/replay verification of PDL-annotated decode kernel chains"
+    )]
+    fn gb300_pdl_decode_chain_cuda_graph_exact() {
+        let dev = Gb300Device::init().expect("GB300 ATS init");
+        let stream = dev.create_stream().expect("stream");
+
+        let m = 4usize;
+        let d = 5120usize;
+        let hc = 4usize;
+        let inter = 512usize;
+        let vocab = 1024usize;
+        let rank = 256usize;
+        let block = 5usize;
+
+        let to_bf16_vec = |n: usize, scale: f32| -> Vec<u16> {
+            (0..n)
+                .map(|i| {
+                    let v = f32::from(u16::try_from((i * 17 + 3) % 31).unwrap()) - 15.0;
+                    bf16::from_f32(v * scale).to_bits()
+                })
+                .collect()
+        };
+
+        let h_a = DeviceBuf::from_slice(&to_bf16_vec(m * hc * d, 0.02), &stream).unwrap();
+        let h_b = DeviceBuf::<u16>::alloc(m * hc * d).unwrap();
+        let sub_out = DeviceBuf::from_slice(&to_bf16_vec(m * d, 0.01), &stream).unwrap();
+        let norm_w = DeviceBuf::from_slice(&vec![bf16::from_f32(1.0).to_bits(); d], &stream).unwrap();
+        let h_norm = DeviceBuf::<u16>::alloc(m * d).unwrap();
+        let fn_w = DeviceBuf::from_slice(&vec![0.001f32; 24 * hc * d], &stream).unwrap();
+        let hc_scale = DeviceBuf::from_slice(&[0.1f32; 24], &stream).unwrap();
+        let hc_base = DeviceBuf::from_slice(&[0.25f32; 24], &stream).unwrap();
+        let pm_a = DeviceBuf::from_slice(&vec![0.25f32; m * hc], &stream).unwrap();
+        let pm_b = DeviceBuf::<f32>::alloc(m * hc).unwrap();
+        let post_mix = DeviceBuf::<f32>::alloc(m * hc).unwrap();
+        let comb_mix = DeviceBuf::<f32>::alloc(m * hc * hc).unwrap();
+
+        let w13_out = DeviceBuf::from_slice(&to_bf16_vec(m * 2 * inter, 0.05), &stream).unwrap();
+        let swiglu_out = DeviceBuf::<u16>::alloc(m * inter).unwrap();
+
+        let m_embed = DeviceBuf::from_slice(&to_bf16_vec(vocab * rank, 0.02), &stream).unwrap();
+        let m_head = DeviceBuf::from_slice(&to_bf16_vec(vocab * rank, 0.02), &stream).unwrap();
+        let logits_init: Vec<f32> = (0..block * vocab)
+            .map(|i| f32::from(u16::try_from((i * 29 + 7) % 101).unwrap()) * 0.05 - 2.5)
+            .collect();
+        let mut logits = DeviceBuf::from_slice(&logits_init, &stream).unwrap();
+        let mut out_ids = DeviceBuf::from_slice(&[7u32, 0, 0, 0, 0, 0], &stream).unwrap();
+        let conf_h = DeviceBuf::from_slice(&to_bf16_vec(block * hc * d, 0.01), &stream).unwrap();
+        let conf_pm = DeviceBuf::from_slice(&vec![0.25f32; block * hc], &stream).unwrap();
+        let conf_w = DeviceBuf::from_slice(&to_bf16_vec(d + rank, 0.01), &stream).unwrap();
+        let out_conf = DeviceBuf::<f32>::alloc(block).unwrap();
+
+        let run_chain = |st: &CudaStream| -> Result<()> {
+            let raw = st.raw();
+            check_cuda(
+                // SAFETY: all device buffers are live and sized for (m=4, d=5120, hc=4).
+                unsafe {
+                    ffi::ds_hc_pre_rmsnorm_bf16(
+                        h_a.as_ptr(),
+                        pm_a.as_ptr(),
+                        norm_w.as_ptr(),
+                        h_norm.as_ptr().cast_mut(),
+                        i32::try_from(m).unwrap(),
+                        i32::try_from(d).unwrap(),
+                        i32::try_from(hc).unwrap(),
+                        1e-6,
+                        raw,
+                    )
+                },
+                "pdl_hc_pre",
+            )?;
+            check_cuda(
+                // SAFETY: all device buffers are live and sized for (m=4, d=5120, hc=4).
+                unsafe {
+                    ffi::ds_hc_mixes_sinkhorn_fused_bf16(
+                        h_a.as_ptr(),
+                        fn_w.as_ptr(),
+                        hc_scale.as_ptr(),
+                        hc_base.as_ptr(),
+                        pm_b.as_ptr().cast_mut(),
+                        post_mix.as_ptr().cast_mut(),
+                        comb_mix.as_ptr().cast_mut(),
+                        0,
+                        i32::try_from(m).unwrap(),
+                        1e-6,
+                        1e-6,
+                        raw,
+                    )
+                },
+                "pdl_hc_mixes",
+            )?;
+            check_cuda(
+                // SAFETY: all device buffers are live and sized for (m=4, d=5120, hc=4).
+                unsafe {
+                    ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                        sub_out.as_ptr(),
+                        std::ptr::null_mut(),
+                        h_a.as_ptr(),
+                        post_mix.as_ptr(),
+                        comb_mix.as_ptr(),
+                        h_b.as_ptr().cast_mut(),
+                        pm_b.as_ptr(),
+                        norm_w.as_ptr(),
+                        h_norm.as_ptr().cast_mut(),
+                        i32::try_from(m).unwrap(),
+                        0,
+                        0,
+                        0,
+                        1e-6,
+                        raw,
+                    )
+                },
+                "pdl_hc_post_pre",
+            )?;
+            check_cuda(
+                // SAFETY: all device buffers are live and sized for (m=4, inter=512).
+                unsafe {
+                    ffi::ds_swiglu_stacked_bf16(
+                        w13_out.as_ptr(),
+                        swiglu_out.as_ptr().cast_mut(),
+                        i32::try_from(m).unwrap(),
+                        i32::try_from(inter).unwrap(),
+                        7.0,
+                        raw,
+                    )
+                },
+                "pdl_swiglu",
+            )?;
+            for step in 0..block {
+                // SAFETY: step < block=5 stays within logits[block * vocab].
+                let logits_row = unsafe { logits.as_ptr().cast_mut().add(step * vocab) };
+                // SAFETY: step < 5 stays within out_ids[6].
+                let prev_id = unsafe { out_ids.as_ptr().add(step) };
+                // SAFETY: step + 1 <= 5 stays within out_ids[6].
+                let next_id = unsafe { out_ids.as_ptr().cast_mut().add(step + 1) };
+                check_cuda(
+                    // SAFETY: all pointers are live device buffers sized for (vocab=1024, rank=256).
+                    unsafe {
+                        ffi::ds_dspark_markov_add_argmax_f32(
+                            logits_row,
+                            m_embed.as_ptr(),
+                            m_head.as_ptr(),
+                            prev_id,
+                            next_id,
+                            i32::try_from(vocab).unwrap(),
+                            i32::try_from(rank).unwrap(),
+                            raw,
+                        )
+                    },
+                    "pdl_markov",
+                )?;
+            }
+            check_cuda(
+                // SAFETY: all device buffers are live and sized for (block=5, d=5120, hc=4, rank=256).
+                unsafe {
+                    ffi::ds_dspark_confidence_hc_f32(
+                        conf_h.as_ptr(),
+                        conf_pm.as_ptr(),
+                        m_embed.as_ptr(),
+                        out_ids.as_ptr(),
+                        conf_w.as_ptr(),
+                        out_conf.as_ptr().cast_mut(),
+                        i32::try_from(block).unwrap(),
+                        i32::try_from(d).unwrap(),
+                        i32::try_from(hc).unwrap(),
+                        i32::try_from(rank).unwrap(),
+                        i32::try_from(vocab).unwrap(),
+                        1.0,
+                        raw,
+                    )
+                },
+                "pdl_conf",
+            )
+        };
+
+        // 1. Eager reference run (also initializes persistent sync/workspace buffers before capture).
+        run_chain(&stream).expect("eager PDL chain");
+        stream.sync().unwrap();
+
+        let mut ref_hb = vec![0u16; m * hc * d];
+        let mut ref_hnorm = vec![0u16; m * d];
+        let mut ref_swiglu = vec![0u16; m * inter];
+        let mut ref_ids = vec![0u32; 6];
+        let mut ref_conf = vec![0.0f32; block];
+        h_b.copy_to_host(&mut ref_hb, &stream).unwrap();
+        h_norm.copy_to_host(&mut ref_hnorm, &stream).unwrap();
+        swiglu_out.copy_to_host(&mut ref_swiglu, &stream).unwrap();
+        out_ids.copy_to_host(&mut ref_ids, &stream).unwrap();
+        out_conf.copy_to_host(&mut ref_conf, &stream).unwrap();
+        stream.sync().unwrap();
+
+        // 2. Capture entire PDL chain into a CUDA Graph and replay 5 times.
+        let graph = CudaGraphExec::capture(&stream, run_chain).expect("capture PDL CUDA Graph");
+        for _ in 0..5 {
+            logits.copy_from_host(&logits_init, &stream).unwrap();
+            out_ids.copy_from_host(&[7u32, 0, 0, 0, 0, 0], &stream).unwrap();
+            graph.launch(&stream).expect("replay PDL CUDA Graph");
+        }
+        stream.sync().unwrap();
+
+        let mut got_hb = vec![0u16; m * hc * d];
+        let mut got_hnorm = vec![0u16; m * d];
+        let mut got_swiglu = vec![0u16; m * inter];
+        let mut got_ids = vec![0u32; 6];
+        let mut got_conf = vec![0.0f32; block];
+        h_b.copy_to_host(&mut got_hb, &stream).unwrap();
+        h_norm.copy_to_host(&mut got_hnorm, &stream).unwrap();
+        swiglu_out.copy_to_host(&mut got_swiglu, &stream).unwrap();
+        out_ids.copy_to_host(&mut got_ids, &stream).unwrap();
+        out_conf.copy_to_host(&mut got_conf, &stream).unwrap();
+        stream.sync().unwrap();
+
+        assert_eq!(got_hb, ref_hb, "PDL CUDA Graph h_b diverged from eager");
+        assert_eq!(got_hnorm, ref_hnorm, "PDL CUDA Graph h_norm diverged from eager");
+        assert_eq!(got_swiglu, ref_swiglu, "PDL CUDA Graph swiglu diverged from eager");
+        assert_eq!(got_ids, ref_ids, "PDL CUDA Graph 5-step Markov ids diverged from eager");
+        assert_eq!(got_conf, ref_conf, "PDL CUDA Graph confidence diverged from eager");
+    }
 }
