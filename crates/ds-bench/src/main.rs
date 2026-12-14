@@ -12,6 +12,7 @@
 //! markdown rendering in `receipt`.
 
 mod coherence;
+mod decode_floors;
 mod kernel_bench;
 mod nums;
 mod receipt;
@@ -28,7 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, ensure};
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use ds_arena::ArenaPool;
 use ds_config::ModelConfig;
 use ds_engine::{EngineHandle, EngineMode};
@@ -56,12 +57,31 @@ enum ModeArg {
     Mock,
 }
 
+#[derive(Debug, Subcommand)]
+enum BenchCommand {
+    /// Measure cold-LLC per-role GB300 decode-floor scorecard across all 8 DeepSeek-V4.1 roles.
+    DecodeFloors {
+        /// Comma-separated decode batch sizes M to measure (default: 1,6,16).
+        #[arg(long, default_value = "1,6,16")]
+        batches: String,
+        /// Timed CUDA-event iterations per role (default: 25).
+        #[arg(long, default_value_t = 25)]
+        iters: usize,
+        /// Output directory for JSON + Markdown receipts (default: results).
+        #[arg(long, default_value = "results")]
+        results_dir: PathBuf,
+    },
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "ds-bench",
     about = "5-minute-capped GB300 SM103 + OpenAI Responses API benchmark"
 )]
 struct Args {
+    /// Optional subcommand (omit for the default 5-minute benchmark & verification cycle).
+    #[command(subcommand)]
+    command: Option<BenchCommand>,
     /// Hard wall-clock cap in seconds for ds-bench (must be 1..=300; default: 300s = 5 minutes).
     #[arg(long, default_value_t = HARD_MAX_CYCLE_SECONDS)]
     max_seconds: u64,
@@ -919,6 +939,16 @@ fn run_main() -> Result<u8> {
         .init();
 
     let args = Args::parse();
+    if let Some(BenchCommand::DecodeFloors {
+        batches,
+        iters,
+        results_dir,
+    }) = args.command
+    {
+        let parsed = parse_concurrencies(&batches)?;
+        decode_floors::run_decode_floors(&parsed, iters.max(3), &results_dir)?;
+        return Ok(0);
+    }
     let settings = RunSettings::try_from_args(&args)?;
     let start = Instant::now();
     let deadline = start + Duration::from_secs(settings.max_seconds);

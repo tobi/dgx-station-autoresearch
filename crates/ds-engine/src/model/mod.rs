@@ -2533,6 +2533,8 @@ pub struct Gb300ModelRunner {
     evict_mask_stage: UvaPinnedBuf<ffi::DsMaskPatch>,
     /// Round-robin starting layer for fair cross-layer hot-swap promotion.
     pub swap_layer_cursor: usize,
+    /// Deterministic `P(e_{L+1} | e_L)` cross-layer expert transition predictor (Grace RAM, 0 HBM).
+    pub(super) expert_predictor: expert_interest::CrossLayerExpertPredictor,
     /// Event that forks the attention branch off `stream`.
     pub ev_fork_attn: CudaEvent,
     /// Event signalled once the attention branch wrote its KV.
@@ -3595,6 +3597,7 @@ impl Gb300ModelRunner {
             evict_ptr_stage: UvaPinnedBuf::alloc(1)?,
             evict_mask_stage: UvaPinnedBuf::alloc(1)?,
             swap_layer_cursor: 0,
+            expert_predictor: expert_interest::CrossLayerExpertPredictor::for_ds41(),
             ev_fork_attn: CudaEvent::new()?,
             ev_join_kv: CudaEvent::new()?,
             ev_join_attn: CudaEvent::new()?,
@@ -4000,6 +4003,7 @@ impl Gb300ModelRunner {
             evict_ptr_stage: UvaPinnedBuf::alloc(32)?,
             evict_mask_stage: UvaPinnedBuf::alloc(ds41::NUM_HIDDEN_LAYERS)?,
             swap_layer_cursor: 0,
+            expert_predictor: expert_interest::CrossLayerExpertPredictor::for_ds41(),
             ev_fork_attn: CudaEvent::new()?,
             ev_join_kv: CudaEvent::new()?,
             ev_join_attn: CudaEvent::new()?,
@@ -4245,6 +4249,7 @@ pub(crate) fn sample_batch_logits(
 
 mod decode;
 mod dspark;
+mod expert_interest;
 mod layers;
 mod paged_kv;
 mod prefill;

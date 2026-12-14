@@ -199,6 +199,13 @@ int ds_cuda_event_create(ds_event_t* out_ev) {
     return static_cast<int>(err);
 }
 
+int ds_cuda_event_create_timed(ds_event_t* out_ev) {
+    cudaEvent_t ev = nullptr;
+    cudaError_t err = cudaEventCreateWithFlags(&ev, cudaEventDefault);
+    if (err == cudaSuccess) *out_ev = static_cast<ds_event_t>(ev);
+    return static_cast<int>(err);
+}
+
 int ds_cuda_event_destroy(ds_event_t ev) {
     if (!ev) return 0;
     return static_cast<int>(cudaEventDestroy(static_cast<cudaEvent_t>(ev)));
@@ -218,6 +225,14 @@ int ds_cuda_event_query(ds_event_t ev) {
 
 int ds_cuda_event_sync(ds_event_t ev) {
     return static_cast<int>(cudaEventSynchronize(static_cast<cudaEvent_t>(ev)));
+}
+
+int ds_cuda_event_elapsed_ms(ds_event_t start, ds_event_t stop, float* out_ms) {
+    float ms = 0.0f;
+    cudaError_t err =
+        cudaEventElapsedTime(&ms, static_cast<cudaEvent_t>(start), static_cast<cudaEvent_t>(stop));
+    if (err == cudaSuccess && out_ms) *out_ms = ms;
+    return static_cast<int>(err);
 }
 
 int ds_cuda_stream_wait_event(ds_stream_t stream, ds_event_t ev) {

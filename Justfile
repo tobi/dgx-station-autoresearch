@@ -51,6 +51,11 @@ test: verify-specs clippy
     cargo test --release -p d1-decision -- --skip rtx2000_
     cargo test --release -p ds-cli --bin ds -- --skip gb300_
 
+# Measure cold-LLC per-role GB300 decode-floor scorecard across all 8 DeepSeek-V4.1 roles (<=300s).
+bench-decode-floors batches="1,6,16" iters="25":
+    cargo build --release --locked -p ds-bench
+    ./scripts/run_test_cycle.sh --command target/release/ds-bench decode-floors --batches {{batches}} --iters {{iters}} --results-dir results
+
 # Measure max C=1 & C=4 TPS on a 3-turn shared-prefix coding task against live ds serve (<=300s).
 bench url="http://127.0.0.1:8002":
     ./scripts/run_test_cycle.sh --command uv run --quiet python scripts/bench_coding.py --url {{url}}

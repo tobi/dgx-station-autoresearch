@@ -29,6 +29,10 @@ impl Gb300ModelRunner {
         let mut mask_dirty = [false; ds41::NUM_HIDDEN_LAYERS];
 
         // Update per-expert true activity counts from GPU 384-bit used_mask (1,920B total, ~2us on Grace!)
+        // and collect active expert lists for P(e_{L+1} | e_L) cross-layer transition tracking.
+        let mut active_per_layer: Vec<Vec<usize>> = (0..n_layers)
+            .map(|_| Vec::with_capacity(ds41::NUM_EXPERTS_PER_TOK * 2))
+            .collect();
         {
             let used_masks = self.scratch.d_layer_used_mask.as_mut_slice();
             for lid in 0..n_layers {
@@ -42,6 +46,7 @@ impl Gb300ModelRunner {
                         bits &= bits - 1;
                         let e = w * 64 + b_idx;
                         if e < layer.expert_activity.len() {
+                            active_per_layer[lid].push(e);
                             let v = layer.expert_activity[e].saturating_add(1);
                             layer.expert_activity[e] = v;
                             layer.expert_last_seen[e] = now_step;
@@ -67,6 +72,7 @@ impl Gb300ModelRunner {
                 }
             }
         }
+        self.expert_predictor.observe_step(&active_per_layer);
 
         if now_step.is_multiple_of(2048) && !self.cumulative_expert_hits.is_empty() {
             save_hot_expert_cache(&self.cumulative_expert_hits);
@@ -216,6 +222,166 @@ impl Gb300ModelRunner {
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 let dst_hbm_ptr = unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * EXP_STRIDE) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                let src_uva_ptr = unsafe { uva_slab.as_ptr().add(cold_uva_slot * EXP_STRIDE) };
+                layer.uva_miss_hits[e_cold] = 0;
+                dma_jobs[started] = (dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot);
+                started += 1;
+            }
+        }
+
+        // Phase 1b: Proactive cross-layer P(e_{L+1} | e_L) cold-expert prefetch using remaining
+        // `swap_stream` DMA budget. Preserves the exact same LFU victim selection, 3x hysteresis,
+        // lazy UVA backing, and evict-before-DMA patch order required by `ExpertHotSwap.tla`.
+        if allow_new_swaps && started < max_sw {
+            let remaining = max_sw - started;
+            let predicted = {
+                let layers_ref = &self.layers;
+                let pending_ref = &self.pending_swaps;
+                let staged_ref = &dma_jobs[..started];
+                self.expert_predictor
+                    .predict_cold_candidates(&active_per_layer, remaining * 2, |nlid, e_cold| {
+                        nlid < layers_ref.len()
+                            && e_cold < layers_ref[nlid].hbm_slot_of.len()
+                            && layers_ref[nlid].hbm_slot_of[e_cold] < 0
+                            && layers_ref[nlid].uva_backing_slot[e_cold] >= 0
+                            && !pending_ref
+                                .iter()
+                                .any(|&(pl, pe, _, _)| pl == nlid && pe == e_cold)
+                            && !staged_ref
+                                .iter()
+                                .any(|&(_, _, jl, je, _)| jl == nlid && je == e_cold)
+                    })
+            };
+            for cand in predicted {
+                if started >= max_sw {
+                    break;
+                }
+                let lid = cand.layer_id;
+                let e_cold = cand.expert_id;
+                if dma_jobs[..started]
+                    .iter()
+                    .any(|&(_, _, jl, je, _)| jl == lid && je == e_cold)
+                {
+                    continue;
+                }
+                let layer = &mut self.layers[lid];
+                let hbm_len = layer.hbm_ids.len();
+                let floor = layer.swap_floor_slot;
+                if floor >= hbm_len {
+                    continue;
+                }
+                let equiv_hits =
+                    super::expert_interest::CrossLayerExpertPredictor::score_to_equiv_hits(
+                        cand.score_q10,
+                    );
+                let cold_act = layer.expert_activity[e_cold]
+                    .max(layer.uva_miss_hits[e_cold])
+                    .max(equiv_hits);
+                let span = hbm_len - floor;
+                let mut best_slot = 0usize;
+                let mut best_act = u16::MAX;
+                let mut found = false;
+                let mut scan_slot = layer.evict_cursor.clamp(floor, hbm_len - 1);
+                let can_lazy_back =
+                    layer.uva_next_spare_slot < layer.uva_total_slots && self.store.is_some();
+                for _ in 0..span {
+                    let cand_e = layer.hbm_ids[scan_slot];
+                    let in_flight = self
+                        .pending_swaps
+                        .iter()
+                        .any(|&(pl, _, ps, _)| pl == lid && ps == scan_slot)
+                        || dma_jobs[..started]
+                            .iter()
+                            .any(|&(_, _, jl, _, js)| jl == lid && js == scan_slot);
+                    if !in_flight && (layer.uva_backing_slot[cand_e] >= 0 || can_lazy_back) {
+                        let age = now_step.wrapping_sub(layer.expert_last_seen[cand_e]);
+                        let act = if age > stale_age { 0 } else { layer.expert_activity[cand_e] };
+                        if act < best_act {
+                            best_act = act;
+                            best_slot = scan_slot;
+                            found = true;
+                            if act == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    scan_slot = if scan_slot > floor { scan_slot - 1 } else { hbm_len - 1 };
+                }
+                if !found || (best_act > 0 && cold_act < best_act.saturating_mul(swap_hysteresis_num)) {
+                    continue;
+                }
+                let hbm_slot = best_slot;
+                let e_evict = layer.hbm_ids[hbm_slot];
+                layer.evict_cursor = if hbm_slot > floor { hbm_slot - 1 } else { hbm_len - 1 };
+
+                if layer.uva_backing_slot[e_evict] < 0 {
+                    let Some(ref store) = self.store else {
+                        continue;
+                    };
+                    if layer.uva_next_spare_slot >= layer.uva_total_slots {
+                        continue;
+                    }
+                    let spare_slot = layer.uva_next_spare_slot;
+                    let Some(ref mut uva_slab_mut) = layer.uva_expert_slab else {
+                        continue;
+                    };
+                    let dst_sl = &mut uva_slab_mut.as_mut_slice()
+                        [spare_slot * EXP_STRIDE..(spare_slot + 1) * EXP_STRIDE];
+                    let ep = format!("layers.{lid}.ffn.experts.{e_evict}");
+                    if pack_expert_into_slot(store, &ep, dst_sl).is_err() {
+                        continue;
+                    }
+                    layer.uva_backing_slot[e_evict] = dim_i16(spare_slot);
+                    layer.uva_next_spare_slot += 1;
+                }
+
+                let (Some(hbm_slab), Some(uva_slab)) =
+                    (&mut layer.hbm_expert_slab, &layer.uva_expert_slab)
+                else {
+                    continue;
+                };
+                let evict_uva_slot = dim_usize(layer.uva_backing_slot[e_evict]);
+                let cold_uva_slot = dim_usize(layer.uva_backing_slot[e_cold]);
+
+                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                let evict_uva_base = unsafe { uva_slab.as_ptr().add(evict_uva_slot * EXP_STRIDE) };
+                let ptr_uva = ffi::DsMxfp4ExpertPtrs {
+                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
+                    w1: unsafe { evict_uva_base.add(EXP_W1_OFF) },
+                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
+                    w1_scale: unsafe { evict_uva_base.add(EXP_W1_SC_OFF) },
+                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
+                    w2: unsafe { evict_uva_base.add(EXP_W2_OFF) },
+                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
+                    w2_scale: unsafe { evict_uva_base.add(EXP_W2_SC_OFF) },
+                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
+                    w3: unsafe { evict_uva_base.add(EXP_W3_OFF) },
+                    // SAFETY: fixed offset `< EXP_STRIDE` stays inside this expert slot.
+                    w3_scale: unsafe { evict_uva_base.add(EXP_W3_SC_OFF) },
+                    is_hbm: 0,
+                };
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "the patch lands in one staging slot through the slab offset it computes"
+                )]
+                // SAFETY: `started < max_sw <= 32`, staying strictly inside `evict_ptr_stage`.
+                unsafe {
+                    self.evict_ptr_stage.as_mut_ptr().add(started).write(
+                        ffi::DsExpertPtrPatch {
+                            dst: layer.expert_ptr_table.as_mut_ptr().add(e_evict),
+                            val: ptr_uva,
+                        },
+                    );
+                }
+                layer.hbm_slot_of[e_evict] = -1;
+                layer.hbm_mask_host[e_evict >> 6] &= !(1u64 << (e_evict & 63));
+                if lid < mask_dirty.len() {
+                    mask_dirty[lid] = true;
+                }
+
+                // SAFETY: `hbm_slot < hbm_len` stays inside `hbm_slab`.
+                let dst_hbm_ptr = unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * EXP_STRIDE) };
+                // SAFETY: `cold_uva_slot` stays inside `uva_slab`.
                 let src_uva_ptr = unsafe { uva_slab.as_ptr().add(cold_uva_slot * EXP_STRIDE) };
                 layer.uva_miss_hits[e_cold] = 0;
                 dma_jobs[started] = (dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot);

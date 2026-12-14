@@ -44,10 +44,12 @@ const char* ds_cuda_last_error_str(void);
 // CUDA Graph capture & replay (eliminates host launch overhead per layer!)
 typedef void* ds_event_t;
 int ds_cuda_event_create(ds_event_t* out_ev);
+int ds_cuda_event_create_timed(ds_event_t* out_ev);
 int ds_cuda_event_destroy(ds_event_t ev);
 int ds_cuda_event_record(ds_event_t ev, ds_stream_t stream);
 int ds_cuda_event_query(ds_event_t ev);
 int ds_cuda_event_sync(ds_event_t ev);
+int ds_cuda_event_elapsed_ms(ds_event_t start, ds_event_t stop, float* out_ms);
 int ds_cuda_stream_wait_event(ds_stream_t stream, ds_event_t ev);
 
 typedef void* ds_graph_exec_t;

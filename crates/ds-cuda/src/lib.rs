@@ -219,6 +219,8 @@ pub mod ffi {
         pub fn ds_cuda_last_error_str() -> *const libc::c_char;
         /// Creates a lightweight event usable for cross-stream fences and stage done signals.
         pub fn ds_cuda_event_create(out_ev: *mut DsEvent) -> i32;
+        /// Creates a timing-enabled CUDA event for GPU-side elapsed time measurements.
+        pub fn ds_cuda_event_create_timed(out_ev: *mut DsEvent) -> i32;
         /// Destroys an event after every stream that waits on it has been synced.
         pub fn ds_cuda_event_destroy(ev: DsEvent) -> i32;
         /// Stamps an event with the current position of `stream` so other streams can wait on that point.
@@ -227,6 +229,8 @@ pub mod ffi {
         pub fn ds_cuda_event_query(ev: DsEvent) -> i32;
         /// Blockes the host until the event has fired.
         pub fn ds_cuda_event_sync(ev: DsEvent) -> i32;
+        /// Returns elapsed GPU time in milliseconds between two timing-enabled events.
+        pub fn ds_cuda_event_elapsed_ms(start: DsEvent, stop: DsEvent, out_ms: *mut f32) -> i32;
         /// Folks `stream` behind an event, fusing GPU-side ordering without a host sync.
         pub fn ds_cuda_stream_wait_event(stream: DsStream, ev: DsEvent) -> i32;
         /// Starts capturing every launch queued on `stream` into a CUDA graph (whole-step replay drops launch overhead).
@@ -2308,6 +2312,38 @@ impl CudaEvent {
         // SAFETY: `raw` is a stack local the driver only writes on success.
         check_cuda(unsafe { ffi::ds_cuda_event_create(&raw mut raw) }, "event_create")?;
         Ok(Self { raw })
+    }
+
+    /// Creates a timing-enabled CUDA event suitable for [`Self::elapsed_us`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when CUDA cannot create a timed event (a lost device).
+    pub fn new_timed() -> Result<Self> {
+        let mut raw: ffi::DsEvent = std::ptr::null_mut();
+        check_cuda(
+            // SAFETY: `raw` is a stack local the driver only writes on success.
+            unsafe { ffi::ds_cuda_event_create_timed(&raw mut raw) },
+            "event_create_timed",
+        )?;
+        Ok(Self { raw })
+    }
+
+    /// Returns elapsed GPU time in microseconds from `start` to `self` (both must be created with
+    /// [`Self::new_timed`] and synchronized before querying).
+    ///
+    /// # Errors
+    ///
+    /// Fails if either event was created without timing or has not completed yet.
+    #[inline]
+    pub fn elapsed_us(&self, start: &Self) -> Result<f64> {
+        let mut ms = 0.0f32;
+        check_cuda(
+            // SAFETY: both event handles are live and `ms` is a stack local written on success.
+            unsafe { ffi::ds_cuda_event_elapsed_ms(start.raw, self.raw, &raw mut ms) },
+            "event_elapsed_ms",
+        )?;
+        Ok(f64::from(ms) * 1e3)
     }
 
     /// Stamps the event with the current position of `stream` so another stream can wait on it.
