@@ -962,7 +962,9 @@ impl Gb300ModelRunner {
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, b);
         flight.set_subop(FlightSubop::GpuExec);
 
-        // 1. Write ATS-coherent UVA inputs, epoch, AND rejection sampler params BEFORE graph launch!
+        // 1. Ensure paged KV blocks are mapped & exclusively owned (CoW partial tail if shared),
+        //    then write ATS-coherent UVA inputs, epoch, AND rejection sampler params BEFORE graph launch!
+        self.ensure_kv_pages_writable_batch(pos_ids, seq_slots)?;
         self.engram_epoch = self.engram_epoch.wrapping_add(1);
         if self.engram_epoch == 0 {
             self.engram_epoch = 1;
