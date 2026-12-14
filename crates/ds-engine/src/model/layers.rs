@@ -344,15 +344,18 @@ impl Gb300ModelRunner {
                     check_cuda(
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
-                            ffi::ds_indexer_append_k_and_rope_latent_fp4(
+                            let pkv = &self.scratch.paged_kv[comp.kv_src_idx];
+                            ffi::ds_indexer_append_k_and_rope_latent_fp4_paged(
                                 self.scratch.idx_k_raw_f32.as_ptr(),
                                 kn.as_ptr(),
                                 self.scratch.comp_latent.as_ptr(),
                                 rope_ptr,
                                 self.scratch.d_pos_ids.as_ptr(),
                                 self.scratch.d_seq_slots.as_ptr(),
-                                self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
-                                self.scratch.compress_kv[comp.kv_src_idx].as_ptr().cast_mut(),
+                                pkv.index_k_pool.as_ptr().cast_mut(),
+                                pkv.compress_kv_pool.as_ptr().cast_mut(),
+                                pkv.page_table.as_ptr(),
+                                pkv.max_pages_i32(),
                                 count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
                                 count_i32(b),
                                 count_i32(comp.ratio),
@@ -524,10 +527,13 @@ impl Gb300ModelRunner {
             check_cuda(
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
-                    ffi::ds_indexer_score_topk_candidates_ring_fp4(
+                    let pkv = &self.scratch.paged_kv[idx.kv_src_idx];
+                    ffi::ds_indexer_score_topk_candidates_ring_fp4_paged(
                         self.scratch.idx_q_bf16.as_ptr(),
                         self.scratch.idx_w_f32.as_ptr(),
-                        self.scratch.index_k[idx.kv_src_idx].as_ptr(),
+                        pkv.index_k_pool.as_ptr(),
+                        pkv.page_table.as_ptr(),
+                        pkv.max_pages_i32(),
                         self.scratch.d_pos_ids.as_ptr(),
                         self.scratch.d_seq_slots.as_ptr(),
                         self.scratch.idx_score_scratch.as_ptr().cast_mut(),
@@ -616,15 +622,25 @@ impl Gb300ModelRunner {
         self.ev_fork_shared.record(stream)?;
         self.ev_fork_shared.wait_on(&self.aux_stream)?;
         if real_kv {
-            let (comp_ptr, max_comp, topk) = if let Some(src) = layer.kv_src_idx {
-                (
-                    self.scratch.compress_kv[src].as_ptr(),
-                    count_i32(self.scratch.compress_max_lens[src]),
-                    count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
-                )
-            } else {
-                (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
-            };
+            let (comp_ptr, comp_pt_ptr, comp_max_pages, max_comp, topk) =
+                if let Some(src) = layer.kv_src_idx {
+                    let pkv = &self.scratch.paged_kv[src];
+                    (
+                        pkv.compress_kv_pool.as_ptr(),
+                        pkv.page_table.as_ptr(),
+                        pkv.max_pages_i32(),
+                        count_i32(self.scratch.compress_max_lens[src]),
+                        count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
+                    )
+                } else {
+                    (
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                        count_i32(ds41::SLIDING_WINDOW),
+                    )
+                };
             check_cuda(
                 #[expect(
                     clippy::multiple_unsafe_ops_per_block,
@@ -633,10 +649,12 @@ impl Gb300ModelRunner {
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     if b == 1 {
-                        ffi::ds_sparse_mla_attn_rope_dual_qkv_bf16(
+                        ffi::ds_sparse_mla_attn_rope_dual_qkv_bf16_paged(
                             self.scratch.q.as_ptr(),
                             self.scratch.window_kv.as_ptr().add(win_layer_off),
                             comp_ptr,
+                            comp_pt_ptr,
+                            comp_max_pages,
                             self.scratch.d_seq_slots.as_ptr(),
                             layer.attn_sink.as_ptr(),
                             self.scratch.d_active_topk_idxs.as_ptr(),
@@ -654,10 +672,12 @@ impl Gb300ModelRunner {
                             s,
                         )
                     } else {
-                        ffi::ds_sparse_mla_attn_rope_dual_qkv_mxfp8(
+                        ffi::ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged(
                             self.scratch.q.as_ptr(),
                             self.scratch.window_kv.as_ptr().add(win_layer_off),
                             comp_ptr,
+                            comp_pt_ptr,
+                            comp_max_pages,
                             self.scratch.d_seq_slots.as_ptr(),
                             layer.attn_sink.as_ptr(),
                             self.scratch.d_active_topk_idxs.as_ptr(),

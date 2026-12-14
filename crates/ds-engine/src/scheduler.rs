@@ -730,6 +730,11 @@ impl EngineHandle {
                         &mut free_slots,
                         &mut reserved_decode_blocks,
                     );
+                    if let Some(ref mut r) = runner {
+                        for &slot in &free_slots {
+                            r.release_idle_slot_kv_if_held(slot);
+                        }
+                    }
 
                     let snaps = runner.as_ref().map_or(0, super::model::Gb300ModelRunner::prefix_cache_len);
                     metrics_thread.update_scheduler_gauges(

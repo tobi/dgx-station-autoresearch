@@ -476,7 +476,9 @@ impl Gb300ModelRunner {
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, b);
         flight.set_subop(FlightSubop::GpuExec);
 
-        // 1. Write ATS-coherent UVA inputs & epoch BEFORE graph launch/capture!
+        // 1. Ensure paged KV blocks are mapped & exclusively owned (CoW partial tail if shared),
+        //    then write ATS-coherent UVA inputs & epoch BEFORE graph launch/capture!
+        self.ensure_kv_pages_writable_batch(pos_ids, seq_slots)?;
         self.engram_epoch = self.engram_epoch.wrapping_add(1);
         if self.engram_epoch == 0 {
             self.engram_epoch = 1;
@@ -949,6 +951,7 @@ impl Gb300ModelRunner {
             self.scratch.max_seq_len,
         )?;
         self.flush_async_prefill()?;
+        self.ensure_kv_pages_writable_batch(pos_ids, seq_slots)?;
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefillSmall, b);
         flight.set_subop(FlightSubop::GpuExec);
 

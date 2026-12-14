@@ -10,7 +10,7 @@ use crate::nums::{    addr_ptr, addr_ptr_mut, byte_u8, count_i32, dim_usize, id_
 };
 
 use super::{
-    COMP_KV_BYTES, Context, DsparkBatchItem, ENC_SWA_LAYERS, EXP_STRIDE, FlightGuard, FlightPhase,
+    Context, DsparkBatchItem, ENC_SWA_LAYERS, EXP_STRIDE, FlightGuard, FlightPhase,
     FlightSubop, Gb300ModelRunner, Instant, MAX_MTP_BOUNCE_SLOTS, MAX_PREFILL_GROUP,
     MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, Ordering, PREFILL_DSPARK_TAIL_M,
     PREFILL_STAGE_MAX_PER_BANK, PREFILL_WIN_RING, PREFIX_WIN_BLOCK, PendingWinBlock,
@@ -237,6 +237,7 @@ impl Gb300ModelRunner {
             start_pos + k,
             self.scratch.max_seq_len
         );
+        self.ensure_kv_pages_writable_range(seq_slot_u, start_pos, start_pos + k)?;
 
         // Commit any background hot-swaps completed before this chunk so expert tables stay consistent.
         if !self.pending_swaps.is_empty() {
@@ -841,21 +842,26 @@ impl Gb300ModelRunner {
             }
 
             // STEP B: Causal <=512-token strips for Attention + Compressor/Indexer + MLA + wo + Shared Expert!
-            let (comp_ptr, max_comp, topk) = if let Some(src) = layer.kv_src_idx {
-                let clen = self.scratch.compress_max_lens[src];
-                (
-                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    unsafe {
-                        self.scratch.compress_kv[src]
-                            .as_ptr()
-                            .add(seq_slot_u * clen * COMP_KV_BYTES)
-                    },
-                    count_i32(clen),
-                    count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
-                )
-            } else {
-                (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
-            };
+            let (comp_ptr, comp_pt_ptr, comp_max_pages, max_comp, topk) =
+                if let Some(src) = layer.kv_src_idx {
+                    let clen = self.scratch.compress_max_lens[src];
+                    let pkv = &self.scratch.paged_kv[src];
+                    (
+                        pkv.compress_kv_pool.as_ptr(),
+                        pkv.slot_page_table_ptr(seq_slot_u),
+                        pkv.max_pages_i32(),
+                        count_i32(clen),
+                        count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
+                    )
+                } else {
+                    (
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                        count_i32(ds41::SLIDING_WINDOW),
+                    )
+                };
 
             let mut aux_d2h_pending = false;
             let mut so = 0usize;
@@ -1037,15 +1043,18 @@ impl Gb300ModelRunner {
                         check_cuda(
                             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                             unsafe {
-                                ffi::ds_indexer_append_k_and_rope_latent_fp4(
+                                let pkv = &self.scratch.paged_kv[comp.kv_src_idx];
+                                ffi::ds_indexer_append_k_and_rope_latent_fp4_paged(
                                     prefill.idx_k_raw_f32.as_ptr(),
                                     kn.as_ptr(),
                                     prefill.comp_latent.as_ptr(),
                                     rope_ptr,
                                     pos_strip,
                                     slot_s,
-                                    self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
-                                    self.scratch.compress_kv[comp.kv_src_idx].as_ptr().cast_mut(),
+                                    pkv.index_k_pool.as_ptr().cast_mut(),
+                                    pkv.compress_kv_pool.as_ptr().cast_mut(),
+                                    pkv.page_table.as_ptr(),
+                                    pkv.max_pages_i32(),
                                     count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
                                     sm,
                                     count_i32(comp.ratio),
@@ -1159,10 +1168,13 @@ impl Gb300ModelRunner {
                             )]
                             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                             unsafe {
-                                ffi::ds_indexer_score_topk_candidates_ring_strided_fp4(
+                                let pkv = &self.scratch.paged_kv[idx.kv_src_idx];
+                                ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
                                     prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
                                     prefill.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
-                                    self.scratch.index_k[idx.kv_src_idx].as_ptr(),
+                                    pkv.index_k_pool.as_ptr(),
+                                    pkv.page_table.as_ptr(),
+                                    pkv.max_pages_i32(),
                                     pos_strip.add(off),
                                     slot_s.add(off),
                                     self.scratch.idx_score_scratch.as_ptr().cast_mut(),
@@ -1249,10 +1261,12 @@ impl Gb300ModelRunner {
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
-                        ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8(
+                        ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
                             prefill.q_bf16_ptr(),
                             prefill.prefill_win_kv.as_ptr(),
                             comp_ptr,
+                            comp_pt_ptr,
+                            comp_max_pages,
                             prefill.d_zero_slots.as_ptr(),
                             layer.attn_sink.as_ptr(),
                             topk_s,
@@ -2187,6 +2201,7 @@ impl Gb300ModelRunner {
             start_pos + total_k,
             self.scratch.max_seq_len
         );
+        self.ensure_kv_pages_writable_range(seq_slot_u, start_pos, start_pos + total_k)?;
 
         if !self.pending_swaps.is_empty() {
             self.commit_completed_hot_swaps()?;
@@ -2577,21 +2592,26 @@ impl Gb300ModelRunner {
                 let win_slot_off = (lid * max_b + seq_slot_u) * win_ring_bytes;
                 // SAFETY: fixed offset stays inside window_kv allocation.
                 let win_slot_ptr = unsafe { self.scratch.window_kv.as_ptr().cast_mut().add(win_slot_off) };
-                let (comp_ptr, max_comp, topk_i32) = if let Some(src) = layer.kv_src_idx {
-                    let clen = self.scratch.compress_max_lens[src];
-                    (
-                        // SAFETY: fixed offset stays inside compress_kv[src].
-                        unsafe {
-                            self.scratch.compress_kv[src]
-                                .as_ptr()
-                                .add(seq_slot_u * clen * COMP_KV_BYTES)
-                        },
-                        count_i32(clen),
-                        count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
-                    )
-                } else {
-                    (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
-                };
+                let (comp_ptr, comp_pt_ptr, comp_max_pages, max_comp, topk_i32) =
+                    if let Some(src) = layer.kv_src_idx {
+                        let clen = self.scratch.compress_max_lens[src];
+                        let pkv = &self.scratch.paged_kv[src];
+                        (
+                            pkv.compress_kv_pool.as_ptr(),
+                            pkv.slot_page_table_ptr(seq_slot_u),
+                            pkv.max_pages_i32(),
+                            count_i32(clen),
+                            count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
+                        )
+                    } else {
+                        (
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            0,
+                            0,
+                            count_i32(ds41::SLIDING_WINDOW),
+                        )
+                    };
 
                 // Partition active chunks at this layer; identify which ones run MoE (vs L39 fast-skip).
                 let mut active_chunks: Vec<usize> = Vec::with_capacity(g_count);
@@ -3053,19 +3073,18 @@ impl Gb300ModelRunner {
                                 check_cuda(
                                     // SAFETY: live HBM/UVA buffers on stream s.
                                     unsafe {
-                                        ffi::ds_indexer_append_k_and_rope_latent_fp4(
+                                        let pkv = &self.scratch.paged_kv[comp.kv_src_idx];
+                                        ffi::ds_indexer_append_k_and_rope_latent_fp4_paged(
                                             prefill.idx_k_raw_f32.as_ptr(),
                                             kn.as_ptr(),
                                             prefill.comp_latent.as_ptr(),
                                             rope_ptr,
                                             pos_strip,
                                             slot_s,
-                                            self.scratch.index_k[comp.kv_src_idx]
-                                                .as_ptr()
-                                                .cast_mut(),
-                                            self.scratch.compress_kv[comp.kv_src_idx]
-                                                .as_ptr()
-                                                .cast_mut(),
+                                            pkv.index_k_pool.as_ptr().cast_mut(),
+                                            pkv.compress_kv_pool.as_ptr().cast_mut(),
+                                            pkv.page_table.as_ptr(),
+                                            pkv.max_pages_i32(),
                                             count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
                                             sm,
                                             count_i32(comp.ratio),
@@ -3175,13 +3194,16 @@ impl Gb300ModelRunner {
                                     )]
                                     // SAFETY: live HBM/UVA buffers on stream s.
                                     unsafe {
-                                        ffi::ds_indexer_score_topk_candidates_ring_strided_fp4(
+                                        let pkv = &self.scratch.paged_kv[idx.kv_src_idx];
+                                        ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
                                             prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
                                             prefill
                                                 .idx_w_f32
                                                 .as_ptr()
                                                 .add(off * ds41::INDEX_N_HEADS),
-                                            self.scratch.index_k[idx.kv_src_idx].as_ptr(),
+                                            pkv.index_k_pool.as_ptr(),
+                                            pkv.page_table.as_ptr(),
+                                            pkv.max_pages_i32(),
                                             pos_strip.add(off),
                                             slot_s.add(off),
                                             self.scratch.idx_score_scratch.as_ptr().cast_mut(),
@@ -3267,10 +3289,12 @@ impl Gb300ModelRunner {
                         check_cuda(
                             // SAFETY: live HBM/UVA buffers on stream s.
                             unsafe {
-                                ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8(
+                                ffi::ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
                                     prefill.q_bf16_ptr(),
                                     prefill.prefill_win_kv.as_ptr(),
                                     comp_ptr,
+                                    comp_pt_ptr,
+                                    comp_max_pages,
                                     prefill.d_zero_slots.as_ptr(),
                                     layer.attn_sink.as_ptr(),
                                     topk_s,

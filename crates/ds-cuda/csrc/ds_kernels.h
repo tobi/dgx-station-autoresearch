@@ -360,6 +360,11 @@ int ds_indexer_append_k_and_rope_latent_bf16(
     float eps,
     ds_stream_t stream);
 
+// Zero-copy shared paged KV prefix blocks (256 compressed entries per physical page).
+#define DS_KV_PAGE_SIZE 256
+#define DS_KV_PAGE_SHIFT 8
+#define DS_KV_PAGE_MASK 255
+
 // DeepInfer FP4 KV appender: index_k per-32 MXFP4 (68 B/tok) + compress_kv per-16 FP4-E4M3 (288 B/tok)
 int ds_indexer_append_k_and_rope_latent_fp4(
     const float* idx_k_raw_f32,
@@ -370,6 +375,26 @@ int ds_indexer_append_k_and_rope_latent_fp4(
     const int32_t* seq_slots,
     uint8_t* index_k_cache,         // [max_batch, max_comp_len, 68] MXFP4
     uint8_t* compress_kv_cache,     // [max_batch, max_comp_len, 288] FP4-E4M3
+    int max_comp_len,
+    int n_tokens,
+    int compress_ratio,
+    int head_dim,
+    int index_head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
+int ds_indexer_append_k_and_rope_latent_fp4_paged(
+    const float* idx_k_raw_f32,
+    const uint16_t* idx_k_norm_w,
+    const uint16_t* comp_latent,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    uint8_t* index_k_pool,          // [num_phys_pages, 256, 68] MXFP4
+    uint8_t* compress_kv_pool,      // [num_phys_pages, 256, 288] FP4-E4M3
+    const int32_t* page_table,      // [max_batch, max_pages] physical page IDs (nullable -> contiguous)
+    int max_pages,
     int max_comp_len,
     int n_tokens,
     int compress_ratio,
@@ -507,6 +532,60 @@ int ds_indexer_score_topk_candidates_ring_fp4(
     const uint16_t* q_idx_bf16,
     const float* w_idx_f32,
     const uint8_t* index_k_cache,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    float* score_scratch,
+    float* cand_block_scores,
+    int32_t* cand_blocks,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int window_size,
+    int ring_cap,
+    int index_topk,
+    int compress_ratio,
+    int max_comp_len,
+    int max_cand_blocks,
+    int cand_topk_blocks,
+    int cand_block_size,
+    int cand_mode,
+    int index_n_heads,
+    int index_head_dim,
+    ds_stream_t stream);
+
+int ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
+    const uint16_t* q_idx_bf16,
+    const float* w_idx_f32,
+    const uint8_t* index_k_pool,
+    const int32_t* page_table,
+    int max_pages,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    float* score_scratch,
+    float* cand_block_scores,
+    int32_t* cand_blocks,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int window_size,
+    int ring_cap,
+    int index_topk,
+    int compress_ratio,
+    int max_comp_len,
+    int score_stride,
+    int max_cand_blocks,
+    int cand_block_stride,
+    int cand_topk_blocks,
+    int cand_block_size,
+    int cand_mode,
+    int index_n_heads,
+    int index_head_dim,
+    ds_stream_t stream);
+
+int ds_indexer_score_topk_candidates_ring_fp4_paged(
+    const uint16_t* q_idx_bf16,
+    const float* w_idx_f32,
+    const uint8_t* index_k_pool,
+    const int32_t* page_table,
+    int max_pages,
     const int32_t* pos_ids,
     const int32_t* seq_slots,
     float* score_scratch,
@@ -797,6 +876,73 @@ int ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8(
     const uint16_t* q_bf16,
     const uint8_t* win_kv_base,
     const uint8_t* comp_kv_base,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    int min_win_pos,
+    ds_stream_t stream);
+
+int ds_sparse_mla_attn_rope_dual_qkv_bf16_paged(
+    const uint16_t* q_bf16,
+    const uint8_t* win_kv_base,
+    const uint8_t* comp_kv_pool,
+    const int32_t* comp_page_table,
+    int comp_max_pages,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    uint16_t* o_bf16,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream);
+
+int ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged(
+    const uint16_t* q_bf16,
+    const uint8_t* win_kv_base,
+    const uint8_t* comp_kv_pool,
+    const int32_t* comp_page_table,
+    int comp_max_pages,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream);
+
+int ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
+    const uint16_t* q_bf16,
+    const uint8_t* win_kv_base,
+    const uint8_t* comp_kv_pool,
+    const int32_t* comp_page_table,
+    int comp_max_pages,
     const int32_t* seq_slots,
     const float* attn_sink,
     const int32_t* topk_idxs,

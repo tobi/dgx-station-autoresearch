@@ -3,10 +3,10 @@ use crate::nums::{count_i32};
 
 use super::{
     Arc, COMP_KV_BYTES, COMP_STATE_RING, Context, ENC_SWA_LAYERS, FlightGuard, FlightPhase,
-    Gb300ModelRunner, INDEX_K_BYTES, IdleWarmupTask, Instant, MAX_PREFIX_SNAPSHOT_BYTES,
-    MAX_PREFIX_SNAPSHOTS, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, PREFIX_WIN_BLOCK, PendingWinBlock,
-    PrefixSnapshot, Result, WIN_KV_BYTES, WINDOW_RING_CAP, WindowBlock, check_cuda, ds41, ffi,
-    par_copy_u8, size_f32, size_f64, u8_copy_alloc_thp,
+    Gb300ModelRunner, INDEX_K_BYTES, IdleWarmupTask, Instant, KV_PAGE_MASK, KV_PAGE_SHIFT,
+    KV_PAGE_SIZE, MAX_PREFIX_SNAPSHOT_BYTES, MAX_PREFIX_SNAPSHOTS, MAX_PREFIX_WIN_BLOCKS_PER_SNAP,
+    PREFIX_WIN_BLOCK, PendingWinBlock, PrefixSnapshot, Result, WIN_KV_BYTES, WINDOW_RING_CAP,
+    WindowBlock, check_cuda, ds41, ffi, par_copy_u8, size_f32, size_f64, u8_copy_alloc_thp,
 };
 
 impl Gb300ModelRunner {
@@ -91,9 +91,161 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    /// Clear per-slot incremental 128-token sliding-window history at the start of a new sequence.
+    /// Evicts one lowest-value `PrefixSnapshot` according to `select_prefix_eviction_victim`,
+    /// recycling its `WindowBlock`s and releasing all of its refcounted physical KV pages.
+    pub(super) fn evict_one_prefix_snapshot(&mut self) -> bool {
+        if self.prefix_cache.is_empty() {
+            return false;
+        }
+        let views: Vec<(&[u32], Option<&str>)> = self
+            .prefix_cache
+            .iter()
+            .map(|sn| (sn.prefix_tokens.as_slice(), sn.cache_salt.as_deref()))
+            .collect();
+        let ancestors = crate::prefix_policy::compute_shorter_ancestors(&views);
+        let metas: Vec<crate::prefix_policy::SnapshotMeta> = self
+            .prefix_cache
+            .iter()
+            .zip(ancestors)
+            .map(|(sn, anc)| crate::prefix_policy::SnapshotMeta {
+                len: sn.prefix_tokens.len(),
+                approx_bytes: sn.approx_bytes,
+                hit_count: sn.hit_count,
+                last_used: sn.last_used,
+                kind: sn.kind,
+                shorter_ancestor_len: anc,
+            })
+            .collect();
+        let Some(victim_idx) = crate::prefix_policy::select_prefix_eviction_victim(&metas) else {
+            return false;
+        };
+        let evicted = self.prefix_cache.swap_remove(victim_idx);
+        if let Some(ref mut pool) = self.win_bounce {
+            pool.recycle_blocks(evicted.window_blocks);
+        }
+        for (src, pages) in evicted.kv_pages.iter().enumerate() {
+            if let Some(pkv) = self.scratch.paged_kv.get_mut(src) {
+                pkv.release_snapshot_pages(pages);
+            }
+        }
+        true
+    }
+
+    /// Ensures every logical KV page written by `(pos_ids[i], seq_slots[i])` is mapped and
+    /// exclusively owned (`refcount == 1`), performing single-page fork-on-write (`<= 89 KiB`)
+    /// when appending into a partially filled shared page. Evicts cached snapshots if the pool
+    /// runs out of free pages.
+    pub(super) fn ensure_kv_pages_writable_batch(
+        &mut self,
+        pos_ids: &[i32],
+        seq_slots: &[i32],
+    ) -> Result<()> {
+        if self.scratch.paged_kv.is_empty() {
+            return Ok(());
+        }
+        for (&pos_i, &slot_i) in pos_ids.iter().zip(seq_slots.iter()) {
+            if pos_i < 0 || slot_i < 0 {
+                continue;
+            }
+            let pos = usize::try_from(pos_i).expect("checked non-negative");
+            let slot = usize::try_from(slot_i).expect("checked non-negative");
+            for src in 0..self.scratch.paged_kv.len() {
+                let ratio = if src < 3 { 2 } else { 1 };
+                if !(pos + 1).is_multiple_of(ratio) {
+                    continue;
+                }
+                let comp_slot = pos / ratio;
+                if comp_slot >= self.scratch.compress_max_lens[src] {
+                    continue;
+                }
+                let lp = comp_slot >> KV_PAGE_SHIFT;
+                let copy_entries = if (comp_slot & KV_PAGE_MASK) == 0 {
+                    0
+                } else {
+                    KV_PAGE_SIZE
+                };
+                while !self.scratch.paged_kv[src].ensure_writable_page(slot, lp, copy_entries) {
+                    if !self.evict_one_prefix_snapshot() {
+                        anyhow::bail!(
+                            "paged KV pool exhausted for src={src} slot={slot} logical_page={lp}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensures every logical KV page written by `seq_slot` across token positions
+    /// `[start_pos .. end_pos)` is mapped and exclusively owned (`refcount == 1`).
+    pub(super) fn ensure_kv_pages_writable_range(
+        &mut self,
+        seq_slot: usize,
+        start_pos: usize,
+        end_pos: usize,
+    ) -> Result<()> {
+        if self.scratch.paged_kv.is_empty() || start_pos >= end_pos {
+            return Ok(());
+        }
+        for src in 0..self.scratch.paged_kv.len() {
+            let ratio = if src < 3 { 2 } else { 1 };
+            let max_clen = self.scratch.compress_max_lens[src];
+            // Token `p` writes `comp_slot = p / ratio` iff `(p + 1) % ratio == 0`.
+            // First written comp_slot for `p >= start_pos` is `start_pos / ratio`;
+            // exclusive end comp_slot for `p < end_pos` is `end_pos / ratio`.
+            let comp_start = (start_pos / ratio).min(max_clen);
+            let comp_end = (end_pos / ratio).min(max_clen);
+            if comp_start >= comp_end {
+                continue;
+            }
+            let first_lp = comp_start >> KV_PAGE_SHIFT;
+            let last_lp = (comp_end - 1) >> KV_PAGE_SHIFT;
+            for lp in first_lp..=last_lp {
+                let copy_entries = if lp == first_lp {
+                    comp_start & KV_PAGE_MASK
+                } else {
+                    0
+                };
+                while !self.scratch.paged_kv[src].ensure_writable_page(seq_slot, lp, copy_entries) {
+                    if !self.evict_one_prefix_snapshot() {
+                        anyhow::bail!(
+                            "paged KV pool exhausted for src={src} slot={seq_slot} logical_page={lp}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Releases all paged KV physical blocks and window history for an idle `seq_slot` if held.
+    /// O(1) no-op when `seq_slot` is already clean.
+    #[inline]
+    pub fn release_idle_slot_kv_if_held(&mut self, seq_slot: usize) {
+        let has_kv = self
+            .scratch
+            .paged_kv
+            .iter()
+            .any(|pkv| pkv.core.slot_has_pages(seq_slot));
+        let has_win = self
+            .slot_win_blocks
+            .get(seq_slot)
+            .is_some_and(|v| !v.is_empty());
+        if has_kv || has_win {
+            self.reset_slot_prefix_blocks(seq_slot);
+        }
+    }
+
+    /// Clear per-slot incremental 128-token sliding-window history and release all paged KV
+    /// physical blocks held by `seq_slot`.
     #[inline]
     pub fn reset_slot_prefix_blocks(&mut self, seq_slot: usize) {
+        if !self.is_probe_mode {
+            let _ = self.flush_async_prefill();
+        }
+        for pkv in &mut self.scratch.paged_kv {
+            pkv.release_slot(seq_slot);
+        }
         if let Some(p) = self.slot_enc_min_win_pos.get_mut(seq_slot) {
             *p = 0;
         }
@@ -407,30 +559,17 @@ impl Gb300ModelRunner {
             comp_sc_state.push(scs);
         }
 
-        // Direct 72-core Grace ATS copy of FP4 compress_kv & MXFP4 index_k into plain Grace Vec<u8>
-        let mut compress_kv = Vec::with_capacity(4);
-        let mut index_k = Vec::with_capacity(4);
+        // Zero-copy logical byte accounting for FP4 compress_kv & MXFP4 index_k (0 bytes copied!).
         let mut approx_bytes = win_total + 6 * st_bytes;
         if mtp_window_kv.is_some() {
             approx_bytes += mtp_total;
         }
-        for src in 0..4 {
+        let mut comp_lens = [0usize; 4];
+        for (src, comp_len_slot) in comp_lens.iter_mut().enumerate() {
             let ratio = if src < 3 { 2 } else { 1 };
             let comp_len = (len / ratio).min(self.scratch.compress_max_lens[src]);
-            let c_bytes = comp_len * COMP_KV_BYTES;
-            let i_bytes = comp_len * INDEX_K_BYTES;
-            approx_bytes += c_bytes + i_bytes;
-            let (c_buf, i_buf) = if comp_len > 0 {
-                let c_src_off = seq_slot * self.scratch.compress_max_lens[src] * COMP_KV_BYTES;
-                let i_src_off = seq_slot * self.scratch.compress_max_lens[src] * INDEX_K_BYTES;
-                let c_src = &self.scratch.compress_kv[src].as_slice()[c_src_off..c_src_off + c_bytes];
-                let i_src = &self.scratch.index_k[src].as_slice()[i_src_off..i_src_off + i_bytes];
-                (u8_copy_alloc_thp(c_src), u8_copy_alloc_thp(i_src))
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            compress_kv.push(c_buf);
-            index_k.push(i_buf);
+            *comp_len_slot = comp_len;
+            approx_bytes += comp_len * (COMP_KV_BYTES + INDEX_K_BYTES);
         }
 
         let want_blocks = len / PREFIX_WIN_BLOCK;
@@ -459,43 +598,26 @@ impl Gb300ModelRunner {
                     .saturating_add(approx_bytes)
                     > MAX_PREFIX_SNAPSHOT_BYTES)
         {
-            let views: Vec<(&[u32], Option<&str>)> = self
-                .prefix_cache
-                .iter()
-                .map(|sn| (sn.prefix_tokens.as_slice(), sn.cache_salt.as_deref()))
-                .collect();
-            let ancestors = crate::prefix_policy::compute_shorter_ancestors(&views);
-            let metas: Vec<crate::prefix_policy::SnapshotMeta> = self
-                .prefix_cache
-                .iter()
-                .zip(ancestors)
-                .map(|(sn, anc)| crate::prefix_policy::SnapshotMeta {
-                    len: sn.prefix_tokens.len(),
-                    approx_bytes: sn.approx_bytes,
-                    hit_count: sn.hit_count,
-                    last_used: sn.last_used,
-                    kind: sn.kind,
-                    shorter_ancestor_len: anc,
-                })
-                .collect();
-            if let Some(victim_idx) = crate::prefix_policy::select_prefix_eviction_victim(&metas) {
-                let evicted = self.prefix_cache.swap_remove(victim_idx);
-                if let Some(ref mut pool) = self.win_bounce {
-                    pool.recycle_blocks(evicted.window_blocks);
-                }
-            } else {
+            if !self.evict_one_prefix_snapshot() {
                 break;
             }
         }
         if approx_bytes <= MAX_PREFIX_SNAPSHOT_BYTES {
+            // Zero-copy retain physical KV pages covering `[0..comp_lens[src])` (0 bytes copied!).
+            let mut kv_pages: [Vec<u32>; 4] = std::array::from_fn(|_| Vec::new());
+            for (src, &comp_len) in comp_lens.iter().enumerate() {
+                if comp_len > 0 {
+                    kv_pages[src] = self.scratch.paged_kv[src]
+                        .save_snapshot_pages(seq_slot, comp_len)?;
+                }
+            }
             self.prefix_cache.push(PrefixSnapshot {
                 prefix_tokens: prefix_tokens.to_vec(),
                 engram_hist,
                 window_kv,
                 mtp_window_kv,
                 window_blocks,
-                compress_kv,
-                index_k,
+                kv_pages,
                 comp_kv_state,
                 comp_sc_state,
                 approx_bytes,
@@ -542,11 +664,13 @@ impl Gb300ModelRunner {
         prompt_tokens: &[u32],
         cache_salt: Option<&str>,
     ) -> Result<Option<(usize, [i64; 3], bool)>> {
+        if !self.is_probe_mode {
+            self.flush_async_prefill()?;
+        }
         self.reset_slot_prefix_blocks(seq_slot);
         if self.is_probe_mode || self.prefix_cache.is_empty() || prompt_tokens.len() <= 1 {
             return Ok(None);
         }
-        self.flush_async_prefill()?;
         let _flight = FlightGuard::enter(
             self.metrics.as_ref(),
             FlightPhase::PrefixRestore,
@@ -839,24 +963,19 @@ impl Gb300ModelRunner {
             }
         }
 
-        // Direct 72-core Grace ATS copy of FP4 compress_kv & MXFP4 index_k straight into ATS UvaAtsBuf
+        // Zero-copy bind `seq_slot`'s UVA page tables directly to the snapshot's physical KV pages!
+        // (0 bytes copied for all shared pages; single-page fork-on-write happens lazily on append.)
         for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let comp_len = (best_len / ratio).min(self.scratch.compress_max_lens[src]);
             if comp_len > 0 {
-                let c_bytes = comp_len * COMP_KV_BYTES;
-                let i_bytes = comp_len * INDEX_K_BYTES;
-                let c_dst_off = seq_slot * self.scratch.compress_max_lens[src] * COMP_KV_BYTES;
-                let i_dst_off = seq_slot * self.scratch.compress_max_lens[src] * INDEX_K_BYTES;
-                let c_dst = &mut self.scratch.compress_kv[src].as_mut_slice()
-                    [c_dst_off..c_dst_off + c_bytes];
-                let i_dst = &mut self.scratch.index_k[src].as_mut_slice()
-                    [i_dst_off..i_dst_off + i_bytes];
-                par_copy_u8(c_dst, &snap.compress_kv[src][..c_bytes]);
-                par_copy_u8(i_dst, &snap.index_k[src][..i_bytes]);
+                self.scratch.paged_kv[src].restore_snapshot_pages(
+                    seq_slot,
+                    &snap.kv_pages[src],
+                    comp_len,
+                )?;
             }
         }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
         // Inherit the restored snapshot's `Arc<WindowBlock>` prefix (zero copy!) so any further
         // prefill on this slot seamlessly extends the 128-token block chain.

@@ -563,6 +563,27 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Paged `DeepInfer` FP4 KV appender: writes `index_k` (`68` B/tok) and `compress_kv` (`288` B/tok) via `[max_batch, max_pages]` page table (`256` entries/page).
+        pub fn ds_indexer_append_k_and_rope_latent_fp4_paged(
+            idx_k_raw_f32: *const f32,
+            idx_k_norm_w: *const u16,
+            comp_latent: *const u16,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            index_k_pool: *mut u8,
+            compress_kv_pool: *mut u8,
+            page_table: *const i32,
+            max_pages: i32,
+            max_comp_len: i32,
+            n_tokens: i32,
+            compress_ratio: i32,
+            head_dim: i32,
+            index_head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
         /// Fills the per-token top-k index list with the sliding-window positions only.
         pub fn ds_build_window_topk_idxs(
             pos_ids: *const i32,
@@ -694,6 +715,62 @@ pub mod ffi {
             q_idx_bf16: *const u16,
             w_idx_f32: *const f32,
             index_k_cache: *const u8,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            score_scratch: *mut f32,
+            cand_block_scores: *mut f32,
+            cand_blocks: *mut i32,
+            topk_idxs: *mut i32,
+            n_tokens: i32,
+            window_size: i32,
+            ring_cap: i32,
+            index_topk: i32,
+            compress_ratio: i32,
+            max_comp_len: i32,
+            max_cand_blocks: i32,
+            cand_topk_blocks: i32,
+            cand_block_size: i32,
+            cand_mode: i32,
+            index_n_heads: i32,
+            index_head_dim: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Paged two-level strided Lightning Indexer scoring over MXFP4 `index_k` (`256` entries/page).
+        pub fn ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
+            q_idx_bf16: *const u16,
+            w_idx_f32: *const f32,
+            index_k_pool: *const u8,
+            page_table: *const i32,
+            max_pages: i32,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            score_scratch: *mut f32,
+            cand_block_scores: *mut f32,
+            cand_blocks: *mut i32,
+            topk_idxs: *mut i32,
+            n_tokens: i32,
+            window_size: i32,
+            ring_cap: i32,
+            index_topk: i32,
+            compress_ratio: i32,
+            max_comp_len: i32,
+            score_stride: i32,
+            max_cand_blocks: i32,
+            cand_block_stride: i32,
+            cand_topk_blocks: i32,
+            cand_block_size: i32,
+            cand_mode: i32,
+            index_n_heads: i32,
+            index_head_dim: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Paged two-level contiguous Lightning Indexer scoring over MXFP4 `index_k` (`256` entries/page).
+        pub fn ds_indexer_score_topk_candidates_ring_fp4_paged(
+            q_idx_bf16: *const u16,
+            w_idx_f32: *const f32,
+            index_k_pool: *const u8,
+            page_table: *const i32,
+            max_pages: i32,
             pos_ids: *const i32,
             seq_slots: *const i32,
             score_scratch: *mut f32,
@@ -1002,6 +1079,76 @@ pub mod ffi {
             q_bf16: *const u16,
             win_kv_base: *const u8,
             comp_kv_base: *const u8,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            o_groups: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            min_win_pos: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Paged dual-source Sparse MLA attention reading MXFP8 window + paged FP4-E4M3 main KV into BF16 output.
+        pub fn ds_sparse_mla_attn_rope_dual_qkv_bf16_paged(
+            q_bf16: *const u16,
+            win_kv_base: *const u8,
+            comp_kv_pool: *const u8,
+            comp_page_table: *const i32,
+            comp_max_pages: i32,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            o_bf16: *mut u16,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Paged dual-source Sparse MLA attention reading MXFP8 window + paged FP4-E4M3 main KV into prequant MXFP8 output.
+        pub fn ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged(
+            q_bf16: *const u16,
+            win_kv_base: *const u8,
+            comp_kv_pool: *const u8,
+            comp_page_table: *const i32,
+            comp_max_pages: i32,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            o_groups: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Paged bounded-replay variant of `ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged`.
+        pub fn ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
+            q_bf16: *const u16,
+            win_kv_base: *const u8,
+            comp_kv_pool: *const u8,
+            comp_page_table: *const i32,
+            comp_max_pages: i32,
             seq_slots: *const i32,
             attn_sink: *const f32,
             topk_idxs: *const i32,
@@ -7625,5 +7772,484 @@ mod tests {
             );
         }
         drop(bufs);
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "end-to-end GPU test covering appender, indexer, and MLA paged vs contiguous bit-exact equivalence")]
+    fn gb300_paged_kv_appender_indexer_mla_bit_exact() {
+        let dev = Gb300Device::init().expect("init GB300 SM103");
+        let stream = dev.create_stream().expect("stream");
+        let mut rng = SplitMix64(0x9A6E_D0C0_FFEE_2026);
+
+        let head_dim = 512usize;
+        let idx_dim = 128usize;
+        let rope_dim = 64usize;
+        let n_heads = 64usize;
+        let n_idx_heads = 32usize;
+        let o_groups = 8usize;
+        let window_size = 128usize;
+        let index_topk = 512usize;
+        let page_size = 256usize;
+        let max_pages = 3usize;
+        let max_comp_len = max_pages * page_size; // 768 > index_topk (512)
+        let n_slots = 2usize;
+        let num_phys_pages = n_slots * max_pages; // 6 physical pages
+        let n_comp_per_slot = 600usize; // crosses 2 page boundaries (pages 0, 1, 2)
+
+        let cos_sin_host = precompute_yarn_cos_sin(rope_dim, 2048, 0, 10000.0, 1.0, 32.0, 1.0);
+        let cos_sin_dev = DeviceBuf::from_slice(&cos_sin_host, &stream).expect("cos_sin");
+
+        // Scrambled non-identity page table: slot 0 -> [5, 2, 0], slot 1 -> [4, 1, 3].
+        let pt_host: Vec<i32> = vec![5, 2, 0, 4, 1, 3];
+        let mut pt_uva = UvaPinnedBuf::<i32>::alloc(n_slots * max_pages).expect("pt_uva");
+        pt_uva.as_mut_slice().copy_from_slice(&pt_host);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        // 1. Compare FP4 appender: contiguous vs paged (ratio = 1, 600 entries x 2 slots = 1200 tokens).
+        let n_app = n_slots * n_comp_per_slot;
+        let idx_k_raw_h: Vec<f32> = (0..n_app * idx_dim)
+            .map(|_| nar32(rng.next_f64_signed() * 2.0))
+            .collect();
+        let idx_k_nw_h: Vec<u16> = (0..idx_dim)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.3 + 1.0)).to_bits())
+            .collect();
+        let comp_lat_h: Vec<u16> = (0..n_app * head_dim)
+            .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 2.0)).to_bits())
+            .collect();
+        let mut app_pos_h = Vec::with_capacity(n_app);
+        let mut app_slots_h = Vec::with_capacity(n_app);
+        for slot in 0..n_slots {
+            for c in 0..n_comp_per_slot {
+                app_pos_h.push(d32(c));
+                app_slots_h.push(d32(slot));
+            }
+        }
+        let idx_k_raw_d = DeviceBuf::from_slice(&idx_k_raw_h, &stream).unwrap();
+        let idx_k_nw_d = DeviceBuf::from_slice(&idx_k_nw_h, &stream).unwrap();
+        let comp_lat_d = DeviceBuf::from_slice(&comp_lat_h, &stream).unwrap();
+        let app_pos_d = DeviceBuf::from_slice(&app_pos_h, &stream).unwrap();
+        let app_slots_d = DeviceBuf::from_slice(&app_slots_h, &stream).unwrap();
+
+        let mut contig_idx_k =
+            UvaAtsBuf::<u8>::alloc(n_slots * max_comp_len * INDEX_K_BYTES).unwrap();
+        let mut contig_comp_kv =
+            UvaAtsBuf::<u8>::alloc(n_slots * max_comp_len * COMP_KV_BYTES).unwrap();
+        let mut paged_idx_k =
+            UvaAtsBuf::<u8>::alloc(num_phys_pages * page_size * INDEX_K_BYTES).unwrap();
+        let mut paged_comp_kv =
+            UvaAtsBuf::<u8>::alloc(num_phys_pages * page_size * COMP_KV_BYTES).unwrap();
+
+        check_cuda(
+            // SAFETY: all buffers sized for n_app tokens on stream.
+            unsafe {
+                ffi::ds_indexer_append_k_and_rope_latent_fp4(
+                    idx_k_raw_d.as_ptr(),
+                    idx_k_nw_d.as_ptr(),
+                    comp_lat_d.as_ptr(),
+                    cos_sin_dev.as_ptr(),
+                    app_pos_d.as_ptr(),
+                    app_slots_d.as_ptr(),
+                    contig_idx_k.as_mut_ptr(),
+                    contig_comp_kv.as_mut_ptr(),
+                    d32(max_comp_len),
+                    d32(n_app),
+                    1,
+                    d32(head_dim),
+                    d32(idx_dim),
+                    d32(rope_dim),
+                    1e-20,
+                    stream.raw(),
+                )
+            },
+            "append_contig",
+        )
+        .unwrap();
+        check_cuda(
+            // SAFETY: all buffers sized for n_app tokens on stream.
+            unsafe {
+                ffi::ds_indexer_append_k_and_rope_latent_fp4_paged(
+                    idx_k_raw_d.as_ptr(),
+                    idx_k_nw_d.as_ptr(),
+                    comp_lat_d.as_ptr(),
+                    cos_sin_dev.as_ptr(),
+                    app_pos_d.as_ptr(),
+                    app_slots_d.as_ptr(),
+                    paged_idx_k.as_mut_ptr(),
+                    paged_comp_kv.as_mut_ptr(),
+                    pt_uva.as_ptr(),
+                    d32(max_pages),
+                    d32(max_comp_len),
+                    d32(n_app),
+                    1,
+                    d32(head_dim),
+                    d32(idx_dim),
+                    d32(rope_dim),
+                    1e-20,
+                    stream.raw(),
+                )
+            },
+            "append_paged",
+        )
+        .unwrap();
+        stream.sync().unwrap();
+
+        // Verify bit-exact byte equality between contiguous and scrambled paged pools.
+        for slot in 0..n_slots {
+            for c in 0..n_comp_per_slot {
+                let phys_p = usize::try_from(pt_host[slot * max_pages + (c / page_size)]).unwrap();
+                let phys_i = phys_p * page_size + (c % page_size);
+                let contig_kv_off = (slot * max_comp_len + c) * COMP_KV_BYTES;
+                let paged_kv_off = phys_i * COMP_KV_BYTES;
+                assert_eq!(
+                    &contig_comp_kv.as_slice()[contig_kv_off..contig_kv_off + COMP_KV_BYTES],
+                    &paged_comp_kv.as_slice()[paged_kv_off..paged_kv_off + COMP_KV_BYTES],
+                    "compress_kv mismatch at slot={slot} c={c}"
+                );
+                let contig_idx_off = (slot * max_comp_len + c) * INDEX_K_BYTES;
+                let paged_idx_off = phys_i * INDEX_K_BYTES;
+                assert_eq!(
+                    &contig_idx_k.as_slice()[contig_idx_off..contig_idx_off + INDEX_K_BYTES],
+                    &paged_idx_k.as_slice()[paged_idx_off..paged_idx_off + INDEX_K_BYTES],
+                    "index_k mismatch at slot={slot} c={c}"
+                );
+            }
+        }
+
+        // 2. Compare Lightning Indexer scoring & top-k across M=1 (tc_32x128), M=4 (qtiled_8),
+        //    and M=32 (tc5_shared_m128n256) with cand_mode=1 and cand_mode=2.
+        let max_cand_blocks = max_comp_len / 8;
+        let cand_topk_blocks = 32usize;
+        for &m_idx in &[1usize, 4usize, 32usize] {
+            let q_idx_h: Vec<u16> = (0..m_idx * n_idx_heads * idx_dim)
+                .map(|_| bf16::from_f32(nar32(rng.next_f64_signed())).to_bits())
+                .collect();
+            let w_idx_h: Vec<f32> = (0..m_idx * n_idx_heads)
+                .map(|_| nar32(rng.next_f64_signed().abs() + 0.1))
+                .collect();
+            let q_pos_h: Vec<i32> = (0..m_idx).map(|i| d32(550 + (i % 45))).collect();
+            // M=32 uses same slot (shared_k tc5 path); M=4 exercises multi-slot direct path!
+            let q_slots_h: Vec<i32> = (0..m_idx)
+                .map(|i| if m_idx == 4 { d32(i % 2) } else { 0 })
+                .collect();
+            let q_idx_d = DeviceBuf::from_slice(&q_idx_h, &stream).unwrap();
+            let w_idx_d = DeviceBuf::from_slice(&w_idx_h, &stream).unwrap();
+            let q_pos_d = DeviceBuf::from_slice(&q_pos_h, &stream).unwrap();
+            let q_slots_d = DeviceBuf::from_slice(&q_slots_h, &stream).unwrap();
+
+            let mut sc_c = DeviceBuf::<f32>::alloc(m_idx * max_comp_len).unwrap();
+            let mut sc_p = DeviceBuf::<f32>::alloc(m_idx * max_comp_len).unwrap();
+            let mut blk_scores_c = DeviceBuf::<f32>::alloc(m_idx * max_cand_blocks).unwrap();
+            let mut blk_scores_p = DeviceBuf::<f32>::alloc(m_idx * max_cand_blocks).unwrap();
+            let mut cand_ids_c = DeviceBuf::<i32>::alloc(m_idx * cand_topk_blocks).unwrap();
+            let mut cand_ids_p = DeviceBuf::<i32>::alloc(m_idx * cand_topk_blocks).unwrap();
+            let mut tk_c = DeviceBuf::<i32>::alloc(m_idx * (window_size + index_topk)).unwrap();
+            let mut tk_p = DeviceBuf::<i32>::alloc(m_idx * (window_size + index_topk)).unwrap();
+
+            for &cand_mode in &[1i32, 2i32] {
+                check_cuda(
+                    // SAFETY: owned buffers sized for m_idx tokens on stream.
+                    unsafe {
+                        ffi::ds_indexer_score_topk_candidates_ring_fp4(
+                            q_idx_d.as_ptr(),
+                            w_idx_d.as_ptr(),
+                            contig_idx_k.as_ptr(),
+                            q_pos_d.as_ptr(),
+                            q_slots_d.as_ptr(),
+                            sc_c.as_mut_ptr(),
+                            blk_scores_c.as_mut_ptr(),
+                            cand_ids_c.as_mut_ptr(),
+                            tk_c.as_mut_ptr(),
+                            d32(m_idx),
+                            d32(window_size),
+                            d32(window_size),
+                            d32(index_topk),
+                            1,
+                            d32(max_comp_len),
+                            d32(max_cand_blocks),
+                            d32(cand_topk_blocks),
+                            8,
+                            cand_mode,
+                            d32(n_idx_heads),
+                            d32(idx_dim),
+                            stream.raw(),
+                        )
+                    },
+                    "idx_contig",
+                )
+                .unwrap();
+                check_cuda(
+                    // SAFETY: owned buffers sized for m_idx tokens on stream.
+                    unsafe {
+                        ffi::ds_indexer_score_topk_candidates_ring_fp4_paged(
+                            q_idx_d.as_ptr(),
+                            w_idx_d.as_ptr(),
+                            paged_idx_k.as_ptr(),
+                            pt_uva.as_ptr(),
+                            d32(max_pages),
+                            q_pos_d.as_ptr(),
+                            q_slots_d.as_ptr(),
+                            sc_p.as_mut_ptr(),
+                            blk_scores_p.as_mut_ptr(),
+                            cand_ids_p.as_mut_ptr(),
+                            tk_p.as_mut_ptr(),
+                            d32(m_idx),
+                            d32(window_size),
+                            d32(window_size),
+                            d32(index_topk),
+                            1,
+                            d32(max_comp_len),
+                            d32(max_cand_blocks),
+                            d32(cand_topk_blocks),
+                            8,
+                            cand_mode,
+                            d32(n_idx_heads),
+                            d32(idx_dim),
+                            stream.raw(),
+                        )
+                    },
+                    "idx_paged",
+                )
+                .unwrap();
+                stream.sync().unwrap();
+
+                let mut h_tk_c = vec![0i32; m_idx * (window_size + index_topk)];
+                let mut h_tk_p = vec![0i32; m_idx * (window_size + index_topk)];
+                tk_c.copy_to_host(&mut h_tk_c, &stream).unwrap();
+                tk_p.copy_to_host(&mut h_tk_p, &stream).unwrap();
+                stream.sync().unwrap();
+                assert_eq!(
+                    h_tk_c, h_tk_p,
+                    "indexer topk mismatch for M={m_idx} cand_mode={cand_mode}"
+                );
+            }
+        }
+
+        // 3. Compare Dual-KV Sparse MLA Attention: B=1 (bf16), B=4 (splitkv_64h), B=32 (fused), B=128 (tc5).
+        let win_qkv_h: Vec<u8> = (0..n_slots * window_size * WIN_KV_BYTES)
+            .map(|i| u8::try_from((i * 37 + 13) % 251).unwrap())
+            .collect();
+        let win_qkv_d = DeviceBuf::from_slice(&win_qkv_h, &stream).unwrap();
+        let sink_h: Vec<f32> = (0..n_heads).map(|i| -2.0 + 0.05 * f32::from(u16::try_from(i).unwrap())).collect();
+        let sink_d = DeviceBuf::from_slice(&sink_h, &stream).unwrap();
+        let topk_total = window_size + index_topk;
+        let sm_scale = (512.0f32).sqrt().recip();
+
+        // B=1 BF16 path
+        {
+            let q_h: Vec<u16> = (0..n_heads * head_dim)
+                .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.5)).to_bits())
+                .collect();
+            let tk_h: Vec<i32> = (0..topk_total)
+                .map(|t| {
+                    if t < window_size {
+                        d32(t)
+                    } else {
+                        d32(window_size + (t - window_size) % n_comp_per_slot)
+                    }
+                })
+                .collect();
+            let q_d = DeviceBuf::from_slice(&q_h, &stream).unwrap();
+            let tk_d = DeviceBuf::from_slice(&tk_h, &stream).unwrap();
+            let pos_d = DeviceBuf::from_slice(&[599i32], &stream).unwrap();
+            let slot_d = DeviceBuf::from_slice(&[1i32], &stream).unwrap();
+            let mut o_c = DeviceBuf::<u16>::alloc(n_heads * head_dim).unwrap();
+            let mut o_p = DeviceBuf::<u16>::alloc(n_heads * head_dim).unwrap();
+            check_cuda(
+                // SAFETY: owned buffers sized for B=1 on stream.
+                unsafe {
+                    ffi::ds_sparse_mla_attn_rope_dual_qkv_bf16(
+                        q_d.as_ptr(),
+                        win_qkv_d.as_ptr(),
+                        contig_comp_kv.as_ptr(),
+                        slot_d.as_ptr(),
+                        sink_d.as_ptr(),
+                        tk_d.as_ptr(),
+                        cos_sin_dev.as_ptr(),
+                        pos_d.as_ptr(),
+                        o_c.as_mut_ptr(),
+                        1,
+                        d32(n_heads),
+                        d32(head_dim),
+                        d32(rope_dim),
+                        d32(window_size),
+                        d32(max_comp_len),
+                        d32(topk_total),
+                        sm_scale,
+                        stream.raw(),
+                    )
+                },
+                "mla_b1_contig",
+            )
+            .unwrap();
+            check_cuda(
+                // SAFETY: owned buffers sized for B=1 on stream.
+                unsafe {
+                    ffi::ds_sparse_mla_attn_rope_dual_qkv_bf16_paged(
+                        q_d.as_ptr(),
+                        win_qkv_d.as_ptr(),
+                        paged_comp_kv.as_ptr(),
+                        pt_uva.as_ptr(),
+                        d32(max_pages),
+                        slot_d.as_ptr(),
+                        sink_d.as_ptr(),
+                        tk_d.as_ptr(),
+                        cos_sin_dev.as_ptr(),
+                        pos_d.as_ptr(),
+                        o_p.as_mut_ptr(),
+                        1,
+                        d32(n_heads),
+                        d32(head_dim),
+                        d32(rope_dim),
+                        d32(window_size),
+                        d32(max_comp_len),
+                        d32(topk_total),
+                        sm_scale,
+                        stream.raw(),
+                    )
+                },
+                "mla_b1_paged",
+            )
+            .unwrap();
+            let mut ho_c = vec![0u16; n_heads * head_dim];
+            let mut ho_p = vec![0u16; n_heads * head_dim];
+            o_c.copy_to_host(&mut ho_c, &stream).unwrap();
+            o_p.copy_to_host(&mut ho_p, &stream).unwrap();
+            stream.sync().unwrap();
+            assert_eq!(ho_c, ho_p, "MLA B=1 BF16 paged vs contiguous mismatch");
+        }
+
+        // B=4 (splitkv_64h), B=32 (fused), B=128 (tc5_kv128) MXFP8 paths via grouped wo_a prequant readout
+        let lora_rank = 64usize;
+        let wo_w = DeviceBuf::from_slice(
+            &vec![0x3Cu8; o_groups * lora_rank * (n_heads / o_groups * head_dim)],
+            &stream,
+        )
+        .unwrap();
+        let group_in_dim = n_heads / o_groups * head_dim;
+        let wo_sf_bytes =
+            o_groups * (lora_rank.div_ceil(128) * 128) * ((group_in_dim / 32).div_ceil(4) * 4);
+        let wo_sf = DeviceBuf::from_slice(&vec![127u8; wo_sf_bytes], &stream).unwrap();
+        for &m_mla in &[4usize, 32usize, 128usize] {
+            let q_h: Vec<u16> = (0..m_mla * n_heads * head_dim)
+                .map(|_| bf16::from_f32(nar32(rng.next_f64_signed() * 0.5)).to_bits())
+                .collect();
+            let mut tk_h = Vec::with_capacity(m_mla * topk_total);
+            for row in 0..m_mla {
+                for t in 0..topk_total {
+                    if t < window_size {
+                        tk_h.push(d32(t));
+                    } else {
+                        tk_h.push(d32(window_size + (t - window_size + row) % n_comp_per_slot));
+                    }
+                }
+            }
+            let pos_h: Vec<i32> = (0..m_mla).map(|i| d32(550 + (i % 50))).collect();
+            let slots_h: Vec<i32> = (0..m_mla).map(|i| d32(i % n_slots)).collect();
+            let q_d = DeviceBuf::from_slice(&q_h, &stream).unwrap();
+            let tk_d = DeviceBuf::from_slice(&tk_h, &stream).unwrap();
+            let pos_d = DeviceBuf::from_slice(&pos_h, &stream).unwrap();
+            let slots_d = DeviceBuf::from_slice(&slots_h, &stream).unwrap();
+            let mut out_c = DeviceBuf::<u16>::alloc(m_mla * o_groups * lora_rank).unwrap();
+            let mut out_p = DeviceBuf::<u16>::alloc(m_mla * o_groups * lora_rank).unwrap();
+
+            check_cuda(
+                // SAFETY: owned buffers sized for m_mla tokens on stream.
+                unsafe {
+                    ffi::ds_sparse_mla_attn_rope_dual_qkv_mxfp8(
+                        q_d.as_ptr(),
+                        win_qkv_d.as_ptr(),
+                        contig_comp_kv.as_ptr(),
+                        slots_d.as_ptr(),
+                        sink_d.as_ptr(),
+                        tk_d.as_ptr(),
+                        cos_sin_dev.as_ptr(),
+                        pos_d.as_ptr(),
+                        d32(m_mla),
+                        d32(n_heads),
+                        d32(head_dim),
+                        d32(rope_dim),
+                        d32(o_groups),
+                        d32(window_size),
+                        d32(max_comp_len),
+                        d32(topk_total),
+                        sm_scale,
+                        stream.raw(),
+                    )
+                },
+                "mla_mxfp8_contig",
+            )
+            .unwrap();
+            check_cuda(
+                // SAFETY: reads prequant MXFP8 output from MLA above.
+                unsafe {
+                    ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                        wo_w.as_ptr(),
+                        wo_sf.as_ptr(),
+                        out_c.as_mut_ptr(),
+                        d32(m_mla),
+                        d32(o_groups),
+                        d32(lora_rank),
+                        d32(n_heads / o_groups * head_dim),
+                        stream.raw(),
+                    )
+                },
+                "wo_a_contig",
+            )
+            .unwrap();
+
+            check_cuda(
+                // SAFETY: owned buffers sized for m_mla tokens on stream.
+                unsafe {
+                    ffi::ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged(
+                        q_d.as_ptr(),
+                        win_qkv_d.as_ptr(),
+                        paged_comp_kv.as_ptr(),
+                        pt_uva.as_ptr(),
+                        d32(max_pages),
+                        slots_d.as_ptr(),
+                        sink_d.as_ptr(),
+                        tk_d.as_ptr(),
+                        cos_sin_dev.as_ptr(),
+                        pos_d.as_ptr(),
+                        d32(m_mla),
+                        d32(n_heads),
+                        d32(head_dim),
+                        d32(rope_dim),
+                        d32(o_groups),
+                        d32(window_size),
+                        d32(max_comp_len),
+                        d32(topk_total),
+                        sm_scale,
+                        stream.raw(),
+                    )
+                },
+                "mla_mxfp8_paged",
+            )
+            .unwrap();
+            check_cuda(
+                // SAFETY: reads prequant MXFP8 output from MLA above.
+                unsafe {
+                    ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                        wo_w.as_ptr(),
+                        wo_sf.as_ptr(),
+                        out_p.as_mut_ptr(),
+                        d32(m_mla),
+                        d32(o_groups),
+                        d32(lora_rank),
+                        d32(n_heads / o_groups * head_dim),
+                        stream.raw(),
+                    )
+                },
+                "wo_a_paged",
+            )
+            .unwrap();
+
+            let mut hc = vec![0u16; m_mla * o_groups * lora_rank];
+            let mut hp = vec![0u16; m_mla * o_groups * lora_rank];
+            out_c.copy_to_host(&mut hc, &stream).unwrap();
+            out_p.copy_to_host(&mut hp, &stream).unwrap();
+            stream.sync().unwrap();
+            assert_eq!(hc, hp, "MLA MXFP8 paged vs contiguous mismatch at M={m_mla}");
+        }
     }
 }

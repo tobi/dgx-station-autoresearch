@@ -941,12 +941,10 @@ pub struct ScratchBuffers {
     pub cand_block_scores: DeviceBuf<f32>,
     /// `[B, 2048]` (128 KiB HBM for Layers 24/28/32/36)
     pub cand_blocks: DeviceBuf<i32>,
-    /// 4 KV sources in ATS Grace UVA: `[max_batch, max_comp_len[src], 288]` `FP4-E4M3`
-    pub compress_kv: Vec<UvaAtsBuf<u8>>,
+    /// 4 KV sources in paged Grace ATS/UVA (`compress_kv` FP4-E4M3 + `index_k` MXFP4 + UVA page table).
+    pub paged_kv: Vec<PagedKvSource>,
     /// `[524288, 524288, 524288, 1048576]`
     pub compress_max_lens: [usize; 4],
-    /// 4 owners in ATS Grace UVA: `[max_batch, max_comp_len[src], 68]` `MXFP4`
-    pub index_k: Vec<UvaAtsBuf<u8>>,
     /// 3 ratio=2 sources: `[B, 32, 512]`
     pub comp_kv_state: Vec<DeviceBuf<f32>>,
     /// 3 ratio=2 sources: `[B, 32, 512]`
@@ -983,14 +981,24 @@ impl ScratchBuffers {
             max_seq_len / 2,
             max_seq_len,
         ];
-        let mut compress_kv = Vec::new();
-        let mut index_k = Vec::new();
+        let mut paged_kv = Vec::new();
         let mut comp_kv_state = Vec::new();
         let mut comp_sc_state = Vec::new();
+        let gpu_prefault_toks: usize = 32_768;
         if full {
             for (src, &clen) in compress_max_lens.iter().enumerate() {
-                compress_kv.push(UvaAtsBuf::alloc(max_batch * clen * COMP_KV_BYTES)?);
-                index_k.push(UvaAtsBuf::alloc(max_batch * clen * INDEX_K_BYTES)?);
+                let ratio = if src < 3 { 2 } else { 1 };
+                let max_pages = clen.div_ceil(KV_PAGE_SIZE);
+                // Demand-paged ATS virtual pool: room for `max_batch` full 1M sequences plus
+                // 16 full 1M unshared prefix snapshots (shared prefixes consume 1x physical pages!).
+                let num_phys_pages = (max_batch + 16) * max_pages;
+                let hbm_hot_pages = (max_batch * (gpu_prefault_toks / ratio)).div_ceil(KV_PAGE_SIZE);
+                paged_kv.push(PagedKvSource::alloc(
+                    max_batch,
+                    clen,
+                    num_phys_pages,
+                    hbm_hot_pages,
+                )?);
                 if src < 3 {
                     comp_kv_state.push(DeviceBuf::alloc(max_batch * COMP_STATE_RING * ds41::HEAD_DIM)?);
                     comp_sc_state.push(DeviceBuf::alloc(max_batch * COMP_STATE_RING * ds41::HEAD_DIM)?);
@@ -1087,9 +1095,8 @@ impl ScratchBuffers {
             } else {
                 1
             })?,
-            compress_kv,
+            paged_kv,
             compress_max_lens,
-            index_k,
             comp_kv_state,
             comp_sc_state,
         })
@@ -2285,9 +2292,9 @@ fn par_copy_u8(dst: &mut [u8], src: &[u8]) {
     }
 }
 
-/// Zero-`cudaHostAlloc` Grace-RAM prefix snapshot!
-/// `compress_kv` & `index_k` copy directly between plain Grace `Vec<u8>` and ATS `UvaAtsBuf<u8>`
-/// via 72-core `par_copy_u8`.
+/// Zero-copy paged Grace-UVA prefix snapshot!
+/// `compress_kv` & `index_k` are retained by physical page ID (`kv_pages`) in `ScratchBuffers::paged_kv`
+/// with **0 bytes copied** on save/restore and single-page fork-on-write on partial-tail append.
 /// `window_kv`, `mtp_window_kv`, and `comp_*_state` transfer through one pre-allocated pinned bounce buffer.
 #[derive(Debug)]
 struct PrefixSnapshot {
@@ -2297,8 +2304,8 @@ struct PrefixSnapshot {
     mtp_window_kv: Option<Vec<u8>>, // [3, 256, 528] MXFP8
     /// 128-token block history covering `[0 .. window_blocks.len() * 128)` for arbitrary partial-prefix reuse!
     window_blocks: Vec<Arc<WindowBlock>>,
-    compress_kv: Vec<Vec<u8>>,      // 4 x [comp_len, 288] FP4-E4M3
-    index_k: Vec<Vec<u8>>,          // 4 x [comp_len, 68] MXFP4
+    /// Refcounted physical page IDs per KV source (`0..4`) covering `[0 .. ceil(comp_len / 256))`.
+    kv_pages: [Vec<u32>; 4],
     comp_kv_state: Vec<Vec<f32>>,   // 3 x [32, 512]
     comp_sc_state: Vec<Vec<f32>>,   // 3 x [32, 512]
     approx_bytes: usize,
@@ -3708,90 +3715,17 @@ impl Gb300ModelRunner {
         scratch.d_win_idxs.copy_from_host(&win_idxs, &stream)?;
         scratch.window_kv.zero_async(&stream)?;
         scratch.sub_out_f32.zero_async(&stream)?;
-        on_phase("Placing hot KV pages in HBM / binding overflow to Grace");
-        // GPU-first-touch the first 32,768 tokens/slot (~1.56 GiB total across 16 slots = 524k HBM KV tokens)
-        // of ATS compress_kv/index_k so GB300 ATS places hot KV pages in 8 TB/s HBM3e + 114 MiB GPU L2
-        // (NUMA Node 1), while tokens 32k..1M transparently bind to 494 GiB Grace LPDDR5x (NUMA Node 0)!
-        let gpu_prefault_toks: usize = 32_768;
-        for src in 0..4 {
-            let ratio = if src < 3 { 2 } else { 1 };
-            let clen = scratch.compress_max_lens[src];
-            let pf_comp = (gpu_prefault_toks / ratio).min(clen);
-            // Restore MPOL_DEFAULT on the hot [0..pf_comp) prefix so GPU first-touch places
-            // hot KV pages in 8 TB/s HBM3e even when process default policy is MPOL_BIND(Node 0).
-            for slot in 0..max_batch {
-                let comp_off = slot * clen * COMP_KV_BYTES;
-                let idx_off = slot * clen * INDEX_K_BYTES;
-                let _ = scratch.compress_kv[src]
-                    .allow_gpu_first_touch_range(comp_off, pf_comp * COMP_KV_BYTES);
-                let _ = scratch.index_k[src]
-                    .allow_gpu_first_touch_range(idx_off, pf_comp * INDEX_K_BYTES);
-            }
-            check_cuda(
-                #[expect(
-                    clippy::cast_ptr_alignment,
-                    reason = "UvaAtsBuf is mmap page-aligned (>= 4096 B), strictly exceeding u16/uint4 alignment"
-                )]
-                // SAFETY: `COMP_KV_BYTES` (288) is a multiple of 16, so `clen * 288` and `pf_comp * 288`
-                // are exact multiples of 16 bytes (`uint4`) inside the live `UvaAtsBuf<u8>`.
-                unsafe {
-                    ffi::ds_zero_u16_strided(
-                        scratch.compress_kv[src].as_mut_ptr().cast::<u16>(),
-                        (clen * COMP_KV_BYTES) / 2,
-                        (pf_comp * COMP_KV_BYTES) / 2,
-                        count_i32(max_batch),
-                        stream.raw(),
-                    )
-                },
-                "gpu_prefault_compress_kv",
-            )?;
-            check_cuda(
-                #[expect(
-                    clippy::cast_ptr_alignment,
-                    reason = "UvaAtsBuf is mmap page-aligned (>= 4096 B), strictly exceeding u16/uint4 alignment"
-                )]
-                // SAFETY: `pf_comp` and `clen` are multiples of 4 and `INDEX_K_BYTES` (68) is a multiple of 4,
-                // so both byte spans are exact multiples of 16 bytes (`uint4`) inside the live `UvaAtsBuf<u8>`.
-                unsafe {
-                    ffi::ds_zero_u16_strided(
-                        scratch.index_k[src].as_mut_ptr().cast::<u16>(),
-                        (clen * INDEX_K_BYTES) / 2,
-                        (pf_comp * INDEX_K_BYTES) / 2,
-                        count_i32(max_batch),
-                        stream.raw(),
-                    )
-                },
-                "gpu_prefault_index_k",
-            )?;
-        }
-        // Bind overflow KV tail `[GPU_PREFAULT_TOKS .. max_seq_len)` of every slot strictly to
-        // Linux NUMA Node 0 (494 GiB Grace LPDDR5x) via `mbind(MPOL_BIND)` so ATS GPU first-touch
-        // on long contexts (>32k tokens) NEVER drains GB300 HBM3e (NUMA Node 1) to exhaustion!
-        // Verified by `specs/Gb300Engine.tla` (`NoHbmExhaustion`).
+        on_phase("Placing hot paged KV blocks in HBM / binding overflow to Grace");
+        // GPU-first-touch hot physical pages (0..hbm_hot_pages) in 8 TB/s HBM3e (NUMA Node 1),
+        // and bind all overflow physical pages strictly to 494 GiB Grace LPDDR5x (NUMA Node 0)
+        // via `mbind(MPOL_BIND)` so long contexts NEVER drain GB300 HBM3e (`NoHbmExhaustion`).
         let mut bound_overflow_bytes = 0usize;
-        for src in 0..4 {
-            let ratio = if src < 3 { 2 } else { 1 };
-            let clen = scratch.compress_max_lens[src];
-            let pf_comp = (gpu_prefault_toks / ratio).min(clen);
-            if pf_comp < clen {
-                let tail = clen - pf_comp;
-                for slot in 0..max_batch {
-                    let comp_off = (slot * clen + pf_comp) * COMP_KV_BYTES;
-                    let idx_off = (slot * clen + pf_comp) * INDEX_K_BYTES;
-                    match scratch.compress_kv[src].bind_range_node0(comp_off, tail * COMP_KV_BYTES) {
-                        Ok(b) => bound_overflow_bytes += b,
-                        Err(e) => tracing::warn!(src, slot, error = %e, "mbind(node0) compress_kv overflow failed"),
-                    }
-                    match scratch.index_k[src].bind_range_node0(idx_off, tail * INDEX_K_BYTES) {
-                        Ok(b) => bound_overflow_bytes += b,
-                        Err(e) => tracing::warn!(src, slot, error = %e, "mbind(node0) index_k overflow failed"),
-                    }
-                }
-            }
+        for src in &mut scratch.paged_kv {
+            bound_overflow_bytes += src.prefault_hbm_and_bind_grace(&stream)?;
         }
         info!(
             bound_overflow_gib = format_args!("{:.2}", size_f64(bound_overflow_bytes) / (1024.0 * 1024.0 * 1024.0)),
-            gpu_prefault_toks = gpu_prefault_toks,            "Bound ATS KV overflow tail [8k..1M) strictly to Grace NUMA Node 0 (HBM3e protected)"
+            "Placed hot paged KV blocks in HBM3e and bound overflow pool to Grace NUMA Node 0"
         );
         for buf in &mut scratch.comp_kv_state { buf.zero_async(&stream)?; }
         for buf in &mut scratch.comp_sc_state { buf.zero_async(&stream)?; }
@@ -4132,7 +4066,10 @@ pub(crate) fn sample_batch_logits(
 mod decode;
 mod dspark;
 mod layers;
+mod paged_kv;
 mod prefill;
 mod prefix_cache;
 #[cfg(test)]
 mod tests;
+
+pub use paged_kv::{KV_PAGE_MASK, KV_PAGE_SHIFT, KV_PAGE_SIZE, PagedKvSource};

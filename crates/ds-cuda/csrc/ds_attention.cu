@@ -101,6 +101,20 @@ __device__ __forceinline__ size_t mla_swizzle_sf_idx(int r, int c, int padded_co
 // Only ONE shared-memory log-sum-exp merge runs across the 8 warps at the end + learned attn_sink.
 static constexpr int MLA_WARPS = 8;
 
+__device__ __forceinline__ const uint8_t* ds_attn_comp_row_u8(
+    const uint8_t* __restrict__ comp_pool_u8,
+    const int32_t* __restrict__ comp_pt_row,
+    const uint8_t* __restrict__ comp_contig_seq_u8,
+    int comp_idx) {
+    if (comp_pt_row == nullptr) {
+        return comp_contig_seq_u8 + static_cast<size_t>(comp_idx) * DS_COMP_KV_BYTES;
+    }
+    int phys_page = __ldg(comp_pt_row + (comp_idx >> DS_KV_PAGE_SHIFT));
+    size_t phys_idx =
+        (static_cast<size_t>(phys_page) << DS_KV_PAGE_SHIFT) + (comp_idx & DS_KV_PAGE_MASK);
+    return comp_pool_u8 + phys_idx * DS_COMP_KV_BYTES;
+}
+
 template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV = false, int N_WARPS = MLA_WARPS, bool QKV = false>
 __global__ void sparse_mla_attn_bf16_warp_split_kernel(
     const uint16_t* __restrict__ q_bf16,       // [M, n_heads, 512]
@@ -122,7 +136,9 @@ __global__ void sparse_mla_attn_bf16_warp_split_kernel(
     int window_size,
     int max_comp_len,
     int topk,
-    float softmax_scale) {
+    float softmax_scale,
+    const int32_t* __restrict__ comp_page_table = nullptr,
+    int comp_max_pages = 0) {
     int m_idx = blockIdx.x;
     int h_idx = blockIdx.y;
     int warp = threadIdx.x >> 5;
@@ -189,6 +205,7 @@ __global__ void sparse_mla_attn_bf16_warp_split_kernel(
     const uint16_t* comp_kv_seq = comp_kv_base;
     const uint8_t* win_u8_seq = kv_u8;
     const uint8_t* comp_u8_seq = comp_u8;
+    const int32_t* comp_pt_row = nullptr;
     if constexpr (DUAL_KV) {
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * head_dim;
@@ -196,6 +213,9 @@ __global__ void sparse_mla_attn_bf16_warp_split_kernel(
         if (comp_kv_base != nullptr) {
             comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * head_dim;
             comp_u8_seq = comp_u8 + static_cast<size_t>(seq_slot) * max_comp_len * DS_COMP_KV_BYTES;
+            if (comp_page_table != nullptr) {
+                comp_pt_row = comp_page_table + static_cast<size_t>(seq_slot) * comp_max_pages;
+            }
         }
     }
 
@@ -212,7 +232,7 @@ __global__ void sparse_mla_attn_bf16_warp_split_kernel(
                     kvv0 = ds_load_win_mxfp8_as_bf16x8(row, lane);
                     kvv1 = ds_load_win_mxfp8_as_bf16x8(row, lane + 32);
                 } else {
-                    const uint8_t* row = comp_u8_seq + static_cast<size_t>(kv_idx - window_size) * DS_COMP_KV_BYTES;
+                    const uint8_t* row = ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv_idx - window_size);
                     kvv0 = ds_load_comp_fp4_as_bf16x8(row, lane);
                     kvv1 = ds_load_comp_fp4_as_bf16x8(row, lane + 32);
                 }
@@ -425,7 +445,9 @@ __global__ void sparse_mla_attn_bf16_1warp_kernel(
     int window_size,
     int max_comp_len,
     int topk,
-    float softmax_scale) {
+    float softmax_scale,
+    const int32_t* __restrict__ comp_page_table = nullptr,
+    int comp_max_pages = 0) {
     int m_idx = blockIdx.x;
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -491,6 +513,7 @@ __global__ void sparse_mla_attn_bf16_1warp_kernel(
     const uint16_t* comp_kv_seq = comp_kv_base;
     const uint8_t* win_u8_seq = kv_u8;
     const uint8_t* comp_u8_seq = comp_u8;
+    const int32_t* comp_pt_row = nullptr;
     if constexpr (DUAL_KV) {
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * head_dim;
@@ -498,6 +521,9 @@ __global__ void sparse_mla_attn_bf16_1warp_kernel(
         if (comp_kv_base != nullptr) {
             comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * head_dim;
             comp_u8_seq = comp_u8 + static_cast<size_t>(seq_slot) * max_comp_len * DS_COMP_KV_BYTES;
+            if (comp_page_table != nullptr) {
+                comp_pt_row = comp_page_table + static_cast<size_t>(seq_slot) * comp_max_pages;
+            }
         }
     }
 
@@ -513,7 +539,7 @@ __global__ void sparse_mla_attn_bf16_1warp_kernel(
                     kvv0 = ds_load_win_mxfp8_as_bf16x8(row, lane);
                     kvv1 = ds_load_win_mxfp8_as_bf16x8(row, lane + 32);
                 } else {
-                    const uint8_t* row = comp_u8_seq + static_cast<size_t>(kv_idx - window_size) * DS_COMP_KV_BYTES;
+                    const uint8_t* row = ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv_idx - window_size);
                     kvv0 = ds_load_comp_fp4_as_bf16x8(row, lane);
                     kvv1 = ds_load_comp_fp4_as_bf16x8(row, lane + 32);
                 }
@@ -693,7 +719,9 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
     int max_comp_len,
     int topk,
     int num_splits,
-    float softmax_scale) {
+    float softmax_scale,
+    const int32_t* __restrict__ comp_page_table = nullptr,
+    int comp_max_pages = 0) {
     int sp = blockIdx.x;
     int hgrp = blockIdx.y;
     int m_idx = blockIdx.z;
@@ -735,6 +763,7 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
     const uint16_t* comp_kv_seq = comp_kv_base;
     const uint8_t* win_u8_seq = kv_u8;
     const uint8_t* comp_u8_seq = comp_u8;
+    const int32_t* comp_pt_row = nullptr;
     if constexpr (DUAL_KV) {
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * 512;
@@ -742,6 +771,9 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
         if (comp_kv_base != nullptr) {
             comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * 512;
             comp_u8_seq = comp_u8 + static_cast<size_t>(seq_slot) * max_comp_len * DS_COMP_KV_BYTES;
+            if (comp_page_table != nullptr) {
+                comp_pt_row = comp_page_table + static_cast<size_t>(seq_slot) * comp_max_pages;
+            }
         }
     }
 
@@ -774,7 +806,7 @@ __global__ void __launch_bounds__(128, 4) sparse_mla_tc_splitkv_stage1_kernel(
                                     win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
                             } else {
                                 dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
-                                    comp_u8_seq + static_cast<size_t>(kv_i - window_size) * DS_COMP_KV_BYTES, load_c4);
+                                    ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv_i - window_size), load_c4);
                             }
                         } else {
                             dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
@@ -1889,7 +1921,9 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
     int max_comp_len,
     int topk,
     int num_splits,
-    float softmax_scale) {
+    float softmax_scale,
+    const int32_t* __restrict__ comp_page_table = nullptr,
+    int comp_max_pages = 0) {
     extern __shared__ __align__(16) uint8_t smem_raw[];
     auto& sm = *reinterpret_cast<MlaWgSmem<4>*>(smem_raw);
 
@@ -1924,6 +1958,7 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
     const uint16_t* comp_kv_seq = comp_kv_base;
     const uint8_t* win_u8_seq = kv_u8;
     const uint8_t* comp_u8_seq = comp_u8;
+    const int32_t* comp_pt_row = nullptr;
     if constexpr (DUAL_KV) {
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * 512;
@@ -1931,6 +1966,9 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
         if (comp_kv_base != nullptr) {
             comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * 512;
             comp_u8_seq = comp_u8 + static_cast<size_t>(seq_slot) * max_comp_len * DS_COMP_KV_BYTES;
+            if (comp_page_table != nullptr) {
+                comp_pt_row = comp_page_table + static_cast<size_t>(seq_slot) * comp_max_pages;
+            }
         }
     }
 
@@ -1958,7 +1996,7 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_splitkv_64h_stage1_kerne
                                     win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
                             } else {
                                 dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
-                                    comp_u8_seq + static_cast<size_t>(kv_i - window_size) * DS_COMP_KV_BYTES, load_c4);
+                                    ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv_i - window_size), load_c4);
                             }
                         } else {
                             dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
@@ -2688,7 +2726,9 @@ sparse_mla_tc_fused_kernel(
     int window_size,
     int max_comp_len,
     int topk,
-    float softmax_scale) {
+    float softmax_scale,
+    const int32_t* __restrict__ comp_page_table = nullptr,
+    int comp_max_pages = 0) {
     extern __shared__ __align__(16) uint8_t smem_raw[];
     auto& sm = *reinterpret_cast<MlaWgSmem<WG_PER_CTA, KV_STAGES>*>(smem_raw);
 
@@ -2718,14 +2758,14 @@ sparse_mla_tc_fused_kernel(
     const uint16_t* win_kv_seq = kv_bf16;
     const uint16_t* comp_kv_seq = comp_kv_base;
     const uint8_t* win_u8_seq = kv_u8;
-    const uint8_t* comp_u8_seq = comp_u8;
     if constexpr (DUAL_KV) {
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * 512;
         win_u8_seq = kv_u8 + static_cast<size_t>(seq_slot) * window_size * DS_WIN_KV_BYTES;
-        if (comp_kv_base != nullptr) {
-            comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * 512;
-            comp_u8_seq = comp_u8 + static_cast<size_t>(seq_slot) * max_comp_len * DS_COMP_KV_BYTES;
+        if constexpr (!QKV) {
+            if (comp_kv_base != nullptr) {
+                comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * 512;
+            }
         }
     }
 
@@ -2752,8 +2792,13 @@ sparse_mla_tc_fused_kernel(
                                 dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
                                     win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
                             } else {
+                                int c = kv_i - window_size;
+                                int s_slot = seq_slots[m_idx];
+                                size_t pidx = (comp_page_table != nullptr)
+                                    ? ((static_cast<size_t>(__ldg(comp_page_table + static_cast<size_t>(s_slot) * comp_max_pages + (c >> DS_KV_PAGE_SHIFT))) << DS_KV_PAGE_SHIFT) + (c & DS_KV_PAGE_MASK))
+                                    : (static_cast<size_t>(s_slot) * max_comp_len + c);
                                 dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
-                                    comp_u8_seq + static_cast<size_t>(kv_i - window_size) * DS_COMP_KV_BYTES, load_c4);
+                                    comp_u8 + pidx * DS_COMP_KV_BYTES, load_c4);
                             }
                         } else {
                             dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
@@ -3062,7 +3107,9 @@ sparse_mla_tc_fused_kv32_kernel(
     int window_size,
     int max_comp_len,
     int topk,
-    float softmax_scale) {
+    float softmax_scale,
+    const int32_t* __restrict__ comp_page_table = nullptr,
+    int comp_max_pages = 0) {
     extern __shared__ __align__(16) uint8_t smem_raw[];
     auto& sm = *reinterpret_cast<MlaWgKv32Smem*>(smem_raw);
 
@@ -3093,6 +3140,7 @@ sparse_mla_tc_fused_kv32_kernel(
     const uint16_t* comp_kv_seq = comp_kv_base;
     const uint8_t* win_u8_seq = kv_u8;
     const uint8_t* comp_u8_seq = comp_u8;
+    const int32_t* comp_pt_row = nullptr;
     if constexpr (DUAL_KV) {
         int seq_slot = seq_slots[m_idx];
         win_kv_seq = kv_bf16 + static_cast<size_t>(seq_slot) * window_size * 512;
@@ -3100,6 +3148,9 @@ sparse_mla_tc_fused_kv32_kernel(
         if (comp_kv_base != nullptr) {
             comp_kv_seq = comp_kv_base + static_cast<size_t>(seq_slot) * max_comp_len * 512;
             comp_u8_seq = comp_u8 + static_cast<size_t>(seq_slot) * max_comp_len * DS_COMP_KV_BYTES;
+            if (comp_page_table != nullptr) {
+                comp_pt_row = comp_page_table + static_cast<size_t>(seq_slot) * comp_max_pages;
+            }
         }
     }
 
@@ -3127,7 +3178,7 @@ sparse_mla_tc_fused_kv32_kernel(
                                     win_u8_seq + static_cast<size_t>(kv_i) * DS_WIN_KV_BYTES, load_c4);
                             } else {
                                 dst4[load_c4] = ds_load_comp_fp4_as_bf16x8(
-                                    comp_u8_seq + static_cast<size_t>(kv_i - window_size) * DS_COMP_KV_BYTES, load_c4);
+                                    ds_attn_comp_row_u8(comp_u8, comp_pt_row, comp_u8_seq, kv_i - window_size), load_c4);
                             }
                         } else {
                             dst4[load_c4] = ds_load_win_mxfp8_as_bf16x8(
@@ -3573,7 +3624,9 @@ sparse_mla_tc5_kv128_m128_kernel(
     uint8_t* __restrict__ o_fp8_grouped,
     uint8_t* __restrict__ o_sf_grouped,
     int m, int n_heads, int rope_dim, int o_groups,
-    int window_size, int max_comp_len, int topk, float softmax_scale) {
+    int window_size, int max_comp_len, int topk, float softmax_scale,
+    const int32_t* __restrict__ comp_page_table = nullptr,
+    int comp_max_pages = 0) {
     extern __shared__ __align__(128) uint8_t raw[];
     auto& sm = *reinterpret_cast<MlaTc5Kv128Smem*>(raw);
     const int hblk = blockIdx.x, m_idx = blockIdx.y, h_base = hblk * 64;
@@ -3594,7 +3647,11 @@ sparse_mla_tc5_kv128_m128_kernel(
     const uint16_t* win_seq = reinterpret_cast<const uint16_t*>(kv_bf16_raw) + (size_t)seq_slot * window_size * 512;
     const uint16_t* comp_seq = comp_kv_base_raw ? (reinterpret_cast<const uint16_t*>(comp_kv_base_raw) + (size_t)seq_slot * max_comp_len * 512) : nullptr;
     const uint8_t* win_u8_seq = reinterpret_cast<const uint8_t*>(kv_bf16_raw) + (size_t)seq_slot * window_size * DS_WIN_KV_BYTES;
-    const uint8_t* comp_u8_seq = comp_kv_base_raw ? (reinterpret_cast<const uint8_t*>(comp_kv_base_raw) + (size_t)seq_slot * max_comp_len * DS_COMP_KV_BYTES) : nullptr;
+    const uint8_t* comp_u8_base = reinterpret_cast<const uint8_t*>(comp_kv_base_raw);
+    const uint8_t* comp_u8_seq = comp_kv_base_raw ? (comp_u8_base + (size_t)seq_slot * max_comp_len * DS_COMP_KV_BYTES) : nullptr;
+    const int32_t* comp_pt_row = (comp_kv_base_raw && comp_page_table)
+        ? (comp_page_table + (size_t)seq_slot * comp_max_pages)
+        : nullptr;
     const int32_t* idx_row = topk_idxs + (size_t)m_idx * topk;
     const int n_tiles = (topk + 127) >> 7;
 
@@ -3609,7 +3666,7 @@ sparse_mla_tc5_kv128_m128_kernel(
             out_tag = 1;
         } else {
             out_p = QKV
-                ? static_cast<const void*>(comp_u8_seq + (size_t)(kv_i - window_size) * DS_COMP_KV_BYTES)
+                ? static_cast<const void*>(ds_attn_comp_row_u8(comp_u8_base, comp_pt_row, comp_u8_seq, kv_i - window_size))
                 : static_cast<const void*>(comp_seq + (size_t)(kv_i - window_size) * 512);
             out_tag = 2;
         }
@@ -4058,7 +4115,9 @@ static inline int launch_mla_fused_dispatch(
     int max_comp_len,
     int topk,
     float softmax_scale,
-    cudaStream_t st) {
+    cudaStream_t st,
+    const int32_t* comp_page_table = nullptr,
+    int comp_max_pages = 0) {
     if constexpr (FUSED_ROPE && WRITE_MXFP8 && DUAL_KV) {
         if (m >= 128 && (n_heads & 63) == 0 && o_groups * 8 == n_heads && rope_dim == 64 && topk >= 128) {
             auto ktc5 = sparse_mla_tc5_kv128_m128_kernel<QKV>;
@@ -4067,7 +4126,7 @@ static inline int launch_mla_fused_dispatch(
             ktc5<<<g, 512, sizeof(MlaTc5Kv128Smem), st>>>(
                 q_bf16, kv_bf16, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_fp8_grouped, o_sf_grouped, m, n_heads, rope_dim, o_groups,
-                window_size, max_comp_len, topk, softmax_scale);
+                window_size, max_comp_len, topk, softmax_scale, comp_page_table, comp_max_pages);
             return static_cast<int>(cudaGetLastError());
         }
     }
@@ -4078,21 +4137,21 @@ static inline int launch_mla_fused_dispatch(
         k<<<g, 512, sizeof(MlaWgKv32Smem), st>>>(
             q_bf16, kv_bf16, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
             o_bf16, o_fp8_grouped, o_sf_grouped, m, n_heads, rope_dim, o_groups,
-            window_size, max_comp_len, topk, softmax_scale);
+            window_size, max_comp_len, topk, softmax_scale, comp_page_table, comp_max_pages);
     } else if (m >= 64 && (n_heads & 31) == 0) {
         dim3 g(n_heads >> 5, m);
         sparse_mla_tc_fused_kernel<FUSED_ROPE, WRITE_MXFP8, DUAL_KV, 2, 2, QKV>
             <<<g, 256, sizeof(MlaWgSmem<2, 2>), st>>>(
                 q_bf16, kv_bf16, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_bf16, o_fp8_grouped, o_sf_grouped, m, n_heads, rope_dim, o_groups,
-                window_size, max_comp_len, topk, softmax_scale);
+                window_size, max_comp_len, topk, softmax_scale, comp_page_table, comp_max_pages);
     } else {
         dim3 g(n_heads >> 4, m);
         sparse_mla_tc_fused_kernel<FUSED_ROPE, WRITE_MXFP8, DUAL_KV, 1, 2, QKV>
             <<<g, 128, sizeof(MlaWgSmem<1, 2>), st>>>(
                 q_bf16, kv_bf16, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_bf16, o_fp8_grouped, o_sf_grouped, m, n_heads, rope_dim, o_groups,
-                window_size, max_comp_len, topk, softmax_scale);
+                window_size, max_comp_len, topk, softmax_scale, comp_page_table, comp_max_pages);
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -4116,7 +4175,9 @@ static inline int sparse_mla_attn_rope_dual_bf16_impl(
     int max_comp_len,
     int topk,
     float softmax_scale,
-    ds_stream_t stream) {
+    ds_stream_t stream,
+    const int32_t* comp_page_table = nullptr,
+    int comp_max_pages = 0) {
     if (m <= 0 || n_heads <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
@@ -4139,7 +4200,8 @@ static inline int sparse_mla_attn_rope_dual_bf16_impl(
         if (m >= 32) {
             return launch_mla_fused_dispatch<true, false, true, QKV>(
                 q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale, st);
+                o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale, st,
+                comp_page_table, comp_max_pages);
         }
         ensure_mla_split_ws();
         for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
@@ -4151,7 +4213,8 @@ static inline int sparse_mla_attn_rope_dual_bf16_impl(
                 win_kv_base, comp_kv_base, seq_slots + m0,
                 topk_idxs + static_cast<size_t>(m0) * topk,
                 cos_sin, pos_ids + m0,
-                g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+                g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale,
+                comp_page_table, comp_max_pages);
             dim3 g2(sub_m, n_heads, 2);
             sparse_mla_tc_splitkv_merge_kernel<true, false><<<g2, 64, 0, st>>>(
                 g_mla_split_o, g_mla_split_ml, attn_sink, cos_sin, pos_ids + m0, o_bf16,
@@ -4162,7 +4225,8 @@ static inline int sparse_mla_attn_rope_dual_bf16_impl(
     dim3 grid(m, n_heads);
     sparse_mla_attn_bf16_warp_split_kernel<true, false, true, MLA_WARPS, QKV><<<grid, MLA_WARPS * 32, 0, st>>>(
         q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, o_bf16,
-        nullptr, nullptr, m, n_heads, head_dim, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale);
+        nullptr, nullptr, m, n_heads, head_dim, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale,
+        comp_page_table, comp_max_pages);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -4186,7 +4250,9 @@ static inline int sparse_mla_attn_rope_dual_mxfp8_impl(
     int topk,
     float softmax_scale,
     ds_stream_t stream,
-    int min_win_pos = 0) {
+    int min_win_pos = 0,
+    const int32_t* comp_page_table = nullptr,
+    int comp_max_pages = 0) {
     if (m <= 0 || n_heads <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     uint8_t *dst_fp8 = nullptr, *dst_sf = nullptr;
@@ -4216,7 +4282,8 @@ static inline int sparse_mla_attn_rope_dual_mxfp8_impl(
         if (m >= 32) {
             return launch_mla_fused_dispatch<true, true, true, QKV>(
                 q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
-                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, st);
+                nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, st,
+                comp_page_table, comp_max_pages);
         }
         ensure_mla_split_ws();
         for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
@@ -4235,7 +4302,8 @@ static inline int sparse_mla_attn_rope_dual_mxfp8_impl(
                     win_kv_base, comp_kv_base, seq_slots + m0,
                     topk_idxs + static_cast<size_t>(m0) * topk,
                     cos_sin, pos_ids + m0,
-                    g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+                    g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale,
+                    comp_page_table, comp_max_pages);
             } else {
                 sp = choose_mla_splits(sub_m, n_heads, topk);
                 dim3 g1(sp, n_heads >> 4, sub_m);
@@ -4244,7 +4312,8 @@ static inline int sparse_mla_attn_rope_dual_mxfp8_impl(
                     win_kv_base, comp_kv_base, seq_slots + m0,
                     topk_idxs + static_cast<size_t>(m0) * topk,
                     cos_sin, pos_ids + m0,
-                    g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+                    g_mla_split_o, g_mla_split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale,
+                    comp_page_table, comp_max_pages);
             }
             dim3 g2(sub_m, n_heads, 2);
             sparse_mla_tc_splitkv_merge_kernel<true, true><<<g2, 64, 0, st>>>(
@@ -4257,17 +4326,20 @@ static inline int sparse_mla_attn_rope_dual_mxfp8_impl(
         dim3 grid(m, (n_heads + 3) / 4);
         sparse_mla_attn_bf16_1warp_kernel<true, true, true, QKV><<<grid, 4 * 32, 0, st>>>(
             q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
-            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale);
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale,
+            comp_page_table, comp_max_pages);
     } else if (topk <= 16 && head_dim == 512) {
         dim3 grid(m, n_heads);
         sparse_mla_attn_bf16_warp_split_kernel<true, true, true, 4, QKV><<<grid, 4 * 32, 0, st>>>(
             q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
-            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale);
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale,
+            comp_page_table, comp_max_pages);
     } else {
         dim3 grid(m, n_heads);
         sparse_mla_attn_bf16_warp_split_kernel<true, true, true, MLA_WARPS, QKV><<<grid, MLA_WARPS * 32, 0, st>>>(
             q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, nullptr,
-            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale);
+            dst_fp8, dst_sf, m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale,
+            comp_page_table, comp_max_pages);
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -4529,6 +4601,88 @@ int ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8(
     return sparse_mla_attn_rope_dual_mxfp8_impl<true>(
         q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
         m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, stream, min_win_pos);
+}
+
+int ds_sparse_mla_attn_rope_dual_qkv_bf16_paged(
+    const uint16_t* q_bf16,
+    const uint8_t* win_kv_base,
+    const uint8_t* comp_kv_pool,
+    const int32_t* comp_page_table,
+    int comp_max_pages,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    uint16_t* o_bf16,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream) {
+    return sparse_mla_attn_rope_dual_bf16_impl<true>(
+        q_bf16, win_kv_base, comp_kv_pool, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids, o_bf16,
+        m, n_heads, head_dim, rope_dim, window_size, max_comp_len, topk, softmax_scale, stream,
+        comp_page_table, comp_max_pages);
+}
+
+int ds_sparse_mla_attn_rope_dual_qkv_mxfp8_paged(
+    const uint16_t* q_bf16,
+    const uint8_t* win_kv_base,
+    const uint8_t* comp_kv_pool,
+    const int32_t* comp_page_table,
+    int comp_max_pages,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream) {
+    return sparse_mla_attn_rope_dual_mxfp8_impl<true>(
+        q_bf16, win_kv_base, comp_kv_pool, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+        m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, stream, 0,
+        comp_page_table, comp_max_pages);
+}
+
+int ds_sparse_mla_attn_rope_dual_qkv_bounded_mxfp8_paged(
+    const uint16_t* q_bf16,
+    const uint8_t* win_kv_base,
+    const uint8_t* comp_kv_pool,
+    const int32_t* comp_page_table,
+    int comp_max_pages,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    int min_win_pos,
+    ds_stream_t stream) {
+    return sparse_mla_attn_rope_dual_mxfp8_impl<true>(
+        q_bf16, win_kv_base, comp_kv_pool, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
+        m, n_heads, head_dim, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, stream, min_win_pos,
+        comp_page_table, comp_max_pages);
 }
 
 } // extern "C"
