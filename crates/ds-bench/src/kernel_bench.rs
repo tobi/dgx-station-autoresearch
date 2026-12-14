@@ -309,7 +309,7 @@ fn load_probe_runner(
     let free_after_gib = bytes_f64(free_after) / BYTES_PER_GIB;
     let _ = writeln!(
         std::io::stdout(),
-        "\n### Full 40-Layer DeepSeek-V4.1-Flash-1017 Loaded on GB300 in {:.1}s ({} HBM experts / {} UVA experts)",
+        "\n### Full 40-Layer DeepSeek-V4.1-Flash-1214 Loaded on GB300 in {:.1}s ({} HBM experts / {} UVA experts)",
         t_load.elapsed().as_secs_f32(),
         runner.loaded_hbm_experts,
         runner.loaded_uva_experts

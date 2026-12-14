@@ -1,4 +1,4 @@
-//! `ds` — DeepSeek-V4.1-Flash-1017 CLI for NVIDIA DGX Station GB300.
+//! `ds` — DeepSeek-V4.1-Flash-1214 CLI for NVIDIA DGX Station GB300.
 //!
 //! Subcommands:
 //! - `ds serve`               Start the `OpenAI` Responses API HTTP/SSE server (default port 8002, `-p/--port`)
@@ -127,7 +127,7 @@ impl From<EngineArg> for EngineMode {
 #[derive(Debug, Parser)]
 #[command(
     name = "ds",
-    about = "DeepSeek-V4.1-Flash-1017 inference CLI (NVIDIA DGX Station GB300 SM103)",
+    about = "DeepSeek-V4.1-Flash-1214 inference CLI (NVIDIA DGX Station GB300 SM103)",
     version
 )]
 struct Cli {
@@ -829,7 +829,7 @@ fn boot_local_server(
         arenas,
         served_models: vec![
             "current".to_string(),
-            "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214".to_string(),
         ],
     });
     // Release preflight probe socket and bind Monoio `SO_REUSEPORT` `io_uring` listeners.
@@ -1093,7 +1093,7 @@ fn cmd_serve(
     }
 
     let server = boot_local_server(
-        "ds serve · DeepSeek-V4.1-Flash-1017",
+        "ds serve · DeepSeek-V4.1-Flash-1214",
         host,
         port,
         mode,
@@ -1261,7 +1261,7 @@ fn print_serve_banner(server: &LocalServer, mode: EngineMode, max_num_seqs: usiz
             ("Reload".into(), reload_hint),
             (
                 "Models".into(),
-                "current · deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
+                "current · deepseek-ai/DeepSeek-V4.1-Flash-1214".into(),
             ),
             (
                 "Engine".into(),
@@ -1425,7 +1425,7 @@ fn build_pi_provider_extension(fallback_base_url: &str, model_ids: &[String]) ->
         .iter()
         .map(|id| {
             let display_name = if id == "current" {
-                "DeepSeek-V4.1-Flash-1017 (ds GB300)"
+                "DeepSeek-V4.1-Flash-1214 (ds GB300)"
             } else {
                 id.as_str()
             };
@@ -1539,7 +1539,7 @@ impl SessionEndpoint {
 
         let mut model_ids = vec![
             "current".to_string(),
-            "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214".to_string(),
         ];
 
         let (resolved_host, resolved_port, base_url, base_v1, local_bridge) = if remote {
@@ -1807,7 +1807,7 @@ fn connect_or_boot(
 
     let model_dir = ds_config::require_model_dir()?;
     let startup = StartupSequence::start(
-        "ds · DeepSeek-V4.1-Flash-1017",
+        "ds · DeepSeek-V4.1-Flash-1214",
         if local == LocalPolicy::ForceLocal {
             format!("In-process inference (--local) · {mode:?}")
         } else {
@@ -2023,7 +2023,7 @@ fn local_responses_request(history: &[ChatTurn], opts: &TurnOptions<'_>) -> Resp
         .collect();
 
     ResponsesRequest {
-        model: Some("deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string()),
+        model: Some("deepseek-ai/DeepSeek-V4.1-Flash-1214".to_string()),
         instructions: opts.system.map(std::string::ToString::to_string),
         input: ResponsesInput::Items(items),
         tools: Vec::new(),

@@ -27,7 +27,7 @@ pub const THINK_END: &str = "</think>";
 pub const DSML_TOKEN: &str = "｜DSML｜";
 
 /// Resolve DeepSeek-V4.1 reasoning effort into `(thinking_enabled, numeric_budget_1_to_100)`,
-/// matching `models/deepseek-4.1-flash-1017/encoding/encoding.py`:
+/// matching `models/deepseek-4.1-flash-1214/encoding/encoding.py`:
 /// - `"none" | "off" | "disabled" | "0"` -> `(false, 0)` (chat mode: `<｜Assistant｜></think>`)
 /// - `"minimal"` -> `(true, 25)`
 /// - `"low"` -> `(true, 50)`

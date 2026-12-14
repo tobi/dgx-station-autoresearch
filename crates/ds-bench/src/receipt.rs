@@ -522,7 +522,7 @@ fn render_layer0_section(report: &CycleReport, md: &mut String) {
     }
     let _ = writeln!(
         md,
-        "## Real DeepSeek-V4.1-Flash-1017 Layer-0 GPU Probe (40-Layer Projection)\n"
+        "## Real DeepSeek-V4.1-Flash-1214 Layer-0 GPU Probe (40-Layer Projection)\n"
     );
     let _ = writeln!(
         md,

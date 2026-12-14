@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bounded GB300 SM103 Prefill Autoresearch Benchmark & Correctness Gate (<=285s, <300s cap).
 #
-# Measures real cold prefill throughput across 2k, 8k, and 32k prompts on DeepSeek-V4.1-Flash-1017
+# Measures real cold prefill throughput across 2k, 8k, and 32k prompts on DeepSeek-V4.1-Flash-1214
 # with embedded deep-needle retrieval verification at 8k & 32k, shared-prefix partial reuse check,
 # and C=1 greedy DSpark-5 decode TPS + executable Python fib(10) guardrail.
 #

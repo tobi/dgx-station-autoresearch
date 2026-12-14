@@ -54,13 +54,13 @@ smoke=failed
 ./target/release/ds query --local --engine mock "Hello" 2>&1 | tee -a "$log"
 smoke=passed
 ignore=failed
-test -L models/deepseek-4.1-flash-1017
-test -d models/deepseek-4.1-flash-1017
+test -L models/deepseek-4.1-flash-1214
+test -d models/deepseek-4.1-flash-1214
 # Git cannot inspect a path beyond a directory symlink; check the ignored link itself.
 if [[ -L models ]]; then
   git check-ignore models | tee -a "$log"
 else
-  git check-ignore models/deepseek-4.1-flash-1017 | tee -a "$log"
+  git check-ignore models/deepseek-4.1-flash-1214 | tee -a "$log"
 fi
 git diff --check
 ignore=passed

@@ -1,5 +1,5 @@
 //! Exact model configuration and DGX Station GB300 hardware constants for
-//! `deepseek-ai/DeepSeek-V4.1-Flash-1017`.
+//! `deepseek-ai/DeepSeek-V4.1-Flash-1214`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,13 +9,13 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Fixed checkpoint symlink, relative to the repository root. Run commands there.
-pub const DEFAULT_MODEL_DIR: &str = "models/deepseek-4.1-flash-1017";
+pub const DEFAULT_MODEL_DIR: &str = "models/deepseek-4.1-flash-1214";
 
 /// Recovery instructions only: inference never runs a downloader or scans caches.
 const MODEL_DOWNLOAD_HELP: &str = "\
-Download the checkpoint manually:\n  hf download deepseek-ai/DeepSeek-V4.1-Flash-1017\n\
-If hf is unavailable: uvx hf download deepseek-ai/DeepSeek-V4.1-Flash-1017\n\
-Link the downloaded directory directly at ./models/deepseek-4.1-flash-1017.\n\
+Download the checkpoint manually:\n  hf download deepseek-ai/DeepSeek-V4.1-Flash-1214\n\
+If hf is unavailable: uvx hf download deepseek-ai/DeepSeek-V4.1-Flash-1214\n\
+Link the downloaded directory directly at ./models/deepseek-4.1-flash-1214.\n\
 Preserve valid existing links.";
 
 /// Verified UUID of this host's NVIDIA GB300 (Blackwell Ultra, SM 10.3, ATS-coherent).
@@ -48,7 +48,7 @@ pub mod hw {
     pub const DEFAULT_HOT_EXPERTS_PER_LAYER: usize = 330;
 }
 
-/// Compile-time exact architecture constants for DeepSeek-V4.1-Flash-1017.
+/// Compile-time exact architecture constants for DeepSeek-V4.1-Flash-1214.
 pub mod ds41 {
     /// Checkpoint tokenizer vocab size.
     pub const VOCAB_SIZE: usize = 129_280;
@@ -515,7 +515,7 @@ mod tests {
     fn model_location_is_fixed_and_relative() {
         assert_eq!(
             default_model_dir(),
-            PathBuf::from("models/deepseek-4.1-flash-1017")
+            PathBuf::from("models/deepseek-4.1-flash-1214")
         );
     }
 
@@ -535,7 +535,7 @@ mod tests {
             validate_model_symlink(&entry)
                 .unwrap_err()
                 .to_string()
-                .contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1017")
+                .contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1214")
         );
         fs::create_dir(&entry).unwrap();
         assert!(
@@ -553,8 +553,8 @@ mod tests {
                 .contains("broken")
         );
         let error = validate_model_symlink(&entry).unwrap_err().to_string();
-        assert!(error.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1017"));
-        assert!(error.contains("./models/deepseek-4.1-flash-1017"));
+        assert!(error.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1214"));
+        assert!(error.contains("./models/deepseek-4.1-flash-1214"));
         fs::write(root.join("checkpoint"), b"not a directory").unwrap();
         assert!(
             validate_model_symlink(&entry)
@@ -575,7 +575,7 @@ mod tests {
         let error = validate_model_symlink(&models.join("model"))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1017"));
+        assert!(error.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1214"));
     }
 
     #[test]

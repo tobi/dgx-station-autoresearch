@@ -162,7 +162,7 @@ pub(crate) fn error_response(
 /// submission used by both `POST /v1/responses` and `POST /v1/chat/completions`.
 /// Validate the requested sampling parameters (`temperature`, `top_p`) against the model card.
 fn validate_sampling(req: &ResponsesRequest) -> std::result::Result<(f32, f32), HttpResponse> {
-    // DeepSeek-V4.1-Flash-1017 model card recommended defaults: temperature=1.0, top_p=1.0.
+    // DeepSeek-V4.1-Flash-1214 model card recommended defaults: temperature=1.0, top_p=1.0.
     let temperature = req.temperature.unwrap_or(1.0);
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(error_response(
@@ -1427,7 +1427,7 @@ mod tests {
             arenas: ArenaPool::new(256 * 1024, 2, 4),
             served_models: vec![
                 "current".into(),
-                "deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214".into(),
             ],
         });
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();

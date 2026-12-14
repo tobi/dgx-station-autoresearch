@@ -522,7 +522,7 @@ fn spown_local_endpoint(
         arenas: ArenaPool::new(4 * 1024 * 1024, max_concurrency, max_concurrency * 2),
         served_models: vec![
             "current".into(),
-            "deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214".into(),
         ],
     });
     let addr: std::net::SocketAddr = "127.0.0.1:0".parse()?;

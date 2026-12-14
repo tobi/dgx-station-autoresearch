@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn everystate_conform_structured_output_trace() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let tok_path = root.join("models/deepseek-4.1-flash-1017/tokenizer.json");
+        let tok_path = root.join("models/deepseek-4.1-flash-1214/tokenizer.json");
         if !tok_path.exists() {
             return;
         }
