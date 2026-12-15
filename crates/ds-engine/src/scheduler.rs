@@ -344,6 +344,122 @@ fn flush_deferred_sends(pending: &mut Vec<DeferredTokenSend>, metrics: &EngineMe
     }
 }
 
+/// Whether a decoding sequence currently has an active/pending structured-output constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodeConstraintMode {
+    /// No structured-output constraint; eligible for `DSpark` / PLD speculative decode.
+    Unconstrained,
+    /// Structured-output FSM attached; must run exact `llguidance`-masked decode.
+    Constrained,
+}
+
+/// Greedy / prompt-lookup drafting state for a decoding sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PldDecodeState {
+    /// Non-greedy sampling (`temperature > 1e-4`); PLD ineligible.
+    NonGreedy,
+    /// Greedy sampling without a suffix-automaton match on this step.
+    GreedyNoMatch,
+    /// Greedy sampling with a live suffix-automaton match on this step.
+    GreedyMatch,
+}
+
+/// Per-sequence snapshot used to partition a decode batch into unconstrained speculative
+/// (`DSpark`/`PLD`) and plain (`llguidance`-masked or fallback) sub-batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecodeCandidate {
+    active_idx: usize,
+    seq_slot: usize,
+    constraint_mode: DecodeConstraintMode,
+    bounds_ok: bool,
+    dspark_sync: DsparkAvailability,
+    pld_state: PldDecodeState,
+}
+
+/// Speculative-decode dispatch mode chosen for the unconstrained subset of a decode step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnconstrainedSpecMode {
+    /// Single-stream DSpark-5 / PLD speculative decode (`B = 1`).
+    SingleStream,
+    /// Batched multi-stream DSpark-5 / PLD speculative decode (`B in 2..=8`).
+    Batched,
+}
+
+/// Partitioned decode-step execution plan enabling per-stream `llguidance` + DSpark/PLD coexistence.
+///
+/// When a decode step mixes constrained and unconstrained streams:
+/// - If the unconstrained subset is eligible for DSpark/PLD (`B=1` or `B=2..=8`), unconstrained
+///   peers run DSpark/PLD at full speed and constrained peer(s) run exact `llguidance`-masked
+///   batched decode in the same scheduler turn (zero starvation).
+/// - If the unconstrained subset is NOT eligible for DSpark/PLD, all streams remain in a single
+///   combined masked/unmasked batched decode pass to avoid paying two weight reads for no gain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecodeBatchPlan {
+    /// Unconstrained active indices to run through DSpark/PLD first (empty if none eligible).
+    speculative_indices: Vec<usize>,
+    /// Speculative dispatch mode when `speculative_indices` is non-empty.
+    speculative_mode: Option<UnconstrainedSpecMode>,
+    /// Active `seq_slot`s to run through plain (optionally `llguidance`-masked) batched decode.
+    /// Stored by `seq_slot` so retirements during the speculative sub-step never invalidate indices.
+    plain_slots: Vec<usize>,
+}
+
+fn plan_decode_batch(
+    candidates: &[DecodeCandidate],
+    scratch_max_batch: usize,
+    dspark_loaded: DsparkAvailability,
+) -> DecodeBatchPlan {
+    let mut unconstrained: Vec<&DecodeCandidate> = Vec::with_capacity(candidates.len());
+    let mut constrained: Vec<&DecodeCandidate> = Vec::new();
+    for c in candidates {
+        match c.constraint_mode {
+            DecodeConstraintMode::Constrained => constrained.push(c),
+            DecodeConstraintMode::Unconstrained => unconstrained.push(c),
+        }
+    }
+    let has_dspark = dspark_loaded == DsparkAvailability::Ready;
+
+    let spec_mode = match unconstrained.len() {
+        1 if scratch_max_batch >= 6 => {
+            let u = unconstrained[0];
+            let synced = has_dspark && u.dspark_sync == DsparkAvailability::Ready;
+            let has_pld = u.pld_state == PldDecodeState::GreedyMatch;
+            (u.bounds_ok && (synced || has_pld)).then_some(UnconstrainedSpecMode::SingleStream)
+        }
+        2..=8 if scratch_max_batch >= 16 => {
+            let all_bounds_ok = unconstrained.iter().all(|u| u.bounds_ok);
+            let all_dspark_synced = has_dspark
+                && unconstrained
+                    .iter()
+                    .all(|u| u.dspark_sync == DsparkAvailability::Ready);
+            let all_greedy = unconstrained
+                .iter()
+                .all(|u| u.pld_state != PldDecodeState::NonGreedy);
+            let any_pld = all_greedy
+                && unconstrained
+                    .iter()
+                    .any(|u| u.pld_state == PldDecodeState::GreedyMatch);
+            (all_bounds_ok && (all_dspark_synced || any_pld))
+                .then_some(UnconstrainedSpecMode::Batched)
+        }
+        _ => None,
+    };
+
+    if let Some(mode) = spec_mode {
+        DecodeBatchPlan {
+            speculative_indices: unconstrained.iter().map(|u| u.active_idx).collect(),
+            speculative_mode: Some(mode),
+            plain_slots: constrained.iter().map(|c| c.seq_slot).collect(),
+        }
+    } else {
+        DecodeBatchPlan {
+            speculative_indices: Vec::new(),
+            speculative_mode: None,
+            plain_slots: candidates.iter().map(|c| c.seq_slot).collect(),
+        }
+    }
+}
+
 struct ActiveSeq {
     req: GenerationRequest,
     tx: flume::Sender<StreamEvent>,
@@ -1233,119 +1349,362 @@ impl EngineHandle {
                                     .map(|(i, _)| i)
                                     .collect();
 
-                                // Exact distribution-preserving DSpark-5 fast path for single decoding stream
-                                // (greedy when temperature <= 1e-4; probabilistic drafting + exact rejection
-                                // sampling when temperature > 1e-4 per J-M-Recipes Card BR4!).
-                                // Resolve any off-thread compiled structured-output constraint before DSpark check.
+                                // Exact distribution-preserving DSpark-5 / PLD fast path with per-stream
+                                // `llguidance` coexistence: unconstrained peers keep running DSpark / PLD
+                                // at full speed while constrained streams run exact `llguidance` masks in
+                                // the same decode turn (zero starvation).
+                                // Resolve any off-thread compiled structured-output constraint first.
                                 for &d_idx in &decode_indices {
                                     active[d_idx].resolve_constraint();
                                 }
-                                let any_constrained = decode_indices
+                                let pld_by_decode_pos: Vec<Option<crate::suffix_draft::SuffixMatch>> =
+                                    decode_indices
+                                        .iter()
+                                        .map(|&idx| {
+                                            let s = &active[idx];
+                                            if s.constraint.is_none() && s.req.temperature <= 1e-4 {
+                                                s.suffix_drafter
+                                                    .as_ref()
+                                                    .and_then(|sd| sd.lookup(5))
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .collect();
+                                let decode_candidates: Vec<DecodeCandidate> = decode_indices
                                     .iter()
-                                    .any(|&i| active[i].constraint.is_some());
-                                if !any_constrained
-                                    && decode_indices.len() == 1
-                                    && r.scratch_max_batch() >= 6
+                                    .enumerate()
+                                    .map(|(di, &idx)| {
+                                        let s = &active[idx];
+                                        let max_emit =
+                                            s.req.max_output_tokens.saturating_sub(s.generated);
+                                        let constraint_mode = if s.constraint.is_some() {
+                                            DecodeConstraintMode::Constrained
+                                        } else {
+                                            DecodeConstraintMode::Unconstrained
+                                        };
+                                        let dspark_sync =
+                                            if slot_dspark_win[s.seq_slot].is_decode_ready(s.pos) {
+                                                DsparkAvailability::Ready
+                                            } else {
+                                                DsparkAvailability::Unavailable
+                                            };
+                                        let pld_state = if s.req.temperature > 1e-4 {
+                                            PldDecodeState::NonGreedy
+                                        } else if pld_by_decode_pos[di].is_some() {
+                                            PldDecodeState::GreedyMatch
+                                        } else {
+                                            PldDecodeState::GreedyNoMatch
+                                        };
+                                        DecodeCandidate {
+                                            active_idx: idx,
+                                            seq_slot: s.seq_slot,
+                                            constraint_mode,
+                                            bounds_ok: max_emit >= 2
+                                                && s.pos > 0
+                                                && s.pos + 6 < GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+                                            dspark_sync,
+                                            pld_state,
+                                        }
+                                    })
+                                    .collect();
+                                let dspark_avail = if r.has_dspark() {
+                                    DsparkAvailability::Ready
+                                } else {
+                                    DsparkAvailability::Unavailable
+                                };
+                                let decode_plan = plan_decode_batch(
+                                    &decode_candidates,
+                                    r.scratch_max_batch(),
+                                    dspark_avail,
+                                );
+
+                                if decode_plan.speculative_mode
+                                    == Some(UnconstrainedSpecMode::SingleStream)
                                 {
                                     if !deferred_sends.is_empty() {
                                         flush_deferred_sends(&mut deferred_sends, &metrics_thread);
                                     }
-                                    let d_idx = decode_indices[0];
+                                    let d_idx = decode_plan.speculative_indices[0];
+                                    let pld_match = decode_indices
+                                        .iter()
+                                        .position(|&i| i == d_idx)
+                                        .and_then(|di| pld_by_decode_pos[di]);
                                     let seq = &active[d_idx];
                                     let max_emit =
                                         seq.req.max_output_tokens.saturating_sub(seq.generated);
-                                    let pld_match = if seq.req.temperature <= 1e-4 {
-                                        seq.suffix_drafter.as_ref().and_then(|sd| sd.lookup(5))
+                                    let slot_synced = r.has_dspark()
+                                        && slot_dspark_win[seq.seq_slot].is_decode_ready(seq.pos);
+                                    let slot_u = seq.seq_slot;
+                                    let trace_t0 = if crate::trace_dump::is_trace_active() {
+                                        Some(Instant::now())
                                     } else {
                                         None
                                     };
-                                    let slot_synced = r.has_dspark()
-                                        && slot_dspark_win[seq.seq_slot].is_decode_ready(seq.pos);
-                                    if (slot_synced || pld_match.is_some())
-                                        && max_emit >= 2
-                                        && seq.pos > 0
-                                        && seq.pos + 6 < GB300_ACTUAL_MAX_CONTEXT_TOKENS
-                                    {
-                                        let slot_u = seq.seq_slot;
-                                        let trace_t0 = if crate::trace_dump::is_trace_active() {
-                                            Some(Instant::now())
-                                        } else {
-                                            None
-                                        };
-                                        let trace_pos = seq.pos;
-                                        let trace_plen = seq.req.prompt_tokens.len();
-                                        let trace_cached = seq.cached_tokens;
-                                        let trace_temp = seq.req.temperature;
-                                        let mut b1_item = DsparkBatchItem {
-                                            seq_slot: count_i32(slot_u),
-                                            pos: seq.pos,
-                                            tok_cur: seq.last_token,
-                                            init_hist: seq.engram_hist,
-                                            max_emit,
-                                            ignore_eos: seq.req.ignore_eos,
-                                            temperature: seq.req.temperature,
-                                            top_p: seq.req.top_p,
-                                            rng_state: seq.rng_state,
-                                            pld_match,
-                                        };
-                                        let slot_avail = if slot_synced {
-                                            DsparkAvailability::Ready
-                                        } else {
-                                            DsparkAvailability::Unavailable
-                                        };
-                                        let res = r.forward_real_dspark_decode_b1(
-                                            &mut b1_item,
-                                            slot_avail,
-                                        );
-                                        active[d_idx].rng_state = b1_item.rng_state;
-                                        let used_pld = r.last_step_used_pld();
-                                        match res {
-                                            Ok((emitted, new_hist, n_acc, step_us)) => {
-                                                // B=1 verify (Plain k=0, PLD, or DSpark) uses vlen
-                                                // in {1, 2, 3, 4, 6} <= 16, so Layer 39 overlaps
+                                    let trace_pos = seq.pos;
+                                    let trace_plen = seq.req.prompt_tokens.len();
+                                    let trace_cached = seq.cached_tokens;
+                                    let trace_temp = seq.req.temperature;
+                                    let mut b1_item = DsparkBatchItem {
+                                        seq_slot: count_i32(slot_u),
+                                        pos: seq.pos,
+                                        tok_cur: seq.last_token,
+                                        init_hist: seq.engram_hist,
+                                        max_emit,
+                                        ignore_eos: seq.req.ignore_eos,
+                                        temperature: seq.req.temperature,
+                                        top_p: seq.req.top_p,
+                                        rng_state: seq.rng_state,
+                                        pld_match,
+                                    };
+                                    let slot_avail = if slot_synced {
+                                        DsparkAvailability::Ready
+                                    } else {
+                                        DsparkAvailability::Unavailable
+                                    };
+                                    let res = r.forward_real_dspark_decode_b1(
+                                        &mut b1_item,
+                                        slot_avail,
+                                    );
+                                    active[d_idx].rng_state = b1_item.rng_state;
+                                    let used_pld = r.last_step_used_pld();
+                                    match res {
+                                        Ok((emitted, new_hist, n_acc, step_us)) => {
+                                            // B=1 verify (Plain k=0, PLD, or DSpark) uses vlen
+                                            // in {1, 2, 3, 4, 6} <= 16, so Layer 39 overlaps
+                                            // dspark_seed_kv on aux_stream and keeps sync!
+                                            let new_pos = trace_pos + emitted.len();
+                                            let dspark_loaded = if r.has_dspark() {
+                                                DsparkAvailability::Ready
+                                            } else {
+                                                DsparkAvailability::Unavailable
+                                            };
+                                            slot_dspark_win[slot_u].on_decode_step(
+                                                6,
+                                                emitted.len(),
+                                                dspark_loaded,
+                                            );
+                                            let post_synced = slot_dspark_win[slot_u]
+                                                .is_decode_ready(new_pos);
+                                            if let Some(t0) = trace_t0 {
+                                                crate::trace_dump::record_engine_step(&
+                                                    crate::trace_dump::StepTraceEvent {
+                                                        dur_us: total_u64(t0.elapsed().as_micros()),
+                                                        kind: if used_pld {
+                                                            "decode_pld_b1"
+                                                        } else {
+                                                            "decode_dspark_b1"
+                                                        },
+                                                        active: active.len(),
+                                                        waiting: waiting.len(),
+                                                        decode_ready: 1,
+                                                        prefill_ready: active.len().saturating_sub(1),
+                                                        batch: 1,
+                                                        pos_max: trace_pos,
+                                                        prompt_tokens: trace_plen,
+                                                        cached_tokens: trace_cached,
+                                                        temps: vec![trace_temp],
+                                                        dspark_synced: usize::from(post_synced),
+                                                        dspark_emitted: emitted.len(),
+                                                        dspark_accepted: n_acc,
+                                                        dspark_skip_reason: None,
+                                                        draft_us: step_us[0],
+                                                        verify_us: step_us[1],
+                                                        node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
+                                                            .map(|b| wide_f64(b) / (1024.0 * 1024.0)),
+                                                    },
+                                                );
+                                            }
+                                            active[d_idx].pos += emitted.len();
+                                            active[d_idx].engram_hist = new_hist;
+                                            slot_dspark_steps[slot_u] += 1;
+                                            slot_dspark_accepted[slot_u] += n_acc;
+                                            slot_dspark_us[slot_u][0] += step_us[0];
+                                            slot_dspark_us[slot_u][1] += step_us[1];
+                                            slot_dspark_us[slot_u][2] += step_us[2];
+                                            emit_gb300_tokens_and_retire(
+                                                &mut active,
+                                                d_idx,
+                                                &emitted,
+                                                &mut kv,
+                                                &mut free_slots,
+                                                &mut reserved_decode_blocks,
+                                                &slot_dspark_steps,
+                                                &slot_dspark_accepted,
+                                                &slot_dspark_us,
+                                                &stats_tx_thread,
+                                                &metrics_thread,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            let msg = format!("{e:#}");
+                                            error!(error = %msg, "GPU DSpark-5 decode step failed");
+                                            for seq in active.drain(..) {
+                                                kv.release_blocks(&seq.kv_blocks);
+                                                reserved_decode_blocks = reserved_decode_blocks
+                                                    .saturating_sub(seq.reserved_decode_blocks);
+                                                free_slots.push_back(seq.seq_slot);
+                                                let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                            }
+                                        }
+                                    }
+                                } else if decode_plan.speculative_mode
+                                    == Some(UnconstrainedSpecMode::Batched)
+                                {
+                                    // Batched multi-stream speculative decode for `B in 2..=8` competing
+                                    // zero-GPU-cost CPU PLD (greedy batches) against confidence-scheduled
+                                    // dynamic varlen DSpark-5 (budget: B=2 -> 12, B=3 -> 15, B=4..=8 -> 16).
+                                    if !deferred_sends.is_empty() {
+                                        flush_deferred_sends(&mut deferred_sends, &metrics_thread);
+                                    }
+                                    let spec_indices = &decode_plan.speculative_indices;
+                                    let nb = spec_indices.len();
+                                    let all_dspark_synced = r.has_dspark()
+                                        && spec_indices.iter().all(|&idx| {
+                                            let s = &active[idx];
+                                            slot_dspark_win[s.seq_slot].is_decode_ready(s.pos)
+                                        });
+                                    let all_greedy = spec_indices
+                                        .iter()
+                                        .all(|&idx| active[idx].req.temperature <= 1e-4);
+                                    let mut batch_items: Vec<DsparkBatchItem> = spec_indices
+                                        .iter()
+                                        .map(|&idx| {
+                                            let s = &active[idx];
+                                            let pld_match = if all_greedy {
+                                                decode_indices
+                                                    .iter()
+                                                    .position(|&di| di == idx)
+                                                    .and_then(|di| pld_by_decode_pos[di])
+                                            } else {
+                                                None
+                                            };
+                                            DsparkBatchItem {
+                                                seq_slot: count_i32(s.seq_slot),
+                                                pos: s.pos,
+                                                tok_cur: s.last_token,
+                                                init_hist: s.engram_hist,
+                                                max_emit: s
+                                                    .req
+                                                    .max_output_tokens
+                                                    .saturating_sub(s.generated),
+                                                ignore_eos: s.req.ignore_eos,
+                                                temperature: s.req.temperature,
+                                                top_p: s.req.top_p,
+                                                rng_state: s.rng_state,
+                                                pld_match,
+                                            }
+                                        })
+                                        .collect();
+                                    let trace_t0 = if crate::trace_dump::is_trace_active() {
+                                        Some(Instant::now())
+                                    } else {
+                                        None
+                                    };
+                                    let trace_temps: Vec<f32> = if trace_t0.is_some() {
+                                        batch_items.iter().map(|b| b.temperature).collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let trace_pos_max =
+                                        batch_items.iter().map(|b| b.pos).max().unwrap_or(0);
+                                    let batch_avail = if all_dspark_synced {
+                                        DsparkAvailability::Ready
+                                    } else {
+                                        DsparkAvailability::Unavailable
+                                    };
+                                    match r.forward_real_dspark_decode_batch(
+                                        &mut batch_items,
+                                        batch_avail,
+                                    ) {
+                                        Ok(batch_out) => {
+                                            let used_pld = r.last_step_used_pld();
+                                            let dspark_loaded = if r.has_dspark() {
+                                                DsparkAvailability::Ready
+                                            } else {
+                                                DsparkAvailability::Unavailable
+                                            };
+                                            for (bi, &d_idx) in spec_indices.iter().enumerate() {
+                                                active[d_idx].rng_state = batch_items[bi].rng_state;
+                                                let su = active[d_idx].seq_slot;
+                                                // Batch verify total tokens <= 16 (Plain k=0,
+                                                // PLD, or DSpark), so Layer 39 overlaps
                                                 // dspark_seed_kv on aux_stream and keeps sync!
-                                                let new_pos = trace_pos + emitted.len();
-                                                let dspark_loaded = if r.has_dspark() {
-                                                    DsparkAvailability::Ready
-                                                } else {
-                                                    DsparkAvailability::Unavailable
-                                                };
-                                                slot_dspark_win[slot_u].on_decode_step(
-                                                    6,
-                                                    emitted.len(),
+                                                slot_dspark_win[su].on_decode_step(
+                                                    16,
+                                                    batch_out[bi].0.len(),
                                                     dspark_loaded,
                                                 );
-                                                let post_synced = slot_dspark_win[slot_u]
-                                                    .is_decode_ready(new_pos);
-                                                if let Some(t0) = trace_t0 {
-                                                    crate::trace_dump::record_engine_step(&
-                                                        crate::trace_dump::StepTraceEvent {
-                                                            dur_us: total_u64(t0.elapsed().as_micros()),
-                                                            kind: if used_pld {
-                                                                "decode_pld_b1"
-                                                            } else {
-                                                                "decode_dspark_b1"
-                                                            },
-                                                            active: active.len(),
-                                                            waiting: waiting.len(),
-                                                            decode_ready: 1,
-                                                            prefill_ready: active.len().saturating_sub(1),
-                                                            batch: 1,
-                                                            pos_max: trace_pos,
-                                                            prompt_tokens: trace_plen,
-                                                            cached_tokens: trace_cached,
-                                                            temps: vec![trace_temp],
-                                                            dspark_synced: usize::from(post_synced),
-                                                            dspark_emitted: emitted.len(),
-                                                            dspark_accepted: n_acc,
-                                                            dspark_skip_reason: None,
-                                                            draft_us: step_us[0],
-                                                            verify_us: step_us[1],
-                                                            node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
-                                                                .map(|b| wide_f64(b) / (1024.0 * 1024.0)),
+                                            }
+                                            if let Some(t0) = trace_t0 {
+                                                let tot_emit: usize =
+                                                    batch_out.iter().map(|r| r.0.len()).sum();
+                                                let tot_acc: usize =
+                                                    batch_out.iter().map(|r| r.2).sum();
+                                                let (d_us, v_us) = batch_out
+                                                    .first()
+                                                    .map_or((0, 0), |r| (r.3[0], r.3[1]));
+                                                let synced_cnt = spec_indices
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter(|&(bi, &i)| {
+                                                        let s = &active[i];
+                                                        slot_dspark_win[s.seq_slot]
+                                                            .is_decode_ready(
+                                                                s.pos + batch_out[bi].0.len(),
+                                                            )
+                                                    })
+                                                    .count();
+                                                crate::trace_dump::record_engine_step(&
+                                                    crate::trace_dump::StepTraceEvent {
+                                                        dur_us: total_u64(t0.elapsed().as_micros()),
+                                                        kind: if used_pld {
+                                                            match nb {
+                                                                2 => "decode_pld_b2",
+                                                                3 => "decode_pld_b3",
+                                                                4 => "decode_pld_b4",
+                                                                5 => "decode_pld_b5",
+                                                                6 => "decode_pld_b6",
+                                                                7 => "decode_pld_b7",
+                                                                _ => "decode_pld_b8",
+                                                            }
+                                                        } else {
+                                                            match nb {
+                                                                2 => "decode_dspark_b2",
+                                                                3 => "decode_dspark_b3",
+                                                                4 => "decode_dspark_b4",
+                                                                5 => "decode_dspark_b5",
+                                                                6 => "decode_dspark_b6",
+                                                                7 => "decode_dspark_b7",
+                                                                _ => "decode_dspark_b8",
+                                                            }
                                                         },
-                                                    );
-                                                }
+                                                        active: active.len(),
+                                                        waiting: waiting.len(),
+                                                        decode_ready: nb,
+                                                        prefill_ready: active.len().saturating_sub(nb),
+                                                        batch: nb,
+                                                        pos_max: trace_pos_max,
+                                                        prompt_tokens: 0,
+                                                        cached_tokens: 0,
+                                                        temps: trace_temps,
+                                                        dspark_synced: synced_cnt,
+                                                        dspark_emitted: tot_emit,
+                                                        dspark_accepted: tot_acc,
+                                                        dspark_skip_reason: None,
+                                                        draft_us: d_us,
+                                                        verify_us: v_us,
+                                                        node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
+                                                            .map(|b| wide_f64(b) / (1024.0 * 1024.0)),
+                                                    },
+                                                );
+                                            }
+                                            // Retire in descending index order so removals never shift lower indices!
+                                            for bi in (0..nb).rev() {
+                                                let d_idx = spec_indices[bi];
+                                                let slot_u = active[d_idx].seq_slot;
+                                                let (ref emitted, new_hist, n_acc, step_us) =
+                                                    batch_out[bi];
                                                 active[d_idx].pos += emitted.len();
                                                 active[d_idx].engram_hist = new_hist;
                                                 slot_dspark_steps[slot_u] += 1;
@@ -1356,7 +1715,7 @@ impl EngineHandle {
                                                 emit_gb300_tokens_and_retire(
                                                     &mut active,
                                                     d_idx,
-                                                    &emitted,
+                                                    emitted,
                                                     &mut kv,
                                                     &mut free_slots,
                                                     &mut reserved_decode_blocks,
@@ -1367,250 +1726,56 @@ impl EngineHandle {
                                                     &metrics_thread,
                                                 );
                                             }
-                                            Err(e) => {
-                                                let msg = format!("{e:#}");
-                                                error!(error = %msg, "GPU DSpark-5 decode step failed");
-                                                for seq in active.drain(..) {
-                                                    kv.release_blocks(&seq.kv_blocks);
-                                                    reserved_decode_blocks = reserved_decode_blocks
-                                                        .saturating_sub(seq.reserved_decode_blocks);
-                                                    free_slots.push_back(seq.seq_slot);
-                                                    let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
-                                                }
+                                        }
+                                        Err(e) => {
+                                            let msg = format!("{e:#}");
+                                            error!(
+                                                error = %msg,
+                                                "GPU batched DSpark decode step failed"
+                                            );
+                                            for seq in active.drain(..) {
+                                                kv.release_blocks(&seq.kv_blocks);
+                                                reserved_decode_blocks = reserved_decode_blocks
+                                                    .saturating_sub(seq.reserved_decode_blocks);
+                                                free_slots.push_back(seq.seq_slot);
+                                                let _ =
+                                                    seq.tx.send(StreamEvent::Error(msg.clone()));
                                             }
                                         }
-                                        lane_state = lane::record_elapsed(
-                                            lane_state,
-                                            total_u64(lane_t0.elapsed().as_micros()),
-                                        );
-                                        continue;
                                     }
                                 }
 
-                                // Batched multi-stream speculative decode for `B in 2..=8` competing
-                                // zero-GPU-cost CPU PLD (greedy batches) against confidence-scheduled
-                                // dynamic varlen DSpark-5 (budget: B=2 -> 12, B=3 -> 15, B=4..=8 -> 16).
-                                if !any_constrained
-                                    && (2..=8).contains(&decode_indices.len())
-                                    && r.scratch_max_batch() >= 16
+                                // Re-resolve remaining plain/constrained sequences by stable `seq_slot`
+                                // in strictly ascending `active` index order (safe for reverse `swap_remove`).
+                                let plain_indices: Vec<usize> = if decode_plan.plain_slots.is_empty()
                                 {
-                                    if !deferred_sends.is_empty() {
-                                        flush_deferred_sends(&mut deferred_sends, &metrics_thread);
-                                    }
-                                    let nb = decode_indices.len();
-                                    let all_bounds_ok = decode_indices.iter().all(|&idx| {
-                                        let s = &active[idx];
-                                        let me = s.req.max_output_tokens.saturating_sub(s.generated);
-                                        me >= 2
-                                            && s.pos > 0
-                                            && s.pos + 6 < GB300_ACTUAL_MAX_CONTEXT_TOKENS
-                                    });
-                                    let all_dspark_synced = r.has_dspark()
-                                        && decode_indices.iter().all(|&idx| {
-                                            let s = &active[idx];
-                                            slot_dspark_win[s.seq_slot].is_decode_ready(s.pos)
-                                        });
-                                    let all_greedy = decode_indices
+                                    Vec::new()
+                                } else {
+                                    active
                                         .iter()
-                                        .all(|&idx| active[idx].req.temperature <= 1e-4);
-                                    let pld_matches: Vec<Option<crate::suffix_draft::SuffixMatch>> =
-                                        if all_bounds_ok && all_greedy {
-                                            decode_indices
-                                                .iter()
-                                                .map(|&idx| {
-                                                    active[idx]
-                                                        .suffix_drafter
-                                                        .as_ref()
-                                                        .and_then(|sd| sd.lookup(5))
-                                                })
-                                                .collect()
-                                        } else {
-                                            vec![None; nb]
-                                        };
-                                    let any_pld = pld_matches.iter().any(Option::is_some);
-                                    if all_bounds_ok && (all_dspark_synced || any_pld) {
-                                        let mut batch_items: Vec<DsparkBatchItem> = decode_indices
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(bi, &idx)| {
-                                                let s = &active[idx];
-                                                DsparkBatchItem {
-                                                    seq_slot: count_i32(s.seq_slot),
-                                                    pos: s.pos,
-                                                    tok_cur: s.last_token,
-                                                    init_hist: s.engram_hist,
-                                                    max_emit: s
-                                                        .req
-                                                        .max_output_tokens
-                                                        .saturating_sub(s.generated),
-                                                    ignore_eos: s.req.ignore_eos,
-                                                    temperature: s.req.temperature,
-                                                    top_p: s.req.top_p,
-                                                    rng_state: s.rng_state,
-                                                    pld_match: pld_matches[bi],
-                                                }
-                                            })
-                                            .collect();
-                                        let trace_t0 = if crate::trace_dump::is_trace_active() {
-                                            Some(Instant::now())
-                                        } else {
-                                            None
-                                        };
-                                        let trace_temps: Vec<f32> = if trace_t0.is_some() {
-                                            batch_items.iter().map(|b| b.temperature).collect()
-                                        } else {
-                                            Vec::new()
-                                        };
-                                        let trace_pos_max =
-                                            batch_items.iter().map(|b| b.pos).max().unwrap_or(0);
-                                        let batch_avail = if all_dspark_synced {
-                                            DsparkAvailability::Ready
-                                        } else {
-                                            DsparkAvailability::Unavailable
-                                        };
-                                        match r.forward_real_dspark_decode_batch(
-                                            &mut batch_items,
-                                            batch_avail,
-                                        ) {
-                                            Ok(batch_out) => {
-                                                let used_pld = r.last_step_used_pld();
-                                                let dspark_loaded = if r.has_dspark() {
-                                                    DsparkAvailability::Ready
-                                                } else {
-                                                    DsparkAvailability::Unavailable
-                                                };
-                                                for (bi, &d_idx) in decode_indices.iter().enumerate() {
-                                                    active[d_idx].rng_state = batch_items[bi].rng_state;
-                                                    let su = active[d_idx].seq_slot;
-                                                    // Batch verify total tokens <= 16 (Plain k=0,
-                                                    // PLD, or DSpark), so Layer 39 overlaps
-                                                    // dspark_seed_kv on aux_stream and keeps sync!
-                                                    slot_dspark_win[su].on_decode_step(
-                                                        16,
-                                                        batch_out[bi].0.len(),
-                                                        dspark_loaded,
-                                                    );
-                                                }
-                                                if let Some(t0) = trace_t0 {
-                                                    let tot_emit: usize =
-                                                        batch_out.iter().map(|r| r.0.len()).sum();
-                                                    let tot_acc: usize =
-                                                        batch_out.iter().map(|r| r.2).sum();
-                                                    let (d_us, v_us) = batch_out
-                                                        .first()
-                                                        .map_or((0, 0), |r| (r.3[0], r.3[1]));
-                                                    let synced_cnt = decode_indices
-                                                        .iter()
-                                                        .enumerate()
-                                                        .filter(|&(bi, &i)| {
-                                                            let s = &active[i];
-                                                            slot_dspark_win[s.seq_slot]
-                                                                .is_decode_ready(
-                                                                    s.pos + batch_out[bi].0.len(),
-                                                                )
-                                                        })
-                                                        .count();
-                                                    crate::trace_dump::record_engine_step(&
-                                                        crate::trace_dump::StepTraceEvent {
-                                                            dur_us: total_u64(t0.elapsed().as_micros()),
-                                                            kind: if used_pld {
-                                                                match nb {
-                                                                    2 => "decode_pld_b2",
-                                                                    3 => "decode_pld_b3",
-                                                                    4 => "decode_pld_b4",
-                                                                    5 => "decode_pld_b5",
-                                                                    6 => "decode_pld_b6",
-                                                                    7 => "decode_pld_b7",
-                                                                    _ => "decode_pld_b8",
-                                                                }
-                                                            } else {
-                                                                match nb {
-                                                                    2 => "decode_dspark_b2",
-                                                                    3 => "decode_dspark_b3",
-                                                                    4 => "decode_dspark_b4",
-                                                                    5 => "decode_dspark_b5",
-                                                                    6 => "decode_dspark_b6",
-                                                                    7 => "decode_dspark_b7",
-                                                                    _ => "decode_dspark_b8",
-                                                                }
-                                                            },
-                                                            active: active.len(),
-                                                            waiting: waiting.len(),
-                                                            decode_ready: nb,
-                                                            prefill_ready: active.len().saturating_sub(nb),
-                                                            batch: nb,
-                                                            pos_max: trace_pos_max,
-                                                            prompt_tokens: 0,
-                                                            cached_tokens: 0,
-                                                            temps: trace_temps,
-                                                            dspark_synced: synced_cnt,
-                                                            dspark_emitted: tot_emit,
-                                                            dspark_accepted: tot_acc,
-                                                            dspark_skip_reason: None,
-                                                            draft_us: d_us,
-                                                            verify_us: v_us,
-                                                            node1_hbm_free_mib: crate::metrics::read_numa_node_memfree_bytes(1)
-                                                                .map(|b| wide_f64(b) / (1024.0 * 1024.0)),
-                                                        },
-                                                    );
-                                                }
-                                                // Retire in descending index order so removals never shift lower indices!
-                                                for bi in (0..nb).rev() {
-                                                    let d_idx = decode_indices[bi];
-                                                    let slot_u = active[d_idx].seq_slot;
-                                                    let (ref emitted, new_hist, n_acc, step_us) =
-                                                        batch_out[bi];
-                                                    active[d_idx].pos += emitted.len();
-                                                    active[d_idx].engram_hist = new_hist;
-                                                    slot_dspark_steps[slot_u] += 1;
-                                                    slot_dspark_accepted[slot_u] += n_acc;
-                                                    slot_dspark_us[slot_u][0] += step_us[0];
-                                                    slot_dspark_us[slot_u][1] += step_us[1];
-                                                    slot_dspark_us[slot_u][2] += step_us[2];
-                                                    emit_gb300_tokens_and_retire(
-                                                        &mut active,
-                                                        d_idx,
-                                                        emitted,
-                                                        &mut kv,
-                                                        &mut free_slots,
-                                                        &mut reserved_decode_blocks,
-                                                        &slot_dspark_steps,
-                                                        &slot_dspark_accepted,
-                                                        &slot_dspark_us,
-                                                        &stats_tx_thread,
-                                                        &metrics_thread,
-                                                    );
-                                                }
-                                            }
-                                            Err(e) => {
-                                                let msg = format!("{e:#}");
-                                                error!(
-                                                    error = %msg,
-                                                    "GPU batched DSpark decode step failed"
-                                                );
-                                                for seq in active.drain(..) {
-                                                    kv.release_blocks(&seq.kv_blocks);
-                                                    reserved_decode_blocks = reserved_decode_blocks
-                                                        .saturating_sub(seq.reserved_decode_blocks);
-                                                    free_slots.push_back(seq.seq_slot);
-                                                    let _ =
-                                                        seq.tx.send(StreamEvent::Error(msg.clone()));
-                                                }
-                                            }
-                                        }
-                                        lane_state = lane::record_elapsed(
-                                            lane_state,
-                                            total_u64(lane_t0.elapsed().as_micros()),
-                                        );
-                                        continue;
-                                    }
+                                        .enumerate()
+                                        .filter(|(_, s)| {
+                                            decode_plan.plain_slots.contains(&s.seq_slot)
+                                        })
+                                        .map(|(i, _)| i)
+                                        .collect()
+                                };
+                                if plain_indices.is_empty() {
+                                    lane_state = lane::record_elapsed(
+                                        lane_state,
+                                        total_u64(lane_t0.elapsed().as_micros()),
+                                    );
+                                    continue;
                                 }
 
-                                // Batched decode step for all ready decoding sequences
-                                let nb = decode_indices.len();
+                                // Batched decode step for plain / llguidance-constrained sequences
+                                let nb = plain_indices.len();
+                                let plain_has_constrained = plain_indices
+                                    .iter()
+                                    .any(|&i| active[i].constraint.is_some());
                                 let trace_on = crate::trace_dump::is_trace_active();
                                 let trace_t0 = if trace_on { Some(Instant::now()) } else { None };
-                                let trace_dspark_synced = decode_indices
+                                let trace_dspark_synced = plain_indices
                                     .iter()
                                     .filter(|&&idx| {
                                         let s = &active[idx];
@@ -1619,6 +1784,8 @@ impl EngineHandle {
                                     .count();
                                 let trace_skip_reason: Option<&'static str> = if !trace_on {
                                     None
+                                } else if plain_has_constrained {
+                                    Some("constrained")
                                 } else if !r.has_dspark() {
                                     Some("no_dspark")
                                 } else if nb > 8 {
@@ -1636,7 +1803,7 @@ impl EngineHandle {
                                 let mut batch_temps = step_arena.new_vec_with_capacity::<f32>(nb);
                                 let mut batch_top_ps = step_arena.new_vec_with_capacity::<f32>(nb);
                                 let mut batch_rngs = step_arena.new_vec_with_capacity::<u64>(nb);
-                                for &idx in &decode_indices {
+                                for &idx in &plain_indices {
                                     let seq = &active[idx];
                                     batch_tids.push(seq.last_token);
                                     batch_pos.push(count_i32(seq.pos));
@@ -1659,8 +1826,8 @@ impl EngineHandle {
                                 }
                                 // Stage per-row llguidance allowed-token bitmasks when any sequence is constrained.
                                 let mut owned_masks: Vec<Option<Vec<u32>>> =
-                                    Vec::with_capacity(decode_indices.len());
-                                for &d_idx in &decode_indices {
+                                    Vec::with_capacity(plain_indices.len());
+                                for &d_idx in &plain_indices {
                                     let m = if let Some(ref mut c) = active[d_idx].constraint {
                                         c.compute_mask()
                                             .ok()
@@ -1719,7 +1886,7 @@ impl EngineHandle {
                                 }
                                 match res {
                                     Ok(toks) => {
-                                        for (bi, &idx) in decode_indices.iter().enumerate() {
+                                        for (bi, &idx) in plain_indices.iter().enumerate() {
                                             let consumed_tok = batch_tids[bi];
                                             let cid = engram_hasher_for_thread
                                                 .as_deref()
@@ -1742,10 +1909,10 @@ impl EngineHandle {
                                         // Zero-overhead async decode overlap: when all sequences continue
                                         // without retiring/constrained-EOS and no prefill is waiting, defer
                                         // channel sends + metrics into next step's GPU execution window!
-                                        let can_defer_all = !any_constrained
-                                            && active.len() == decode_indices.len()
+                                        let can_defer_all = !plain_has_constrained
+                                            && active.len() == plain_indices.len()
                                             && waiting.is_empty()
-                                            && decode_indices.iter().enumerate().all(|(bi, &idx)| {
+                                            && plain_indices.iter().enumerate().all(|(bi, &idx)| {
                                                 let seq = &active[idx];
                                                 let tok = toks[bi];
                                                 let is_eos = !seq.req.ignore_eos && tok == ds41::EOS_TOKEN_ID;
@@ -1759,7 +1926,7 @@ impl EngineHandle {
                                             });
                                         if can_defer_all {
                                             let now = Instant::now();
-                                            for (bi, &idx) in decode_indices.iter().enumerate() {
+                                            for (bi, &idx) in plain_indices.iter().enumerate() {
                                                 let tok = toks[bi];
                                                 let seq = &mut active[idx];
                                                 if seq.first_token_at.is_none() {
@@ -1782,7 +1949,7 @@ impl EngineHandle {
                                             }
                                         } else {
                                             // Emit & retire in reverse active index order so swap_remove is safe!
-                                            for (bi, &idx) in decode_indices.iter().enumerate().rev() {
+                                            for (bi, &idx) in plain_indices.iter().enumerate().rev() {
                                                 let tok = toks[bi];
                                                 let mut forced_eos = false;
                                                 if let Some(ref mut c) = active[idx].constraint {
@@ -3975,5 +4142,160 @@ mod tests {
         assert!(win.is_decode_ready(1665));
         win.on_decode_step(17, 1, DsparkAvailability::Ready);
         assert!(!win.is_decode_ready(1666));
+    }
+
+    #[test]
+    fn mixed_constrained_and_unconstrained_decode_plan_partitioning() {
+        use DecodeConstraintMode::{Constrained, Unconstrained};
+        use DsparkAvailability::{Ready, Unavailable};
+        use PldDecodeState::{GreedyMatch, GreedyNoMatch, NonGreedy};
+        let mk = |active_idx, seq_slot, constraint_mode, dspark_sync, pld_state| DecodeCandidate {
+            active_idx,
+            seq_slot,
+            constraint_mode,
+            bounds_ok: true,
+            dspark_sync,
+            pld_state,
+        };
+
+        // 1. Mixed 1 unconstrained + 1 constrained with synced DSpark -> B=1 DSpark + same-turn mask.
+        let plan = plan_decode_batch(
+            &[
+                mk(0, 10, Constrained, Ready, GreedyNoMatch),
+                mk(1, 20, Unconstrained, Ready, NonGreedy),
+            ],
+            16,
+            Ready,
+        );
+        assert_eq!(
+            plan.speculative_mode,
+            Some(UnconstrainedSpecMode::SingleStream),
+            "unconstrained peer must dispatch to B=1 DSpark even with a constrained peer"
+        );
+        assert_eq!(plan.speculative_indices, vec![1], "only unconstrained idx runs DSpark");
+        assert_eq!(plan.plain_slots, vec![10], "constrained slot runs in the same turn");
+
+        // 2. Mixed 3 unconstrained + 2 constrained with PLD-only -> Batched PLD + masked decode.
+        let plan_pld = plan_decode_batch(
+            &[
+                mk(0, 1, Unconstrained, Unavailable, GreedyMatch),
+                mk(1, 2, Constrained, Unavailable, GreedyNoMatch),
+                mk(2, 3, Unconstrained, Unavailable, GreedyNoMatch),
+                mk(3, 4, Constrained, Unavailable, NonGreedy),
+                mk(4, 5, Unconstrained, Unavailable, GreedyNoMatch),
+            ],
+            16,
+            Unavailable,
+        );
+        assert_eq!(
+            plan_pld.speculative_mode,
+            Some(UnconstrainedSpecMode::Batched),
+            "3 greedy unconstrained peers with a PLD hit must dispatch to Batched PLD"
+        );
+        assert_eq!(plan_pld.speculative_indices, vec![0, 2, 4]);
+        assert_eq!(plan_pld.plain_slots, vec![2, 4]);
+
+        // 3. Mixed batch where unconstrained peers are ineligible -> single coalesced plain pass.
+        let plan_coal = plan_decode_batch(
+            &[
+                mk(0, 1, Constrained, Unavailable, GreedyNoMatch),
+                mk(1, 2, Unconstrained, Unavailable, NonGreedy),
+            ],
+            16,
+            Ready,
+        );
+        assert_eq!(plan_coal.speculative_mode, None, "ineligible peer must coalesce");
+        assert!(plan_coal.speculative_indices.is_empty());
+        assert_eq!(plan_coal.plain_slots, vec![1, 2]);
+    }
+
+    #[test]
+    fn mixed_decode_coexistence_retire_and_zero_starvation() {
+        struct SimStream {
+            seq_slot: usize,
+            constraint: Option<crate::structured::StructuredConstraint>,
+            steps: usize,
+            retire_after: usize,
+        }
+        let mut words: Vec<Vec<u8>> = (0u8..=255u8).map(|b| vec![b]).collect();
+        let eos_id = u32::try_from(words.len()).expect("synthetic vocab fits in u32");
+        words.push(b"<|eos|>".to_vec());
+        let vocab_size = u32::try_from(words.len()).expect("synthetic vocab fits in u32");
+        let env: toktrie::TokEnv = Arc::new(toktrie::ApproximateTokEnv::new(toktrie::TokTrie::from(
+            &toktrie::TokRxInfo::new(vocab_size, eos_id),
+            &words,
+        )));
+        let factory = crate::structured::StructuredFactory::from_tok_env(&env, None)
+            .expect("synthetic StructuredFactory");
+        let schema = ds_frontend::StructuredOutputSpec::JsonSchema(serde_json::json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+            "additionalProperties": false
+        }));
+        let constrained_fsm = factory
+            .build_constraint(&schema, crate::structured::ThinkingMode::Disabled)
+            .expect("compile constraint");
+
+        let mut sim_active = vec![
+            SimStream { seq_slot: 100, constraint: None, steps: 0, retire_after: 1 },
+            SimStream { seq_slot: 200, constraint: Some(constrained_fsm), steps: 0, retire_after: 4 },
+            SimStream { seq_slot: 300, constraint: None, steps: 0, retire_after: 3 },
+        ];
+        let (mut constrained_masked_total, mut unconstrained_dspark_total) = (0usize, 0usize);
+
+        for _turn in 0..3 {
+            let cands: Vec<DecodeCandidate> = sim_active
+                .iter()
+                .enumerate()
+                .map(|(i, s)| DecodeCandidate {
+                    active_idx: i,
+                    seq_slot: s.seq_slot,
+                    constraint_mode: if s.constraint.is_some() {
+                        DecodeConstraintMode::Constrained
+                    } else {
+                        DecodeConstraintMode::Unconstrained
+                    },
+                    bounds_ok: true,
+                    dspark_sync: DsparkAvailability::Ready,
+                    pld_state: PldDecodeState::GreedyNoMatch,
+                })
+                .collect();
+            let p = plan_decode_batch(&cands, 16, DsparkAvailability::Ready);
+            assert!(p.speculative_mode.is_some(), "unconstrained peers run DSpark");
+            for &idx in p.speculative_indices.iter().rev() {
+                sim_active[idx].steps += 1;
+                unconstrained_dspark_total += 1;
+                if sim_active[idx].steps >= sim_active[idx].retire_after {
+                    sim_active.swap_remove(idx);
+                }
+            }
+            let plain_idxs: Vec<usize> = sim_active
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| p.plain_slots.contains(&s.seq_slot))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(plain_idxs.len(), 1, "constrained stream survives swap_remove");
+            for idx in plain_idxs.into_iter().rev() {
+                let c = sim_active[idx].constraint.as_mut().expect("constrained FSM");
+                let mask = c.compute_mask().expect("mask").expect("active bitmask");
+                let tok = mask
+                    .iter()
+                    .enumerate()
+                    .find_map(|(wi, &w)| {
+                        (w != 0).then(|| {
+                            u32::try_from(wi * 32 + usize::try_from(w.trailing_zeros()).expect("tz"))
+                                .expect("tok fits u32")
+                        })
+                    })
+                    .expect("at least one allowed token");
+                c.on_token(tok).expect("advance FSM");
+                sim_active[idx].steps += 1;
+                constrained_masked_total += 1;
+            }
+        }
+        assert_eq!(constrained_masked_total, 3, "zero starvation on constrained stream");
+        assert_eq!(unconstrained_dspark_total, 4, "unconstrained peers ran DSpark every turn");
     }
 }
