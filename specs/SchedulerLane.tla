@@ -158,27 +158,34 @@ DecodeDsparkB2(s1, s2) ==
   /\ DecodeSlots = {s1, s2}
   /\ dsparkSynced[s1] /\ dsparkSynced[s2]
   /\ (PrefillSlots = {} \/ laneTurn = "decode" \/ decodeDebt > 0)
-  /\ LET nextDebt == IF PrefillSlots /= {} /\ decodeDebt > 0 THEN decodeDebt - 1 ELSE 0
-     IN /\ decodeDebt' = nextDebt
-        /\ laneTurn' = IF PrefillSlots /= {} /\ nextDebt > 0 /\ EnforceDecodeDebt
-                       THEN "decode"
-                       ELSE "prefill"
+  /\ \E cap \in {MaxDebt, 2} :
+       LET effDebt == Min(decodeDebt, cap)
+           nextDebt == IF PrefillSlots /= {} /\ effDebt > 0 THEN effDebt - 1 ELSE 0
+       IN /\ decodeDebt' = nextDebt
+          /\ laneTurn' = IF PrefillSlots /= {} /\ nextDebt > 0 /\ EnforceDecodeDebt
+                         THEN "decode"
+                         ELSE "prefill"
   /\ lastLane' = "decode"
   /\ prefillStreak' = 0
   /\ dsparkViolation' = (dsparkViolation \/ ~dsparkSynced[s1] \/ ~dsparkSynced[s2])
   /\ UNCHANGED <<slotPhase, kvAlloc, kvReserved, kvFree, totalReserved, dsparkSynced, debtViolation>>
 
 \* Batched decode step across all decoding slots (`scheduler.rs:748`).
-\* Repays 1 unit of decode debt under contention; yields back to prefill only once debt reaches 0.
+\* Repays 1 unit of decode debt under contention; when a short prefill tail (`< 1024` tokens)
+\* is waiting, remaining debt is bounded to `cap = 2` units (`SHORT_PREFILL_DEBT_CAP_US`) before
+\* decrementing so warm-cache follow-ups never stall 200+ ms behind an earlier heavy chunk's debt.
+\* Yields back to prefill only once debt reaches 0 (`NoPrefillWhileDecodeOwed`).
 DecodeBatched ==
   /\ DecodeSlots /= {}
   /\ (PrefillSlots = {} \/ laneTurn = "decode" \/ decodeDebt > 0)
   /\ dsparkSynced' = [s \in Slots |-> IF s \in DecodeSlots THEN FALSE ELSE dsparkSynced[s]]
-  /\ LET nextDebt == IF PrefillSlots /= {} /\ decodeDebt > 0 THEN decodeDebt - 1 ELSE 0
-     IN /\ decodeDebt' = nextDebt
-        /\ laneTurn' = IF PrefillSlots /= {} /\ nextDebt > 0 /\ EnforceDecodeDebt
-                       THEN "decode"
-                       ELSE "prefill"
+  /\ \E cap \in {MaxDebt, 2} :
+       LET effDebt == Min(decodeDebt, cap)
+           nextDebt == IF PrefillSlots /= {} /\ effDebt > 0 THEN effDebt - 1 ELSE 0
+       IN /\ decodeDebt' = nextDebt
+          /\ laneTurn' = IF PrefillSlots /= {} /\ nextDebt > 0 /\ EnforceDecodeDebt
+                         THEN "decode"
+                         ELSE "prefill"
   /\ lastLane' = "decode"
   /\ prefillStreak' = 0
   /\ UNCHANGED <<slotPhase, kvAlloc, kvReserved, kvFree, totalReserved, dsparkViolation, debtViolation>>

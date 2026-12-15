@@ -5,9 +5,57 @@ use super::{
     Arc, COMP_KV_BYTES, COMP_STATE_RING, Context, ENC_SWA_LAYERS, FlightGuard, FlightPhase,
     Gb300ModelRunner, INDEX_K_BYTES, IdleWarmupTask, Instant, KV_PAGE_MASK, KV_PAGE_SHIFT,
     KV_PAGE_SIZE, MAX_PREFIX_SNAPSHOT_BYTES, MAX_PREFIX_SNAPSHOTS, MAX_PREFIX_WIN_BLOCKS_PER_SNAP,
-    PREFIX_WIN_BLOCK, PendingWinBlock, PrefixSnapshot, Result, WIN_KV_BYTES, WINDOW_RING_CAP,
-    WindowBlock, check_cuda, ds41, ffi, par_copy_u8, size_f32, size_f64, u8_copy_alloc_thp,
+    PREFIX_WIN_BLOCK, PendingPrefixSave, PendingWinBlock, PrefixSnapshot, Result, WIN_KV_BYTES,
+    WINDOW_RING_CAP, WindowBlock, check_cuda, ds41, ffi, par_copy_u8, size_f32, size_f64,
+    u8_copy_alloc_thp,
 };
+
+/// Owned Grace RAM buffers unpacked from `prefix_bounce_u8`.
+struct UnpackedPrefixBounce {
+    window_kv: Vec<u8>,
+    mtp_window_kv: Option<Vec<u8>>,
+    comp_kv_state: Vec<Vec<f32>>,
+    comp_sc_state: Vec<Vec<f32>>,
+}
+
+/// Unpacks `window_kv`, optional `mtp_window_kv` (when `mtp_total` is `Some`), and
+/// `3 x {comp_kv_state, comp_sc_state}` from the pinned `prefix_bounce_u8` staging buffer.
+fn unpack_prefix_bounce_snapshot(
+    bounce_sl: &[u8],
+    win_total: usize,
+    mtp_slot_bytes: usize,
+    mtp_total: Option<usize>,
+    st_elems: usize,
+) -> Result<UnpackedPrefixBounce> {
+    let st_bytes = st_elems * 4;
+    let st_base = win_total + mtp_slot_bytes;
+    let window_kv = u8_copy_alloc_thp(&bounce_sl[..win_total]);
+    let mtp_window_kv = mtp_total.map(|len| u8_copy_alloc_thp(&bounce_sl[win_total..win_total + len]));
+    let mut comp_kv_state = Vec::with_capacity(3);
+    let mut comp_sc_state = Vec::with_capacity(3);
+    for src in 0..3 {
+        let kv_u8 = &bounce_sl
+            [st_base + (2 * src) * st_bytes..st_base + (2 * src + 1) * st_bytes];
+        let sc_u8 = &bounce_sl
+            [st_base + (2 * src + 1) * st_bytes..st_base + (2 * src + 2) * st_bytes];
+        let mut kvs = vec![0.0f32; st_elems];
+        let mut scs = vec![0.0f32; st_elems];
+        kvs.copy_from_slice(
+            alined_slice(kv_u8).with_context(|| format!("comp_kv_state slot {src}"))?,
+        );
+        scs.copy_from_slice(
+            alined_slice(sc_u8).with_context(|| format!("comp_sc_state slot {src}"))?,
+        );
+        comp_kv_state.push(kvs);
+        comp_sc_state.push(scs);
+    }
+    Ok(UnpackedPrefixBounce {
+        window_kv,
+        mtp_window_kv,
+        comp_kv_state,
+        comp_sc_state,
+    })
+}
 
 impl Gb300ModelRunner {
     /// Reports whether this runner carries `DSpark-5` speculative-decoding weights.
@@ -77,7 +125,173 @@ impl Gb300ModelRunner {
     /// Save a complete, bit-exact KV + `DSpark` + Engram snapshot for `prefix_tokens` into Grace UVA LRU cache.
     #[inline]
     pub fn prefix_cache_len(&self) -> usize {
-        self.prefix_cache.len()
+        self.prefix_cache.len() + usize::from(self.pending_prefix_save.is_some())
+    }
+
+    /// Reports whether an asynchronous `save_prefix_snapshot` D2H bounce is currently in flight.
+    #[inline]
+    #[must_use]
+    pub const fn has_pending_prefix_save(&self) -> bool {
+        self.pending_prefix_save.is_some()
+    }
+
+    /// Inserts a GPU-side `ev_prefix_d2h_done.wait_on(&self.stream)` (zero CPU sync stall!) when
+    /// `self.stream` is about to overwrite `seq_slot`'s `window_kv` / `mtp_window_kv` /
+    /// `comp_{kv,sc}_state` while `self.swap_stream` is still reading that slot for an async
+    /// `save_prefix_snapshot`.
+    #[inline]
+    pub(super) fn wait_pending_prefix_save_for_slot(&mut self, seq_slot: usize) -> Result<()> {
+        if let Some(ref mut pending) = self.pending_prefix_save
+            && pending.seq_slot == seq_slot
+            && !pending.stream_waited
+        {
+            self.ev_prefix_d2h_done.wait_on(&self.stream)?;
+            pending.stream_waited = true;
+        }
+        Ok(())
+    }
+
+    /// Multi-slot variant of [`Self::wait_pending_prefix_save_for_slot`] for batched decode steps.
+    #[inline]
+    pub(super) fn wait_pending_prefix_save_for_slots(&mut self, seq_slots: &[i32]) -> Result<()> {
+        if let Some(ref mut pending) = self.pending_prefix_save
+            && !pending.stream_waited
+            && seq_slots
+                .iter()
+                .any(|&s| usize::try_from(s).ok() == Some(pending.seq_slot))
+        {
+            self.ev_prefix_d2h_done.wait_on(&self.stream)?;
+            pending.stream_waited = true;
+        }
+        Ok(())
+    }
+
+    /// Non-blocking poll: finalizes an in-flight async `save_prefix_snapshot` into
+    /// `self.prefix_cache` iff its `swap_stream` D2H event has already completed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates CUDA event query or finalization errors.
+    pub fn poll_pending_prefix_save(&mut self) -> Result<bool> {
+        if self.pending_prefix_save.is_none() {
+            return Ok(false);
+        }
+        if !self.ev_prefix_d2h_done.is_complete()? {
+            return Ok(false);
+        }
+        self.flush_pending_prefix_save()
+    }
+
+    /// Releases retained snapshot page IDs across all 4 `paged_kv` sources.
+    #[inline]
+    fn release_kv_pages(&mut self, kv_pages: &[Vec<u32>; 4]) {
+        for (src, pages) in kv_pages.iter().enumerate() {
+            if let Some(pkv) = self.scratch.paged_kv.get_mut(src) {
+                pkv.release_snapshot_pages(pages);
+            }
+        }
+    }
+
+    /// Synchronously finalizes any in-flight async `save_prefix_snapshot`: waits for
+    /// `ev_prefix_d2h_done`, unpacks `prefix_bounce_u8` into Grace RAM, and inserts the
+    /// `PrefixSnapshot` into `self.prefix_cache`.
+    ///
+    /// Must run before `restore_prefix_snapshot` (preserving `PrefixCacheThinking.tla`
+    /// `NeverMissPriorPromptOnNextTurn`), before a second `save_prefix_snapshot`, and before
+    /// `reset_slot_prefix_blocks` / `release_idle_slot_kv_if_held` for the pending slot.
+    ///
+    /// # Errors
+    ///
+    /// Propagates CUDA sync or bounce-unpack errors while releasing retained `paged_kv` pages.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prefix_bounce_u8` was not allocated for this runner while a save is pending.
+    pub fn flush_pending_prefix_save(&mut self) -> Result<bool> {
+        let Some(p) = self.pending_prefix_save.take() else {
+            return Ok(false);
+        };
+        let _flight = FlightGuard::enter(
+            self.metrics.as_ref(),
+            FlightPhase::PrefixSave,
+            p.prefix_tokens.len(),
+        );
+        let unpacked = (|| -> Result<UnpackedPrefixBounce> {
+            self.ev_prefix_d2h_done.sync()?;
+            self.flush_pending_win_blocks()?;
+            let bounce_sl = self
+                .prefix_bounce_u8
+                .as_ref()
+                .expect("prefix_bounce_u8 allocated for full runner")
+                .as_slice();
+            unpack_prefix_bounce_snapshot(
+                bounce_sl,
+                p.win_total,
+                p.mtp_total,
+                p.has_mtp.then_some(p.mtp_total),
+                p.st_elems,
+            )
+        })();
+        let UnpackedPrefixBounce {
+            window_kv,
+            mtp_window_kv,
+            comp_kv_state,
+            comp_sc_state,
+        } = match unpacked {
+            Ok(v) => v,
+            Err(err) => {
+                self.release_kv_pages(&p.kv_pages);
+                return Err(err);
+            }
+        };
+        let window_blocks: Vec<Arc<WindowBlock>> = self
+            .slot_win_blocks
+            .get(p.seq_slot)
+            .map_or_default(|v| {
+                if v.len() >= p.want_blocks {
+                    v[..p.want_blocks].to_vec()
+                } else {
+                    v.clone()
+                }
+            });
+        let approx_bytes = window_blocks
+            .iter()
+            .fold(p.base_approx_bytes, |acc, blk| acc.saturating_add(blk.approx_bytes));
+        self.prefix_cache_clock += 1;
+        while !self.prefix_cache.is_empty()
+            && (self.prefix_cache.len() >= MAX_PREFIX_SNAPSHOTS
+                || self
+                    .prefix_cache
+                    .iter()
+                    .map(|sn| sn.approx_bytes)
+                    .sum::<usize>()
+                    .saturating_add(approx_bytes)
+                    > MAX_PREFIX_SNAPSHOT_BYTES)
+        {
+            if !self.evict_one_prefix_snapshot() {
+                break;
+            }
+        }
+        if approx_bytes <= MAX_PREFIX_SNAPSHOT_BYTES {
+            self.prefix_cache.push(PrefixSnapshot {
+                prefix_tokens: p.prefix_tokens,
+                engram_hist: p.engram_hist,
+                window_kv,
+                mtp_window_kv,
+                window_blocks,
+                kv_pages: p.kv_pages,
+                comp_kv_state,
+                comp_sc_state,
+                approx_bytes,
+                last_used: self.prefix_cache_clock,
+                hit_count: 0,
+                kind: p.kind,
+                cache_salt: p.cache_salt,
+            });
+        } else {
+            self.release_kv_pages(&p.kv_pages);
+        }
+        Ok(true)
     }
 
     /// Total 128-token `WindowBlock`s already captured or queued in bounce DMA for `seq_slot`.
@@ -148,6 +362,7 @@ impl Gb300ModelRunner {
         pos_ids: &[i32],
         seq_slots: &[i32],
     ) -> Result<()> {
+        self.wait_pending_prefix_save_for_slots(seq_slots)?;
         if self.scratch.paged_kv.is_empty() {
             return Ok(());
         }
@@ -192,6 +407,7 @@ impl Gb300ModelRunner {
         start_pos: usize,
         end_pos: usize,
     ) -> Result<()> {
+        self.wait_pending_prefix_save_for_slot(seq_slot)?;
         if self.scratch.paged_kv.is_empty() || start_pos >= end_pos {
             return Ok(());
         }
@@ -239,7 +455,11 @@ impl Gb300ModelRunner {
             .slot_win_blocks
             .get(seq_slot)
             .is_some_and(|v| !v.is_empty());
-        if has_kv || has_win {
+        let has_pending = self
+            .pending_prefix_save
+            .as_ref()
+            .is_some_and(|p| p.seq_slot == seq_slot);
+        if has_kv || has_win || has_pending {
             self.reset_slot_prefix_blocks(seq_slot);
         }
     }
@@ -248,6 +468,13 @@ impl Gb300ModelRunner {
     /// physical blocks held by `seq_slot`.
     #[inline]
     pub fn reset_slot_prefix_blocks(&mut self, seq_slot: usize) {
+        if self
+            .pending_prefix_save
+            .as_ref()
+            .is_some_and(|p| p.seq_slot == seq_slot)
+        {
+            let _ = self.flush_pending_prefix_save();
+        }
         if !self.is_probe_mode {
             let _ = self.flush_async_prefill();
         }
@@ -424,7 +651,9 @@ impl Gb300ModelRunner {
         if len < 64 || self.is_probe_mode {
             return Ok(());
         }
-        self.flush_async_prefill()?;
+        // Finalize any prior async save before reusing the single `prefix_bounce_u8` buffer
+        // and before checking for an already-cached identical prefix.
+        self.flush_pending_prefix_save()?;
         let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefixSave, len);
         if let Some(existing) = self.prefix_cache.iter_mut().find(|s| {
             s.cache_salt.as_deref() == cache_salt && s.prefix_tokens.as_slice() == prefix_tokens
@@ -436,50 +665,65 @@ impl Gb300ModelRunner {
             existing.last_used = self.prefix_cache_clock;
             return Ok(());
         }
-        // Ensure all asynchronously captured WindowBlocks and GPU ATS KV writes are visible to Grace CPU.
-        self.flush_pending_win_blocks()?;
+
         let n_layers = self.layers.len();
         let max_b = self.scratch.max_batch;
         let win_bytes = WINDOW_RING_CAP * WIN_KV_BYTES;
-        let s = self.stream.raw();
-
-        // Reuse ONE pre-allocated pinned bounce buffer for HBM window_kv + mtp_window_kv + comp_state
         let win_total = n_layers * win_bytes;
         let mtp_total = ds41::NUM_MTP_LAYERS * win_bytes;
         let st_elems = COMP_STATE_RING * ds41::HEAD_DIM;
         let st_bytes = st_elems * 4;
-        let bounce_ptr = self
-            .prefix_bounce_u8
-            .as_mut()
-            .expect("prefix_bounce_u8 allocated for full runner")
-            .as_mut_ptr();
-
-        for lid in 0..n_layers {
-            let src_off = (lid * max_b + seq_slot) * win_bytes;
-            let dst_off = lid * win_bytes;
-            check_cuda(
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
-                )]
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_cuda_memcpy_d2h(
-                        bounce_ptr.add(dst_off).cast(),
-                        self.scratch.window_kv.as_ptr().add(src_off).cast(),
-                        win_bytes,
-                        s,
-                    )
-                },
-                "prefix_save_win_kv",
-            )?;
-        }
         let has_mtp = save_mtp && self.dspark.is_some();
+
+        // Compute base logical byte footprint and retain physical `paged_kv` pages synchronously
+        // (pure CPU refcount increment, zero GPU sync) so any subsequent write to `seq_slot`
+        // triggers fork-on-write on shared partial pages while the async D2H is in flight.
+        let mut base_approx_bytes = win_total + 6 * st_bytes;
         if has_mtp {
-            let dsp = self.dspark.as_ref().expect("dspark loaded for the snapshot path");
-            for m_lid in 0..ds41::NUM_MTP_LAYERS {
-                let src_off = (m_lid * max_b + seq_slot) * win_bytes;
-                let dst_off = win_total + m_lid * win_bytes;
+            base_approx_bytes += mtp_total;
+        }
+        let mut comp_lens = [0usize; 4];
+        for (src, comp_len_slot) in comp_lens.iter_mut().enumerate() {
+            let ratio = if src < 3 { 2 } else { 1 };
+            let comp_len = (len / ratio).min(self.scratch.compress_max_lens[src]);
+            *comp_len_slot = comp_len;
+            base_approx_bytes += comp_len * (COMP_KV_BYTES + INDEX_K_BYTES);
+        }
+        if base_approx_bytes > MAX_PREFIX_SNAPSHOT_BYTES {
+            return Ok(());
+        }
+
+        let mut kv_pages: [Vec<u32>; 4] = std::array::from_fn(|_| Vec::new());
+        for (src, &comp_len) in comp_lens.iter().enumerate() {
+            if comp_len > 0 {
+                match self.scratch.paged_kv[src].save_snapshot_pages(seq_slot, comp_len) {
+                    Ok(pages) => kv_pages[src] = pages,
+                    Err(err) => {
+                        for (r_src, r_pages) in kv_pages.iter().enumerate() {
+                            if let Some(pkv) = self.scratch.paged_kv.get_mut(r_src) {
+                                pkv.release_snapshot_pages(r_pages);
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        // Order `self.swap_stream` behind `self.stream` on GPU without blocking CPU!
+        let launch_res: Result<()> = (|| {
+            self.ev_prefix_src_ready.record(&self.stream)?;
+            self.ev_prefix_src_ready.wait_on(&self.swap_stream)?;
+            let swap_s = self.swap_stream.raw();
+            let bounce_ptr = self
+                .prefix_bounce_u8
+                .as_mut()
+                .expect("prefix_bounce_u8 allocated for full runner")
+                .as_mut_ptr();
+
+            for lid in 0..n_layers {
+                let src_off = (lid * max_b + seq_slot) * win_bytes;
+                let dst_off = lid * win_bytes;
                 check_cuda(
                     #[expect(
                         clippy::multiple_unsafe_ops_per_block,
@@ -489,152 +733,103 @@ impl Gb300ModelRunner {
                     unsafe {
                         ffi::ds_cuda_memcpy_d2h(
                             bounce_ptr.add(dst_off).cast(),
-                            dsp.window_kv.as_ptr().add(src_off).cast(),
+                            self.scratch.window_kv.as_ptr().add(src_off).cast(),
                             win_bytes,
-                            s,
+                            swap_s,
                         )
                     },
-                    "prefix_save_mtp_win_kv",
+                    "prefix_save_win_kv",
                 )?;
             }
-        }
-        let st_base = win_total + mtp_total;
-        for src in 0..3 {
-            let st_off = seq_slot * st_elems;
-            check_cuda(
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
-                )]
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_cuda_memcpy_d2h(
-                        bounce_ptr.add(st_base + (2 * src) * st_bytes).cast(),
-                        self.scratch.comp_kv_state[src].as_ptr().add(st_off).cast(),
-                        st_bytes,
-                        s,
-                    )
-                },
-                "prefix_save_comp_kv_st",
-            )?;
-            check_cuda(
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
-                )]
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_cuda_memcpy_d2h(
-                        bounce_ptr.add(st_base + (2 * src + 1) * st_bytes).cast(),
-                        self.scratch.comp_sc_state[src].as_ptr().add(st_off).cast(),
-                        st_bytes,
-                        s,
-                    )
-                },
-                "prefix_save_comp_sc_st",
-            )?;
-        }
-        // Single stream sync guarantees both bounce D2H copies and GPU ATS KV writes are visible to Grace CPU.
-        self.stream.sync()?;
-
-        let bounce_sl = self
-            .prefix_bounce_u8
-            .as_ref()
-            .expect("prefix_bounce_u8 allocated for full runner")
-            .as_slice();
-        let window_kv = u8_copy_alloc_thp(&bounce_sl[..win_total]);
-        let mtp_window_kv = if has_mtp {
-            Some(u8_copy_alloc_thp(&bounce_sl[win_total..win_total + mtp_total]))
-        } else {
-            None
-        };
-        let mut comp_kv_state = Vec::with_capacity(3);
-        let mut comp_sc_state = Vec::with_capacity(3);
-        for src in 0..3 {
-            let kv_u8 = &bounce_sl[st_base + (2 * src) * st_bytes
-                ..st_base + (2 * src + 1) * st_bytes];
-            let sc_u8 = &bounce_sl[st_base + (2 * src + 1) * st_bytes
-                ..st_base + (2 * src + 2) * st_bytes];
-            let mut kvs = vec![0.0f32; st_elems];
-            let mut scs = vec![0.0f32; st_elems];
-            kvs.copy_from_slice(
-                alined_slice(kv_u8).with_context(|| format!("comp_kv_state slot {src}"))?,
-            );
-            scs.copy_from_slice(
-                alined_slice(sc_u8).with_context(|| format!("comp_sc_state slot {src}"))?,
-            );
-            comp_kv_state.push(kvs);
-            comp_sc_state.push(scs);
-        }
-
-        // Zero-copy logical byte accounting for FP4 compress_kv & MXFP4 index_k (0 bytes copied!).
-        let mut approx_bytes = win_total + 6 * st_bytes;
-        if mtp_window_kv.is_some() {
-            approx_bytes += mtp_total;
-        }
-        let mut comp_lens = [0usize; 4];
-        for (src, comp_len_slot) in comp_lens.iter_mut().enumerate() {
-            let ratio = if src < 3 { 2 } else { 1 };
-            let comp_len = (len / ratio).min(self.scratch.compress_max_lens[src]);
-            *comp_len_slot = comp_len;
-            approx_bytes += comp_len * (COMP_KV_BYTES + INDEX_K_BYTES);
-        }
-
-        let want_blocks = len / PREFIX_WIN_BLOCK;
-        let window_blocks: Vec<Arc<WindowBlock>> = self
-            .slot_win_blocks
-            .get(seq_slot)
-            .map_or_default(|v| {
-                if v.len() >= want_blocks {
-                    v[..want_blocks].to_vec()
-                } else {
-                    v.clone()
-                }
-            });
-        for blk in &window_blocks {
-            approx_bytes = approx_bytes.saturating_add(blk.approx_bytes);
-        }
-
-        self.prefix_cache_clock += 1;
-        while !self.prefix_cache.is_empty()
-            && (self.prefix_cache.len() >= MAX_PREFIX_SNAPSHOTS
-                || self
-                    .prefix_cache
-                    .iter()
-                    .map(|sn| sn.approx_bytes)
-                    .sum::<usize>()
-                    .saturating_add(approx_bytes)
-                    > MAX_PREFIX_SNAPSHOT_BYTES)
-        {
-            if !self.evict_one_prefix_snapshot() {
-                break;
-            }
-        }
-        if approx_bytes <= MAX_PREFIX_SNAPSHOT_BYTES {
-            // Zero-copy retain physical KV pages covering `[0..comp_lens[src])` (0 bytes copied!).
-            let mut kv_pages: [Vec<u32>; 4] = std::array::from_fn(|_| Vec::new());
-            for (src, &comp_len) in comp_lens.iter().enumerate() {
-                if comp_len > 0 {
-                    kv_pages[src] = self.scratch.paged_kv[src]
-                        .save_snapshot_pages(seq_slot, comp_len)?;
+            if has_mtp {
+                let dsp = self
+                    .dspark
+                    .as_ref()
+                    .expect("dspark loaded for the snapshot path");
+                for m_lid in 0..ds41::NUM_MTP_LAYERS {
+                    let src_off = (m_lid * max_b + seq_slot) * win_bytes;
+                    let dst_off = win_total + m_lid * win_bytes;
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
+                        )]
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2h(
+                                bounce_ptr.add(dst_off).cast(),
+                                dsp.window_kv.as_ptr().add(src_off).cast(),
+                                win_bytes,
+                                swap_s,
+                            )
+                        },
+                        "prefix_save_mtp_win_kv",
+                    )?;
                 }
             }
-            self.prefix_cache.push(PrefixSnapshot {
-                prefix_tokens: prefix_tokens.to_vec(),
-                engram_hist,
-                window_kv,
-                mtp_window_kv,
-                window_blocks,
-                kv_pages,
-                comp_kv_state,
-                comp_sc_state,
-                approx_bytes,
-                last_used: self.prefix_cache_clock,
-                hit_count: 0,
-                kind,
-                cache_salt: cache_salt.map(str::to_owned),
-            });
+            let st_base = win_total + mtp_total;
+            for src in 0..3 {
+                let st_off = seq_slot * st_elems;
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
+                    )]
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2h(
+                            bounce_ptr.add(st_base + (2 * src) * st_bytes).cast(),
+                            self.scratch.comp_kv_state[src].as_ptr().add(st_off).cast(),
+                            st_bytes,
+                            swap_s,
+                        )
+                    },
+                    "prefix_save_comp_kv_st",
+                )?;
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
+                    )]
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2h(
+                            bounce_ptr.add(st_base + (2 * src + 1) * st_bytes).cast(),
+                            self.scratch.comp_sc_state[src].as_ptr().add(st_off).cast(),
+                            st_bytes,
+                            swap_s,
+                        )
+                    },
+                    "prefix_save_comp_sc_st",
+                )?;
+            }
+            self.ev_prefix_d2h_done.record(&self.swap_stream)?;
+            Ok(())
+        })();
+        if let Err(err) = launch_res {
+            for (src, pages) in kv_pages.iter().enumerate() {
+                if let Some(pkv) = self.scratch.paged_kv.get_mut(src) {
+                    pkv.release_snapshot_pages(pages);
+                }
+            }
+            return Err(err);
         }
+
+        self.pending_prefix_save = Some(PendingPrefixSave {
+            seq_slot,
+            prefix_tokens: prefix_tokens.to_vec(),
+            engram_hist,
+            has_mtp,
+            cache_salt: cache_salt.map(str::to_owned),
+            kind,
+            win_total,
+            mtp_total,
+            st_elems,
+            base_approx_bytes,
+            want_blocks: len / PREFIX_WIN_BLOCK,
+            kv_pages,
+            stream_waited: false,
+        });
         Ok(())
     }
 
@@ -675,6 +870,10 @@ impl Gb300ModelRunner {
         cache_salt: Option<&str>,
     ) -> Result<Option<(usize, [i64; 3], usize)>> {
         if !self.is_probe_mode {
+            // Finalize any in-flight async save BEFORE lookup so an immediate next turn or
+            // coalesced peer NEVER misses the just-saved prefix (`PrefixCacheThinking.tla`
+            // `NeverMissPriorPromptOnNextTurn`) and never races on `prefix_bounce_u8`.
+            self.flush_pending_prefix_save()?;
             self.flush_async_prefill()?;
         }
         self.reset_slot_prefix_blocks(seq_slot);
@@ -1449,5 +1648,327 @@ impl Gb300ModelRunner {
         let _ = pos_uva;
         self.step_arena.reset();
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UnpackedPrefixBounce, unpack_prefix_bounce_snapshot};
+    use crate::alined::alined_slice_mut;
+    use crate::model::paged_kv::{KvPageTableCore, PageEnsureResult};
+    use crate::prefix_policy::PrefixSnapshotKind;
+
+    /// Build a deterministic synthetic bounce buffer matching `save_prefix_snapshot`'s layout:
+    /// `[window_kv (win_total)] [mtp_window_kv (mtp_total)] [3 x (comp_kv_state, comp_sc_state)]`.
+    fn make_synthetic_bounce(
+        win_total: usize,
+        mtp_total: usize,
+        st_elems: usize,
+        seed: u8,
+    ) -> Vec<u8> {
+        let st_bytes = st_elems * 4;
+        let total = win_total + mtp_total + 6 * st_bytes;
+        let mut buf = vec![0u8; total];
+        for (i, b) in buf[..win_total].iter_mut().enumerate() {
+            *b = seed.wrapping_add(u8::try_from(i % 251).expect("mod 251 fits u8"));
+        }
+        for (i, b) in buf[win_total..win_total + mtp_total].iter_mut().enumerate() {
+            *b = seed
+                .wrapping_mul(3)
+                .wrapping_add(u8::try_from(i % 241).expect("mod 241 fits u8"));
+        }
+        let st_base = win_total + mtp_total;
+        for src in 0..3 {
+            let pair = &mut buf[st_base + (2 * src) * st_bytes..st_base + (2 * src + 2) * st_bytes];
+            let (kv_raw, scale_raw) = pair.split_at_mut(st_bytes);
+            let kv_sl = alined_slice_mut(kv_raw).expect("aligned kv");
+            let sc_sl = alined_slice_mut(scale_raw).expect("aligned sc");
+            for i in 0..st_elems {
+                let s_val = f32::from(seed) + f32::from(u16::try_from(src * 100 + i).expect("small"));
+                kv_sl[i] = s_val * 0.25;
+                sc_sl[i] = -s_val * 0.125;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn unpack_prefix_bounce_snapshot_preserves_exact_bytes_and_comp_state() {
+        let win_total = 128;
+        let mtp_total = 64;
+        let st_elems = 16;
+        let bounce = make_synthetic_bounce(win_total, mtp_total, st_elems, 7);
+
+        let UnpackedPrefixBounce {
+            window_kv: win,
+            mtp_window_kv: mtp,
+            comp_kv_state: kvs,
+            comp_sc_state: scs,
+        } = unpack_prefix_bounce_snapshot(&bounce, win_total, mtp_total, Some(mtp_total), st_elems)
+            .expect("unpack with mtp");
+        assert_eq!(win.as_slice(), &bounce[..win_total]);
+        assert_eq!(
+            mtp.as_deref(),
+            Some(&bounce[win_total..win_total + mtp_total])
+        );
+        assert_eq!(kvs.len(), 3);
+        assert_eq!(scs.len(), 3);
+        for src in 0..3 {
+            for i in 0..st_elems {
+                let s_val = 7.0 + f32::from(u16::try_from(src * 100 + i).expect("small"));
+                assert_eq!(kvs[src][i].to_bits(), (s_val * 0.25).to_bits());
+                assert_eq!(scs[src][i].to_bits(), (-s_val * 0.125).to_bits());
+            }
+        }
+
+        let UnpackedPrefixBounce {
+            window_kv: win_no_mtp,
+            mtp_window_kv: mtp_none,
+            ..
+        } = unpack_prefix_bounce_snapshot(&bounce, win_total, mtp_total, None, st_elems)
+            .expect("unpack without mtp");
+        assert_eq!(win_no_mtp, win);
+        assert!(mtp_none.is_none());
+    }
+
+    /// Pure-CPU harness mirroring `Gb300ModelRunner`'s async `save_prefix_snapshot` lifecycle
+    /// (`PendingPrefixSave` + `KvPageTableCore` fork-on-write + `unpack_prefix_bounce_snapshot`) so
+    /// all barrier points and race-freedom invariants are deterministically verified without GPU.
+    struct AsyncPrefixSaveHarness {
+        paged_kv: KvPageTableCore,
+        page_table: Vec<i32>,
+        bounce: Vec<u8>,
+        d2h_complete: bool,
+        stream_waits: Vec<usize>,
+        flushes: usize,
+        pending: Option<PendingTestSave>,
+        cache: Vec<SavedTestSnap>,
+    }
+
+    struct PendingTestSave {
+        seq_slot: usize,
+        prefix_tokens: Vec<u32>,
+        kind: PrefixSnapshotKind,
+        win_total: usize,
+        mtp_total: usize,
+        st_elems: usize,
+        has_mtp: bool,
+        kv_pages: Vec<u32>,
+        stream_waited: bool,
+    }
+
+    struct SavedTestSnap {
+        prefix_tokens: Vec<u32>,
+        window_kv: Vec<u8>,
+        mtp_window_kv: Option<Vec<u8>>,
+        comp_kv_state: Vec<Vec<f32>>,
+        comp_sc_state: Vec<Vec<f32>>,
+        kv_pages: Vec<u32>,
+    }
+
+    impl AsyncPrefixSaveHarness {
+        fn new(max_slots: usize, max_logical_pages: usize, phys_pages: usize) -> Self {
+            Self {
+                paged_kv: KvPageTableCore::new(max_slots, max_logical_pages, phys_pages, 0)
+                    .expect("init page table"),
+                page_table: vec![-1; max_slots * max_logical_pages],
+                bounce: Vec::new(),
+                d2h_complete: false,
+                stream_waits: Vec::new(),
+                flushes: 0,
+                pending: None,
+                cache: Vec::new(),
+            }
+        }
+
+        fn cache_len(&self) -> usize {
+            self.cache.len() + usize::from(self.pending.is_some())
+        }
+
+        fn ensure_writable(&mut self, slot: usize, lp: usize) -> PageEnsureResult {
+            self.paged_kv
+                .ensure_writable_page(&mut self.page_table, slot, lp)
+        }
+
+        fn wait_stream_for_slot(&mut self, seq_slot: usize) {
+            if let Some(ref mut p) = self.pending
+                && p.seq_slot == seq_slot
+                && !p.stream_waited
+            {
+                self.stream_waits.push(seq_slot);
+                p.stream_waited = true;
+            }
+        }
+
+        fn flush_pending(&mut self) -> bool {
+            let Some(p) = self.pending.take() else {
+                return false;
+            };
+            self.d2h_complete = true;
+            self.flushes += 1;
+            let UnpackedPrefixBounce {
+                window_kv,
+                mtp_window_kv,
+                comp_kv_state,
+                comp_sc_state,
+            } = unpack_prefix_bounce_snapshot(
+                &self.bounce,
+                p.win_total,
+                p.mtp_total,
+                p.has_mtp.then_some(p.mtp_total),
+                p.st_elems,
+            )
+            .expect("unpack synthetic bounce");
+            let _ = p.kind;
+            self.cache.push(SavedTestSnap {
+                prefix_tokens: p.prefix_tokens,
+                window_kv,
+                mtp_window_kv,
+                comp_kv_state,
+                comp_sc_state,
+                kv_pages: p.kv_pages,
+            });
+            true
+        }
+
+        fn poll_pending(&mut self) -> bool {
+            if self.pending.is_none() || !self.d2h_complete {
+                return false;
+            }
+            self.flush_pending()
+        }
+
+        fn save_async(&mut self, seq_slot: usize, prefix_tokens: &[u32], seed: u8) {
+            self.flush_pending();
+            let comp_len = prefix_tokens.len();
+            let kv_pages = self
+                .paged_kv
+                .save_snapshot_pages(&self.page_table, seq_slot, comp_len)
+                .expect("retain snapshot pages");
+            let win_total = 128;
+            let mtp_total = 64;
+            let st_elems = 8;
+            self.bounce = make_synthetic_bounce(win_total, mtp_total, st_elems, seed);
+            self.d2h_complete = false;
+            self.pending = Some(PendingTestSave {
+                seq_slot,
+                prefix_tokens: prefix_tokens.to_vec(),
+                kind: PrefixSnapshotKind::TurnTail,
+                win_total,
+                mtp_total,
+                st_elems,
+                has_mtp: true,
+                kv_pages,
+                stream_waited: false,
+            });
+        }
+
+        fn restore(&mut self, seq_slot: usize, prompt_tokens: &[u32]) -> Option<&SavedTestSnap> {
+            self.flush_pending();
+            self.reset_slot(seq_slot);
+            self.cache
+                .iter()
+                .find(|s| prompt_tokens.starts_with(&s.prefix_tokens))
+        }
+
+        fn reset_slot(&mut self, seq_slot: usize) {
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.seq_slot == seq_slot)
+            {
+                self.flush_pending();
+            }
+            self.paged_kv.release_slot(&mut self.page_table, seq_slot);
+        }
+    }
+
+    #[test]
+    fn async_prefix_save_flushes_before_restore_second_save_and_slot_reset() {
+        let mut h = AsyncPrefixSaveHarness::new(4, 8, 32);
+        // Allocate page 0 for slot 0 covering 100 tokens.
+        assert_eq!(
+            h.ensure_writable(0, 0),
+            PageEnsureResult::Ready {
+                allocated: true,
+                cow_forked: None,
+            }
+        );
+        let p0 = u32::try_from(h.page_table[0]).expect("mapped page 0");
+        let prefix_a: Vec<u32> = (1..=100).collect();
+
+        // 1. Launch async save for slot 0: pending, not yet finalized into `cache`.
+        h.save_async(0, &prefix_a, 11);
+        assert!(h.pending.is_some());
+        assert_eq!(h.cache.len(), 0);
+        assert_eq!(h.cache_len(), 1);
+        assert!(!h.poll_pending(), "poll must not block while D2H is in flight");
+
+        // 2. Different slot executing on `self.stream` does NOT wait; same slot waits ONCE.
+        h.wait_stream_for_slot(1);
+        assert!(h.stream_waits.is_empty());
+        h.wait_stream_for_slot(0);
+        h.wait_stream_for_slot(0);
+        assert_eq!(h.stream_waits, vec![0]);
+
+        // 3. Continuing to write slot 0 while save is still pending forks the shared page!
+        match h.ensure_writable(0, 0) {
+            PageEnsureResult::Ready {
+                allocated: false,
+                cow_forked: Some((old_p, new_p)),
+            } => {
+                assert_eq!(old_p, p0);
+                assert_ne!(new_p, p0, "slot 0 must fork shared snapshot page");
+            }
+            other => panic!("expected CoW fork on shared snapshot page, got {other:?}"),
+        }
+
+        // 4. Immediate Turn-2 restore MUST flush pending save BEFORE lookup (zero miss!).
+        let mut turn2_prompt = prefix_a.clone();
+        turn2_prompt.push(999);
+        let expected_bounce_a = make_synthetic_bounce(128, 64, 8, 11);
+        let hit = h
+            .restore(1, &turn2_prompt)
+            .expect("NeverMissPriorPromptOnNextTurn: pending save must flush before restore");
+        assert_eq!(hit.prefix_tokens, prefix_a);
+        assert_eq!(hit.kv_pages, vec![p0]);
+        assert_eq!(hit.window_kv.as_slice(), &expected_bounce_a[..128]);
+        assert_eq!(hit.mtp_window_kv.as_deref(), Some(&expected_bounce_a[128..192]));
+        assert_eq!(hit.comp_kv_state.len(), 3);
+        assert_eq!(hit.comp_sc_state.len(), 3);
+        assert_eq!(h.flushes, 1);
+
+        // 5. Second save flushes any prior pending save before overwriting `prefix_bounce_u8`.
+        let _ = h.ensure_writable(1, 0);
+        let prefix_b: Vec<u32> = (200..300).collect();
+        let prefix_c: Vec<u32> = (400..500).collect();
+        h.save_async(1, &prefix_b, 22);
+        assert!(h.pending.is_some());
+        h.save_async(0, &prefix_c, 33);
+        assert_eq!(h.flushes, 2, "second save must flush prior pending save");
+        assert_eq!(h.cache.len(), 2);
+        assert_eq!(h.cache[1].prefix_tokens, prefix_b);
+
+        // 6. Resetting a DIFFERENT slot does NOT prematurely flush slot 0's pending save;
+        //    resetting slot 0 DOES flush slot 0's pending save before releasing its pages.
+        h.reset_slot(1);
+        assert!(h.pending.is_some(), "resetting slot 1 must not flush slot 0");
+        h.reset_slot(0);
+        assert!(h.pending.is_none(), "resetting slot 0 must flush its pending save");
+        assert_eq!(h.flushes, 3);
+        assert_eq!(h.cache.len(), 3);
+        assert_eq!(h.cache[2].prefix_tokens, prefix_c);
+        assert!(!h.paged_kv.slot_has_pages(0));
+
+        // 7. Non-blocking poll finalizes once `d2h_complete` flips true.
+        let _ = h.ensure_writable(2, 0);
+        let prefix_d: Vec<u32> = (600..700).collect();
+        h.save_async(2, &prefix_d, 44);
+        assert!(!h.poll_pending());
+        h.d2h_complete = true;
+        assert!(h.poll_pending());
+        assert!(h.pending.is_none());
+        assert_eq!(h.cache.len(), 4);
+        assert_eq!(h.cache[3].prefix_tokens, prefix_d);
     }
 }

@@ -94,6 +94,9 @@ impl Gb300ModelRunner {
         }
         // Drain any prior async `dspark_seed_kv` launch before overwriting UVA `d_seed_{pos,slots}`.
         self.flush_pending_dspark_seed()?;
+        if let Ok(slot_u) = usize::try_from(seq_slot) {
+            self.wait_pending_prefix_save_for_slot(slot_u)?;
+        }
         {
             let dsp = self.dspark_mut();
             let pos_sl = dsp.d_seed_pos.as_mut_slice();
@@ -780,6 +783,9 @@ impl Gb300ModelRunner {
             ds41::VOCAB_SIZE
         );
         self.flush_pending_dspark_seed()?;
+        if let Ok(slot_u) = usize::try_from(seq_slot) {
+            self.wait_pending_prefix_save_for_slot(slot_u)?;
+        }
         {
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let tids = dsp.d_draft_tids.as_mut_slice();
@@ -866,6 +872,9 @@ impl Gb300ModelRunner {
             ds41::VOCAB_SIZE
         );
         self.flush_pending_dspark_seed()?;
+        if let Ok(slot_u) = usize::try_from(seq_slot) {
+            self.wait_pending_prefix_save_for_slot(slot_u)?;
+        }
         {
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let tids = dsp.d_draft_tids.as_mut_slice();
@@ -1646,6 +1655,8 @@ impl Gb300ModelRunner {
             );
         }
         self.flush_pending_dspark_seed()?;
+        let batch_slots: Vec<i32> = items.iter().map(|it| it.seq_slot).collect();
+        self.wait_pending_prefix_save_for_slots(&batch_slots)?;
         let any_stochastic = items.iter().any(|it| it.temperature > 1e-4);
         let math = if any_stochastic {
             DsparkDraftMath::Probabilistic

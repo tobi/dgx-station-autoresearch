@@ -2817,6 +2817,39 @@ struct PrefixSnapshot {
     cache_salt: Option<String>,
 }
 
+/// In-flight asynchronous `save_prefix_snapshot` whose `~6.2 MiB` D2H bounce copies
+/// (`window_kv` + `mtp_window_kv` + `comp_{kv,sc}_state`) execute on `swap_stream`
+/// off the prefill → token-1 critical path.
+///
+/// Race-freedom & cache-hit invariants:
+/// 1. Physical `paged_kv` pages for `[0..comp_len)` are retained (refcount incremented) at
+///    launch time so any subsequent write to `seq_slot` triggers fork-on-write on shared pages.
+/// 2. Before `self.stream` executes any kernel writing `seq_slot`'s `window_kv` /
+///    `mtp_window_kv` / `comp_{kv,sc}_state`, `wait_pending_prefix_save_for_slot` issues a
+///    GPU-side `ev_prefix_d2h_done.wait_on(&self.stream)` (zero CPU sync stall!).
+/// 3. Before `restore_prefix_snapshot`, before another `save_prefix_snapshot`, and before
+///    `reset_slot_prefix_blocks` / `release_idle_slot_kv_if_held`, `flush_pending_prefix_save`
+///    deterministically syncs `ev_prefix_d2h_done`, unpacks `prefix_bounce_u8` into Grace RAM,
+///    and inserts the `PrefixSnapshot` into `self.prefix_cache` (preserving
+///    `PrefixCacheThinking.tla` `NeverMissPriorPromptOnNextTurn`).
+#[derive(Debug)]
+struct PendingPrefixSave {
+    seq_slot: usize,
+    prefix_tokens: Vec<u32>,
+    engram_hist: [i64; 3],
+    has_mtp: bool,
+    cache_salt: Option<String>,
+    kind: crate::prefix_policy::PrefixSnapshotKind,
+    win_total: usize,
+    mtp_total: usize,
+    st_elems: usize,
+    base_approx_bytes: usize,
+    want_blocks: usize,
+    kv_pages: [Vec<u32>; 4],
+    /// TRUE once `self.stream` has already issued `ev_prefix_d2h_done.wait_on(&self.stream)`.
+    stream_waited: bool,
+}
+
 const MAX_PREFIX_SNAPSHOTS: usize = 64;
 const MAX_PREFIX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB Grace UVA LRU cap
 
@@ -2992,6 +3025,14 @@ pub struct Gb300ModelRunner {
     /// Pre-allocated ~6.2 MiB pinned bounce buffer for zero-cudaHostAlloc `save/restore_prefix_snapshot`
     /// (`window_kv` 5.16 MiB MXFP8 + `mtp_window_kv` 0.39 MiB MXFP8 + `6 x comp_state` 0.38 MiB; 0 HBM).
     prefix_bounce_u8: Option<UvaPinnedBuf<u8>>,
+    /// Cross-stream fence: `self.stream` records when `window_kv`/`comp_*_state` are ready for
+    /// async `save_prefix_snapshot` D2H on `self.swap_stream`.
+    ev_prefix_src_ready: CudaEvent,
+    /// Cross-stream fence: `self.swap_stream` records when `prefix_bounce_u8` D2H copies finish.
+    ev_prefix_d2h_done: CudaEvent,
+    /// In-flight async `save_prefix_snapshot` waiting for CPU `Vec<u8>` finalization off the
+    /// prefill → token-1 critical path.
+    pending_prefix_save: Option<PendingPrefixSave>,
     /// TRUE when an intermediate (`!is_final`) `forward_real_prefill_large` chunk is still executing
     /// asynchronously on `main_stream`/`swap_stream`; must be flushed before switching lanes to
     /// decode, hot-swap, or prefix snapshot (verified by `specs/Gb300Engine.tla`).
@@ -4023,6 +4064,9 @@ impl Gb300ModelRunner {
             slot_dec_min_win_pos: vec![0; max_batch],
             win_bounce: None,
             prefix_bounce_u8: None,
+            ev_prefix_src_ready: CudaEvent::new()?,
+            ev_prefix_d2h_done: CudaEvent::new()?,
+            pending_prefix_save: None,
             prefill_async_in_flight: false,
             dspark_seed_state: AsyncDsparkSeedState::Idle,
             metrics: None,
@@ -4404,6 +4448,9 @@ impl Gb300ModelRunner {
             slot_dec_min_win_pos: vec![0; max_batch],
             win_bounce,
             prefix_bounce_u8,
+            ev_prefix_src_ready: CudaEvent::new()?,
+            ev_prefix_d2h_done: CudaEvent::new()?,
+            pending_prefix_save: None,
             prefill_async_in_flight: false,
             dspark_seed_state: AsyncDsparkSeedState::Idle,
             metrics: None,

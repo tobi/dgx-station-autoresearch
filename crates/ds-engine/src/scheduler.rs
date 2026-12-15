@@ -982,6 +982,9 @@ impl EngineHandle {
                     );
 
                     if active.is_empty() {
+                        if let Some(ref mut r) = runner {
+                            let _ = r.poll_pending_prefix_save();
+                        }
                         continue;
                     }
 
@@ -1054,13 +1057,11 @@ impl EngineHandle {
                             let has_decode = active.iter().any(|s| {
                                 seq_phase(s.prefill_idx, s.req.prompt_tokens.len()) == SeqPhase::Decoding
                             });
-                            lane_state = lane::step(lane_state, lane::Event { has_prefill, has_decode });
-
-                            if lane_state.chosen == Lane::Prefill {
-                                let lane_t0 = Instant::now();
-                                // Coalesce same-salt peers onto active in-flight producers so
-                                // concurrent requests sharing a prefix never duplicate prefill
-                                // (`specs/PrefixCoalesceEvict.tla`).
+                            // Coalesce same-salt peers onto active in-flight producers so
+                            // concurrent requests sharing a prefix never duplicate prefill
+                            // (`specs/PrefixCoalesceEvict.tla`), and identify whether the next
+                            // eligible prefill candidate is a short warm-hit tail (< 1,024 tokens).
+                            let prefill_candidate = if has_prefill {
                                 let peers: Vec<crate::prefix_policy::PrefillPeer<'_>> = active
                                     .iter()
                                     .map(|s| crate::prefix_policy::PrefillPeer {
@@ -1069,10 +1070,32 @@ impl EngineHandle {
                                         cache_salt: s.req.cache_salt.as_deref(),
                                     })
                                     .collect();
-                                let p_idx = crate::prefix_policy::select_prefill_candidate(&peers)
-                                    // `Lane::Prefill` can only be chosen off a Prefilling sequence,
-                                    // and strict total order guarantees at least one non-waiting peer.
-                                    .unwrap_or(0);
+                                crate::prefix_policy::select_prefill_candidate(&peers)
+                            } else {
+                                None
+                            };
+                            let has_short_prefill = prefill_candidate.is_some_and(|idx| {
+                                active[idx]
+                                    .req
+                                    .prompt_tokens
+                                    .len()
+                                    .saturating_sub(active[idx].prefill_idx)
+                                    < lane::SHORT_PREFILL_TOKENS
+                            });
+                            lane_state = lane::step(
+                                lane_state,
+                                lane::Event {
+                                    has_prefill,
+                                    has_decode,
+                                    has_short_prefill,
+                                },
+                            );
+
+                            if lane_state.chosen == Lane::Prefill {
+                                let lane_t0 = Instant::now();
+                                // `Lane::Prefill` can only be chosen off a Prefilling sequence,
+                                // and strict total order guarantees at least one non-waiting peer.
+                                let p_idx = prefill_candidate.unwrap_or(0);
                                 let target = compute_shared_prefix_target(p_idx, &active, &waiting);
                                 if active[p_idx].encoded_images.is_empty()
                                     && !active[p_idx].req.images.is_empty()
@@ -1388,6 +1411,9 @@ impl EngineHandle {
                                                 &stats_tx_thread,
                                                 &metrics_thread,
                                             );
+                                            // Finalize any completed async prefix snapshot D2H
+                                            // off the prefill -> token-1 critical path.
+                                            let _ = r.poll_pending_prefix_save();
                                         }
                                     }
                                     Err(e) => {
@@ -1402,9 +1428,10 @@ impl EngineHandle {
                                         }
                                     }
                                 }
-                                lane_state = lane::record_elapsed(
+                                lane_state = lane::record_elapsed_with_tokens(
                                     lane_state,
                                     total_u64(lane_t0.elapsed().as_micros()),
+                                    k,
                                 );
                                 continue;
                             }
@@ -1835,6 +1862,7 @@ impl EngineHandle {
                                         .collect()
                                 };
                                 if plain_indices.is_empty() {
+                                    let _ = r.poll_pending_prefix_save();
                                     lane_state = lane::record_elapsed(
                                         lane_state,
                                         total_u64(lane_t0.elapsed().as_micros()),
@@ -2076,6 +2104,7 @@ impl EngineHandle {
                                         step_arena.reset();
                                     }
                                 }
+                                let _ = r.poll_pending_prefix_save();
                                 lane_state = lane::record_elapsed(
                                     lane_state,
                                     total_u64(lane_t0.elapsed().as_micros()),
