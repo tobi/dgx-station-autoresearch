@@ -92,6 +92,8 @@ impl Gb300ModelRunner {
         if self.dspark.is_none() || n_tokens == 0 {
             return Ok(());
         }
+        // Drain any prior async `dspark_seed_kv` launch before overwriting UVA `d_seed_{pos,slots}`.
+        self.flush_pending_dspark_seed()?;
         {
             let dsp = self.dspark_mut();
             let pos_sl = dsp.d_seed_pos.as_mut_slice();
@@ -101,9 +103,11 @@ impl Gb300ModelRunner {
                 slot_sl[i] = seq_slot;
             }
         }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         let has_graph = self.dspark().seed_graphs.contains_key(&n_tokens);
         if has_graph {
             self.dspark().seed_graphs[&n_tokens].launch(&self.stream)?;
+            self.dspark_seed_state = super::AsyncDsparkSeedState::InFlight;
         } else {
             self.record_dspark_seed(n_tokens, &self.stream)?;
             self.stream.sync()?;
@@ -775,6 +779,7 @@ impl Gb300ModelRunner {
             "dspark_draft_5 first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
             ds41::VOCAB_SIZE
         );
+        self.flush_pending_dspark_seed()?;
         {
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let tids = dsp.d_draft_tids.as_mut_slice();
@@ -791,6 +796,7 @@ impl Gb300ModelRunner {
             dsp.d_start_pos.as_mut_slice()[0] = start_pos;
             dsp.d_out_ids.as_mut_slice()[0] = first_tok;
         }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         let has_graph = self.dspark().draft_graph.is_some();
         if has_graph {
             self.dspark().draft_graph_for()
@@ -859,6 +865,7 @@ impl Gb300ModelRunner {
             "dspark_draft_5_prob first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
             ds41::VOCAB_SIZE
         );
+        self.flush_pending_dspark_seed()?;
         {
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let tids = dsp.d_draft_tids.as_mut_slice();
@@ -1638,6 +1645,7 @@ impl Gb300ModelRunner {
                 ds41::VOCAB_SIZE
             );
         }
+        self.flush_pending_dspark_seed()?;
         let any_stochastic = items.iter().any(|it| it.temperature > 1e-4);
         let math = if any_stochastic {
             DsparkDraftMath::Probabilistic

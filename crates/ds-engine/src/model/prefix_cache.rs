@@ -655,8 +655,10 @@ impl Gb300ModelRunner {
         clippy::too_many_lines,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
-    /// Restors the longest matching prefix snapshot into `seq_slot`: the tail ring or the 128-token
+    /// Restores the longest matching prefix snapshot into `seq_slot`: the tail ring or the 128-token
     /// `Arc` block chain, the compressed `KV`/`index_k` sources, and the `DSpark` window state.
+    /// Returns `(restored_len, engram_hist, dspark_seeded_len)` where `dspark_seeded_len` is the
+    /// exact number of contiguous trailing positions (`0..=WINDOW_RING_CAP`) restored in `dsp.window_kv`.
     ///
     /// # Errors
     ///
@@ -671,7 +673,7 @@ impl Gb300ModelRunner {
         seq_slot: usize,
         prompt_tokens: &[u32],
         cache_salt: Option<&str>,
-    ) -> Result<Option<(usize, [i64; 3], bool)>> {
+    ) -> Result<Option<(usize, [i64; 3], usize)>> {
         if !self.is_probe_mode {
             self.flush_async_prefill()?;
         }
@@ -1004,8 +1006,18 @@ impl Gb300ModelRunner {
             *p = if use_tail_ring { 0 } else { best_len };
         }
 
+        let dspark_seeded_len = if !dspark_restored {
+            0
+        } else if use_tail_ring {
+            best_len
+                .saturating_sub(slen.saturating_sub(WINDOW_RING_CAP))
+                .min(WINDOW_RING_CAP)
+        } else {
+            best_len.min(PREFIX_WIN_BLOCK)
+        };
+
         self.stream.sync()?;
-        Ok(Some((best_len, hist, dspark_restored)))
+        Ok(Some((best_len, hist, dspark_seeded_len)))
     }
 
     /// Fast boot warmup: capture ONLY the critical-path `B=1` + `DSpark` `draft`/`B=6` graphs

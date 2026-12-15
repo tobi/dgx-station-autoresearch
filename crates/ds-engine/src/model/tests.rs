@@ -937,3 +937,280 @@
         );
         assert!(max_h_diff <= 5e-2, "final h_norm diverged: {max_h_diff}");
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies both B=1 and B=8 GPU topk isolation invariants across ring wraparound in one test"
+    )]
+    fn dspark_partial_acceptance_topk_isolation_gpu() {
+        let Ok(dev) = Gb300Device::init() else {
+            return;
+        };
+        let stream = dev.create_stream().expect("stream");
+        let win = ds41::SLIDING_WINDOW; // 128
+        let ring = WINDOW_RING_CAP; // 256
+        let block = ds41::DSPARK_BLOCK_SIZE; // 5
+        let row_stride = win + block;
+
+        // 1. Single-stream B=1 invariant: across ring wraparound, for every k_drafts in 1..=5
+        //    and every partial acceptance n_accepted in 0..k_drafts, rejected draft ring slots
+        //    `((pos + n_accepted + 1)..=(pos + k_drafts)) % 256` have ZERO intersection with
+        //    `ds_build_dspark_topk_idxs(next_start_pos = pos + n_accepted)`, and the next step's
+        //    committed token at `new_pos = pos + n_accepted + 1` immediately overwrites the first
+        //    rejected slot!
+        let mut d_start = UvaPinnedBuf::<i32>::alloc(1).expect("d_start");
+        let d_topk = DeviceBuf::<i32>::alloc(block * row_stride).expect("d_topk");
+        let mut h_topk = vec![0i32; block * row_stride];
+        for pos in [1usize, 5, 127, 128, 250, 254, 255, 256, 511, 1024] {
+            for k_drafts in 1..=block {
+                for n_accepted in 0..k_drafts {
+                    let next_start_pos = pos + n_accepted;
+                    let new_pos = pos + n_accepted + 1;
+                    let rejected_slots: Vec<i32> = ((pos + n_accepted + 1)..=(pos + k_drafts))
+                        .map(|p| count_i32(p % ring))
+                        .collect();
+                    assert_eq!(count_i32(new_pos % ring), rejected_slots[0]);
+
+                    d_start.as_mut_slice()[0] = count_i32(next_start_pos);
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    check_cuda(
+                        // SAFETY: live device/UVA buffers sized for `block * (win + block)`.
+                        unsafe {
+                            ffi::ds_build_dspark_topk_idxs(
+                                d_start.as_ptr(),
+                                d_topk.as_ptr().cast_mut(),
+                                count_i32(win),
+                                count_i32(ring),
+                                count_i32(block),
+                                stream.raw(),
+                            )
+                        },
+                        "ds_build_dspark_topk_idxs",
+                    )
+                    .expect("topk kernel");
+                    d_topk.copy_to_host(&mut h_topk, &stream).expect("copy topk");
+                    stream.sync().expect("sync topk");
+
+                    for b_tok in 0..block {
+                        let row = &h_topk[b_tok * row_stride..(b_tok + 1) * row_stride];
+                        for (t, &idx) in row[..win].iter().enumerate() {
+                            let expected = if t <= next_start_pos {
+                                count_i32((next_start_pos - t) % ring)
+                            } else {
+                                -1
+                            };
+                            assert_eq!(idx, expected);
+                            assert!(!rejected_slots.contains(&idx));
+                        }
+                        for j in 0..block {
+                            assert_eq!(row[win + j], count_i32(ring + j));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Multi-stream B=8 batched invariant across ring wraparound.
+        let nb = 8usize;
+        let mut d_batch_start = UvaPinnedBuf::<i32>::alloc(nb).expect("d_batch_start");
+        let d_batch_topk = DeviceBuf::<i32>::alloc(nb * block * row_stride).expect("d_batch_topk");
+        let mut h_batch_topk = vec![0i32; nb * block * row_stride];
+        let stream_cases: [(usize, usize, usize); 8] = [
+            (2, 5, 0),
+            (127, 5, 1),
+            (251, 5, 2),
+            (254, 5, 0),
+            (255, 5, 3),
+            (256, 5, 4),
+            (510, 4, 1),
+            (1023, 5, 2),
+        ];
+        for (s_idx, &(pos, _, n_acc)) in stream_cases.iter().enumerate() {
+            d_batch_start.as_mut_slice()[s_idx] = count_i32(pos + n_acc);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        check_cuda(
+            // SAFETY: live device/UVA buffers sized for `nb * block * (win + block)`.
+            unsafe {
+                ffi::ds_build_dspark_topk_idxs_batch(
+                    d_batch_start.as_ptr(),
+                    d_batch_topk.as_ptr().cast_mut(),
+                    count_i32(win),
+                    count_i32(ring),
+                    count_i32(block),
+                    count_i32(nb),
+                    stream.raw(),
+                )
+            },
+            "ds_build_dspark_topk_idxs_batch",
+        )
+        .expect("batch topk kernel");
+        d_batch_topk
+            .copy_to_host(&mut h_batch_topk, &stream)
+            .expect("copy batch topk");
+        stream.sync().expect("sync batch topk");
+
+        for (s_idx, &(pos, k_drafts, n_acc)) in stream_cases.iter().enumerate() {
+            let next_start_pos = pos + n_acc;
+            let rejected: Vec<i32> = ((pos + n_acc + 1)..=(pos + k_drafts))
+                .map(|p| count_i32(p % ring))
+                .collect();
+            for j_tok in 0..block {
+                let row = &h_batch_topk[(s_idx * block + j_tok) * row_stride
+                    ..(s_idx * block + j_tok + 1) * row_stride];
+                for (t, &idx) in row[..win].iter().enumerate() {
+                    let expected = if t <= next_start_pos {
+                        count_i32((next_start_pos - t) % ring)
+                    } else {
+                        -1
+                    };
+                    assert_eq!(idx, expected);
+                    assert!(!rejected.contains(&idx));
+                }
+                for j in 0..block {
+                    assert_eq!(row[win + j], count_i32(ring + s_idx * block + j));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end GPU MXFP8 ring scatter sequence: k=0 priming -> k=5 partial accept -> overwrite"
+    )]
+    fn dspark_k0_priming_and_rejected_tail_overwrite_gpu() {
+        let Ok(dev) = Gb300Device::init() else {
+            return;
+        };
+        let stream = dev.create_stream().expect("stream");
+        let ring = WINDOW_RING_CAP; // 256
+        let head_dim = ds41::HEAD_DIM;
+        let rope_dim = ds41::QK_ROPE_HEAD_DIM;
+        let mut d_win = DeviceBuf::<u8>::alloc(ring * WIN_KV_BYTES).expect("d_win");
+        d_win.zero_async(&stream).expect("zero d_win");
+        let mut d_kv_norm = DeviceBuf::<u16>::alloc(head_dim).expect("d_kv_norm");
+        let ones = vec![bf16::from_f32(1.0).to_bits(); head_dim];
+        d_kv_norm.copy_from_host(&ones, &stream).expect("copy kv_norm");
+        let mut d_rope = DeviceBuf::<f32>::alloc(512 * rope_dim).expect("d_rope");
+        let mut rope_host = vec![0.0f32; 512 * rope_dim];
+        for p in 0..512 {
+            for i in 0..(rope_dim / 2) {
+                rope_host[p * rope_dim + 2 * i] = 1.0; // cos = 1, sin = 0
+            }
+        }
+        d_rope.copy_from_host(&rope_host, &stream).expect("copy rope");
+
+        let mut d_raw = DeviceBuf::<u16>::alloc(6 * head_dim).expect("d_raw");
+        let mut d_pos = UvaPinnedBuf::<i32>::alloc(6).expect("d_pos");
+        let mut d_slots = UvaPinnedBuf::<i32>::alloc(6).expect("d_slots");
+        d_slots.as_mut_slice().fill(0);
+
+        // Step A: k = 0 plain fallback priming at pos = 254.
+        let plain_val = vec![bf16::from_f32(1.5).to_bits(); 6 * head_dim];
+        d_raw.copy_from_host(&plain_val, &stream).expect("copy plain");
+        d_pos.as_mut_slice()[0] = 254;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        check_cuda(
+            // SAFETY: live device/UVA buffers sized for b=1 scatter into 256-slot MXFP8 ring.
+            unsafe {
+                ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
+                    d_raw.as_ptr(),
+                    count_i32(head_dim),
+                    d_kv_norm.as_ptr(),
+                    d_rope.as_ptr(),
+                    d_pos.as_ptr(),
+                    d_slots.as_ptr(),
+                    d_win.as_ptr().cast_mut(),
+                    count_i32(ring),
+                    1,
+                    count_i32(head_dim),
+                    count_i32(rope_dim),
+                    ds41::RMS_NORM_EPS,
+                    stream.raw(),
+                )
+            },
+            "scatter_plain_k0",
+        )
+        .expect("scatter k=0");
+        stream.sync().expect("sync k=0 before rewriting UVA d_pos");
+
+        // Step B: k = 5 speculative verify at pos = 255..=260; only 255, 256, 257 accepted!
+        let mut ver_raw = vec![0u16; 6 * head_dim];
+        for j in 0..6 {
+            let v = if j < 3 { 2.0 + size_f32(j) } else { -7.5 };
+            ver_raw[j * head_dim..(j + 1) * head_dim].fill(bf16::from_f32(v).to_bits());
+            d_pos.as_mut_slice()[j] = 255 + count_i32(j);
+        }
+        d_raw.copy_from_host(&ver_raw, &stream).expect("copy ver");
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        check_cuda(
+            // SAFETY: live device/UVA buffers sized for b=6 scatter into 256-slot MXFP8 ring.
+            unsafe {
+                ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
+                    d_raw.as_ptr(),
+                    count_i32(head_dim),
+                    d_kv_norm.as_ptr(),
+                    d_rope.as_ptr(),
+                    d_pos.as_ptr(),
+                    d_slots.as_ptr(),
+                    d_win.as_ptr().cast_mut(),
+                    count_i32(ring),
+                    6,
+                    count_i32(head_dim),
+                    count_i32(rope_dim),
+                    ds41::RMS_NORM_EPS,
+                    stream.raw(),
+                )
+            },
+            "scatter_verify_b6",
+        )
+        .expect("scatter b=6");
+
+        let mut h_win_after_verify = vec![0u8; ring * WIN_KV_BYTES];
+        d_win.copy_to_host(&mut h_win_after_verify, &stream).expect("copy win");
+        stream.sync().expect("sync win");
+        for slot in [254usize, 255, 0, 1] {
+            let row = &h_win_after_verify[slot * WIN_KV_BYTES..(slot + 1) * WIN_KV_BYTES];
+            assert!(row.iter().any(|&b| b != 0), "committed slot {slot} must be populated");
+        }
+        let rejected_slot_2_before =
+            h_win_after_verify[2 * WIN_KV_BYTES..3 * WIN_KV_BYTES].to_vec();
+
+        // Step C: Next step at new_pos = 258 immediately overwrites rejected slot 2 (258 % 256).
+        let next_val = vec![bf16::from_f32(3.25).to_bits(); 6 * head_dim];
+        d_raw.copy_from_host(&next_val, &stream).expect("copy next");
+        d_pos.as_mut_slice()[0] = 258;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        check_cuda(
+            // SAFETY: live device/UVA buffers sized for b=1 scatter into 256-slot MXFP8 ring.
+            unsafe {
+                ffi::ds_kv_norm_rope_scatter_strided_mxfp8(
+                    d_raw.as_ptr(),
+                    count_i32(head_dim),
+                    d_kv_norm.as_ptr(),
+                    d_rope.as_ptr(),
+                    d_pos.as_ptr(),
+                    d_slots.as_ptr(),
+                    d_win.as_ptr().cast_mut(),
+                    count_i32(ring),
+                    1,
+                    count_i32(head_dim),
+                    count_i32(rope_dim),
+                    ds41::RMS_NORM_EPS,
+                    stream.raw(),
+                )
+            },
+            "scatter_overwrite_rejected",
+        )
+        .expect("scatter overwrite");
+        let mut h_win_after_next = vec![0u8; ring * WIN_KV_BYTES];
+        d_win.copy_to_host(&mut h_win_after_next, &stream).expect("copy win2");
+        stream.sync().expect("sync win2");
+        assert_ne!(
+            &h_win_after_next[2 * WIN_KV_BYTES..3 * WIN_KV_BYTES],
+            rejected_slot_2_before.as_slice(),
+            "next committed token at pos=258 must immediately overwrite rejected ring slot 2"
+        );
+    }

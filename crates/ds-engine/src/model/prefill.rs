@@ -180,7 +180,10 @@ impl Gb300ModelRunner {
             None
         };
 
-        if seed_dspark {
+        // On `is_final` with `k <= 16`, `forward_real_step` already overlapped `dspark_seed_kv` on
+        // `aux_stream` behind Layer 39 `lm_head` (`batch_size_overlaps_dspark_seed(k)`), so skip
+        // the duplicate `dspark_seed_kv` launch!
+        if seed_dspark && !(is_final && super::batch_size_overlaps_dspark_seed(k)) {
             self.dspark_seed_kv(seq_slot, count_i32(start_pos), k)?;
         }
         Ok((pred_tok, cur_h))
@@ -237,6 +240,7 @@ impl Gb300ModelRunner {
             start_pos + k,
             self.scratch.max_seq_len
         );
+        self.flush_pending_dspark_seed()?;
         self.ensure_kv_pages_writable_range(seq_slot_u, start_pos, start_pos + k)?;
 
         // Commit any background hot-swaps completed before this chunk so expert tables stay consistent.
@@ -2201,6 +2205,7 @@ impl Gb300ModelRunner {
             start_pos + total_k,
             self.scratch.max_seq_len
         );
+        self.flush_pending_dspark_seed()?;
         self.ensure_kv_pages_writable_range(seq_slot_u, start_pos, start_pos + total_k)?;
 
         if !self.pending_swaps.is_empty() {
@@ -4482,8 +4487,6 @@ impl Gb300ModelRunner {
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, total_budget);
 
         let mut max_extra: Vec<usize> = Vec::with_capacity(nb);
-        let vocab = ds41::VOCAB_SIZE;
-        let k_prob_draft = ds41::DSPARK_BLOCK_SIZE; // 5 (fixed stride in 8x5 draft_logits_batch)
         for it in items.iter() {
             let room = self.scratch.max_seq_len.saturating_sub(it.pos + 1);
             ensure!(it.pos > 0 && room >= 1);
@@ -4597,8 +4600,33 @@ impl Gb300ModelRunner {
             .iter()
             .enumerate()
             .any(|(s_idx, it)| it.temperature > 1e-4 && verify_lens[s_idx] > 1);
+        let mut batch_reject_rows = Vec::new();
+        if any_stochastic_reject {
+            let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+            let p = dsp.d_reject_params.as_mut_slice();
+            for (s_idx, it) in items.iter_mut().enumerate() {
+                let k_s = verify_lens[s_idx] - 1;
+                if it.temperature > 1e-4 && k_s >= 1 {
+                    let base = s_idx * 8;
+                    p[base] = it.temperature;
+                    p[base + 1] = it.top_p;
+                    for i in 0..5 {
+                        p[base + 2 + i] = next_uniform_f32(&mut it.rng_state);
+                    }
+                    p[base + 7] = next_uniform_f32(&mut it.rng_state);
+                    batch_reject_rows.push(super::decode::BatchRejectRow {
+                        stream_idx: s_idx,
+                        row_off: row_offsets[s_idx],
+                        k_steps: k_s,
+                    });
+                }
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        }
         let mut step_rng = items.first().map_or(0u64, |it| it.rng_state);
         let target_preds = if any_stochastic_reject {
+            // Enqueues `ds_dspark_reject_sample_k_reuse_f32` directly behind Layer 39 `lm_head`
+            // (and overlapped `aux_stream` DSpark KV seeding) in ONE single `self.stream.sync()`!
             self.forward_real_step_full_logits(
                 &verify_tids,
                 &verify_pos,
@@ -4607,6 +4635,7 @@ impl Gb300ModelRunner {
                 &row_temps,
                 &row_top_ps,
                 &mut step_rng,
+                &batch_reject_rows,
             )?
         } else {
             self.forward_real_step(
@@ -4627,52 +4656,6 @@ impl Gb300ModelRunner {
             && let Some(first) = items.first_mut()
         {
             first.rng_state = step_rng;
-        }
-
-        // Batch all stochastic rejection-sampling launches (for sequences with k_s >= 1) in ONE sync.
-        if any_stochastic_reject {
-            let dsp = self.dspark.as_mut().context("dspark not loaded")?;
-            let p = dsp.d_reject_params.as_mut_slice();
-            for (s_idx, it) in items.iter_mut().enumerate() {
-                if it.temperature > 1e-4 && verify_lens[s_idx] > 1 {
-                    let base = s_idx * 8;
-                    p[base] = it.temperature;
-                    p[base + 1] = it.top_p;
-                    for i in 0..5 {
-                        p[base + 2 + i] = next_uniform_f32(&mut it.rng_state);
-                    }
-                    p[base + 7] = next_uniform_f32(&mut it.rng_state);
-                }
-            }
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-            for (s_idx, it) in items.iter().enumerate() {
-                let k_s = verify_lens[s_idx] - 1;
-                if it.temperature > 1e-4 && k_s >= 1 {
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                        )]
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_dspark_reject_sample_k_reuse_f32(
-                                self.scratch.logits.as_ptr().add(row_offsets[s_idx] * vocab),
-                                dsp.draft_logits_batch.as_ptr().add(s_idx * k_prob_draft * vocab),
-                                dsp.d_batch_draft_ids.as_ptr().add(s_idx * k_prob_draft),
-                                dsp.d_reject_params.as_ptr().add(s_idx * 8),
-                                dsp.d_reject_tokens.as_mut_ptr().add(s_idx * 6),
-                                dsp.d_reject_count.as_mut_ptr().add(s_idx),
-                                count_i32(k_s),
-                                count_i32(12 + s_idx * k_prob_draft),
-                                count_i32(vocab),
-                                self.stream.raw(),
-                            )
-                        },
-                        "ds_dspark_reject_sample_k_reuse_f32",
-                    )?;
-                }
-            }
-            self.stream.sync()?;
         }
 
         let mut results = Vec::with_capacity(nb);

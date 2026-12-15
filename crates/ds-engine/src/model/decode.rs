@@ -13,6 +13,15 @@ enum LogitRequirement {
     RequireFull,
 }
 
+/// Descriptor for one stochastic stream's on-GPU `DSpark` rejection-sampling kernel enqueued
+/// directly behind `lm_head` on `self.stream` (eliminating a second CPU-GPU `stream.sync()`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BatchRejectRow {
+    pub(super) stream_idx: usize,
+    pub(super) row_off: usize,
+    pub(super) k_steps: usize,
+}
+
 impl Gb300ModelRunner {
     /// Zero-stall 2-phase async DMA hot-swap promotion (hardware Copy Engine, ZERO D2H, ZERO CPU memcpy,
     /// ZERO CUDA Graph recapture, ZERO H2D Copy-Engine head-of-line blocking, 100% bit-exact!).
@@ -555,11 +564,12 @@ impl Gb300ModelRunner {
     }
 
     /// Variant of [`Self::forward_real_step`] that guarantees full-vocab `scratch.logits` are
-    /// written (disabling progressive `lm_head` even when `temperatures` are all `0.0`), required
-    /// by batched `DSpark` stochastic rejection sampling.
+    /// written (disabling progressive `lm_head` even when `temperatures` are all `0.0`), and
+    /// optionally enqueues batched `DSpark` stochastic rejection-sampling kernels on `self.stream`
+    /// BEFORE `self.stream.sync()` so `B=2..=8` stochastic verify completes in ONE host round-trip!
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors `forward_real_step` for callers that need full-vocab logits in `scratch.logits`"
+        reason = "mirrors `forward_real_step` plus the per-stream rejection descriptors for single-sync batched verify"
     )]
     pub(super) fn forward_real_step_full_logits(
         &mut self,
@@ -570,6 +580,7 @@ impl Gb300ModelRunner {
         temperatures: &[f32],
         top_ps: &[f32],
         rng_state: &mut u64,
+        batch_reject_rows: &[BatchRejectRow],
     ) -> Result<Vec<u32>> {
         let mut per_row = vec![0u64; token_ids.len()];
         for r in &mut per_row {
@@ -584,6 +595,7 @@ impl Gb300ModelRunner {
             top_ps,
             &mut per_row,
             LogitRequirement::RequireFull,
+            batch_reject_rows,
             || {},
         )
     }
@@ -676,6 +688,7 @@ impl Gb300ModelRunner {
             top_ps,
             rng_states,
             LogitRequirement::Auto,
+            &[],
             post_step_hook,
         )
     }
@@ -698,6 +711,7 @@ impl Gb300ModelRunner {
         top_ps: &[f32],
         rng_states: &mut [u64],
         logit_req: LogitRequirement,
+        batch_reject_rows: &[BatchRejectRow],
         post_step_hook: F,
     ) -> Result<Vec<u32>> {
         ensure!(
@@ -888,6 +902,44 @@ impl Gb300ModelRunner {
                     };
                     check_cuda(rc_s, "ds_sample_top_p_f32")?;
                 }
+                if !batch_reject_rows.is_empty() {
+                    let dsp = self.dspark.as_ref().context("dspark not loaded")?;
+                    let k_prob_draft = ds41::DSPARK_BLOCK_SIZE;
+                    for row in batch_reject_rows {
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "offset arithmetic and launcher are one stream-ordered step"
+                            )]
+                            // SAFETY: live HBM/UVA slabs owned by `self` and sized for `B <= 8, k <= 5`.
+                            unsafe {
+                                ffi::ds_dspark_reject_sample_k_reuse_f32(
+                                    self.scratch.logits.as_ptr().add(row.row_off * vocab),
+                                    dsp.draft_logits_batch
+                                        .as_ptr()
+                                        .add(row.stream_idx * k_prob_draft * vocab),
+                                    dsp.d_batch_draft_ids
+                                        .as_ptr()
+                                        .add(row.stream_idx * k_prob_draft),
+                                    dsp.d_reject_params.as_ptr().add(row.stream_idx * 8),
+                                    dsp.d_reject_tokens
+                                        .as_ptr()
+                                        .cast_mut()
+                                        .add(row.stream_idx * 6),
+                                    dsp.d_reject_count
+                                        .as_ptr()
+                                        .cast_mut()
+                                        .add(row.stream_idx),
+                                    count_i32(row.k_steps),
+                                    count_i32(12 + row.stream_idx * k_prob_draft),
+                                    count_i32(vocab),
+                                    s,
+                                )
+                            },
+                            "ds_dspark_reject_sample_k_reuse_f32",
+                        )?;
+                    }
+                }
                 let _ = self.stream.is_idle();
             }
             // Overlap previous-step CPU post-processing (token channel delivery, metrics, stats)
@@ -969,6 +1021,45 @@ impl Gb300ModelRunner {
                 if !is_greedy {
                     let mut tmp = vec![0u32; b];
                     self.sample_logits_on_gpu(b, temperatures, top_ps, rng_states, &mut tmp)?;
+                }
+                if !batch_reject_rows.is_empty() {
+                    let dsp = self.dspark.as_ref().context("dspark not loaded")?;
+                    let k_prob_draft = ds41::DSPARK_BLOCK_SIZE;
+                    for row in batch_reject_rows {
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "offset arithmetic and launcher are one stream-ordered step"
+                            )]
+                            // SAFETY: live HBM/UVA slabs owned by `self` and sized for `B <= 8, k <= 5`.
+                            unsafe {
+                                ffi::ds_dspark_reject_sample_k_reuse_f32(
+                                    self.scratch.logits.as_ptr().add(row.row_off * vocab),
+                                    dsp.draft_logits_batch
+                                        .as_ptr()
+                                        .add(row.stream_idx * k_prob_draft * vocab),
+                                    dsp.d_batch_draft_ids
+                                        .as_ptr()
+                                        .add(row.stream_idx * k_prob_draft),
+                                    dsp.d_reject_params.as_ptr().add(row.stream_idx * 8),
+                                    dsp.d_reject_tokens
+                                        .as_ptr()
+                                        .cast_mut()
+                                        .add(row.stream_idx * 6),
+                                    dsp.d_reject_count
+                                        .as_ptr()
+                                        .cast_mut()
+                                        .add(row.stream_idx),
+                                    count_i32(row.k_steps),
+                                    count_i32(12 + row.stream_idx * k_prob_draft),
+                                    count_i32(vocab),
+                                    s,
+                                )
+                            },
+                            "ds_dspark_reject_sample_k_reuse_f32",
+                        )?;
+                    }
+                    self.stream.sync()?;
                 }
             }
         }

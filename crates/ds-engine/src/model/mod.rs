@@ -1919,7 +1919,7 @@ pub const fn batch_size_overlaps_dspark_seed(b: usize) -> bool {
 ///   `dspark_seed_kv` for `step_batch_tokens` (`1..=16`), keeping `DSpark`'s 3-layer sliding-window
 ///   KV exact across PLD -> `DSpark` and plain -> `DSpark` transitions.
 /// - An unsynced slot (`DsparkAvailability::Unavailable`) NEVER flips to `true` from a single
-///   decode/PLD step (the full 512-token sliding window must be seeded during prefill/restore).
+///   decode/PLD step (the full 128-token sliding window must be seeded during prefill/restore).
 #[inline]
 #[must_use]
 pub const fn update_dspark_sync_after_step(
@@ -1928,6 +1928,186 @@ pub const fn update_dspark_sync_after_step(
 ) -> bool {
     matches!(prev, crate::dspark_control::DsparkAvailability::Ready)
         && batch_size_overlaps_dspark_seed(step_batch_tokens)
+}
+
+/// Exact per-slot contiguous trailing `DSpark` sliding-window KV coverage (`0..=WINDOW_RING_CAP`).
+///
+/// Tracks how many contiguous trailing positions `[pos - seeded_len .. pos)` are currently valid
+/// in `dsp.window_kv[slot]`, so partial-prefix resumptions, dynamic `shared_target` changes,
+/// `WindowBlock` captures (`PREFIX_WIN_BLOCK = 128`), tail-ring snapshots (`WINDOW_RING_CAP = 256`),
+/// and `k = 0` plain-fallback decode steps never save or read unseeded drafter KV rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DsparkSlotWindowState {
+    seeded_len: usize,
+}
+
+impl DsparkSlotWindowState {
+    /// Creates an empty (unseeded) window tracker.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { seeded_len: 0 }
+    }
+
+    /// Number of contiguous trailing positions currently valid in `dsp.window_kv[slot]`.
+    #[inline]
+    #[must_use]
+    pub const fn seeded_len(self) -> usize {
+        self.seeded_len
+    }
+
+    /// Resets the slot's drafter window state when admitting a fresh request.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.seeded_len = 0;
+    }
+
+    /// Sets contiguous trailing coverage after `restore_prefix_snapshot`.
+    #[inline]
+    pub fn on_prefix_restore(&mut self, restored_seeded_len: usize) {
+        self.seeded_len = if restored_seeded_len > WINDOW_RING_CAP {
+            WINDOW_RING_CAP
+        } else {
+            restored_seeded_len
+        };
+    }
+
+    /// Advances contiguous trailing coverage after a prefill chunk of `chunk_len` tokens where the
+    /// trailing `seeded_tail_len` tokens (`0..=chunk_len`) were seeded into `dsp.window_kv`.
+    #[inline]
+    pub fn on_prefill_chunk(&mut self, chunk_len: usize, seeded_tail_len: usize) {
+        if seeded_tail_len == 0 {
+            self.seeded_len = 0;
+        } else if seeded_tail_len >= chunk_len {
+            let next = self.seeded_len.saturating_add(chunk_len);
+            self.seeded_len = if next > WINDOW_RING_CAP {
+                WINDOW_RING_CAP
+            } else {
+                next
+            };
+        } else {
+            self.seeded_len = if seeded_tail_len > WINDOW_RING_CAP {
+                WINDOW_RING_CAP
+            } else {
+                seeded_tail_len
+            };
+        }
+    }
+
+    /// Updates contiguous trailing coverage after a decode/verify step of `step_batch_tokens`
+    /// total tokens that committed `committed_tokens` tokens for this slot.
+    ///
+    /// When `dspark_loaded == DsparkAvailability::Ready` and
+    /// `batch_size_overlaps_dspark_seed(step_batch_tokens)` (`1..=16`), Layer 39 overlapped
+    /// `dspark_seed_kv` on `aux_stream` behind `lm_head`, priming every committed token even
+    /// across `k = 0` plain fallback and CPU PLD rounds. When `step_batch_tokens > 16` or
+    /// `DSpark` is absent, a gap opens at the tail and coverage resets to `0`.
+    #[inline]
+    pub fn on_decode_step(
+        &mut self,
+        step_batch_tokens: usize,
+        committed_tokens: usize,
+        dspark_loaded: crate::dspark_control::DsparkAvailability,
+    ) {
+        if matches!(dspark_loaded, crate::dspark_control::DsparkAvailability::Ready)
+            && batch_size_overlaps_dspark_seed(step_batch_tokens)
+        {
+            let next = self.seeded_len.saturating_add(committed_tokens);
+            self.seeded_len = if next > WINDOW_RING_CAP {
+                WINDOW_RING_CAP
+            } else {
+                next
+            };
+        } else {
+            self.seeded_len = 0;
+        }
+    }
+
+    /// Returns `true` when `dsp.window_kv[slot]` holds the full `SLIDING_WINDOW` (or full prompt
+    /// when `pos < SLIDING_WINDOW`) required for `DSpark` speculative decode at `pos`.
+    #[inline]
+    #[must_use]
+    pub const fn is_decode_ready(self, pos: usize) -> bool {
+        let need = if pos < ds41::SLIDING_WINDOW {
+            pos
+        } else {
+            ds41::SLIDING_WINDOW
+        };
+        pos > 0 && self.seeded_len >= need
+    }
+
+    /// Returns `true` when the trailing 128-token `WindowBlock` ending at `end_pos` is completely
+    /// seeded in `dsp.window_kv[slot]`.
+    #[inline]
+    #[must_use]
+    pub const fn can_capture_window_block(self, end_pos: usize) -> bool {
+        end_pos >= PREFIX_WIN_BLOCK && self.seeded_len >= PREFIX_WIN_BLOCK
+    }
+
+    /// Returns `true` when the full 256-slot tail ring (or full prefix when `snap_len < 256`)
+    /// is completely seeded in `dsp.window_kv[slot]` for `save_prefix_snapshot`.
+    #[inline]
+    #[must_use]
+    pub const fn can_save_tail_snapshot(self, snap_len: usize) -> bool {
+        let need = if snap_len < WINDOW_RING_CAP {
+            snap_len
+        } else {
+            WINDOW_RING_CAP
+        };
+        snap_len > 0 && self.seeded_len >= need
+    }
+}
+
+/// Computes how many trailing tokens of a prefill chunk `[start_pos .. start_pos + k)` are
+/// seeded into `dsp.window_kv` (single source of truth shared by small/large/group prefill and
+/// the scheduler's `DsparkSlotWindowState` tracker).
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the prefill chunk planner inputs so runner and scheduler never drift"
+)]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "boolean flags mirror the prefill chunk dispatch conditions (is_final, has_dspark, is_large_path, in_warmup)"
+)]
+pub fn prefill_chunk_dspark_seeded_tail(
+    start_pos: usize,
+    k: usize,
+    prompt_len: usize,
+    is_final: bool,
+    shared_target: Option<usize>,
+    n_layers: usize,
+    has_dspark: bool,
+    is_large_path: bool,
+    strip_m: usize,
+    in_warmup: bool,
+) -> usize {
+    if !has_dspark || k == 0 {
+        return 0;
+    }
+    if !is_large_path {
+        let seed_dspark =
+            is_final || prefill_chunk_needs_dspark_seed(start_pos, k, prompt_len, shared_target);
+        return if seed_dspark { k } else { 0 };
+    }
+    let yoco = prefill_yoco_decoder_window(
+        start_pos,
+        k,
+        prompt_len,
+        is_final,
+        shared_target,
+        n_layers,
+    );
+    let encoder_only = yoco.active_layers <= ENC_SWA_LAYERS && n_layers > ENC_SWA_LAYERS;
+    let need_dspark = !encoder_only
+        && (in_warmup
+            || is_final
+            || prefill_chunk_needs_dspark_seed(start_pos, k, prompt_len, shared_target));
+    if !need_dspark {
+        return 0;
+    }
+    let dspark_cap = if yoco.dec_k > 0 { yoco.dec_k } else { k };
+    dspark_cap.min(PREFILL_DSPARK_TAIL_M.min(strip_m))
 }
 
 /// Input descriptor for one sequence participating in `DSpark` or CPU PLD decode (`B = 1..=8`).
@@ -2513,6 +2693,7 @@ pub(crate) fn prefill_chunk_needs_dspark_seed(
 /// Whether the entire 128-token `WindowBlock` `[end_pos - 128 .. end_pos)` has valid `DSpark` KV
 /// seeded in `dsp.window_kv` (so `capture_prefill_window_block` never copies unseeded state and
 /// skips wasted `cudaHostAlloc` + D2H traffic on unseeded blocks).
+#[cfg(test)]
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
@@ -2547,6 +2728,13 @@ enum IdleWarmupTask {
     DecodeGraph(usize),
     PrefillSmallGraph(usize),
     PrefillLargeStrip(usize),
+}
+
+/// Whether an asynchronous `dspark_seed_kv` graph launch is currently in flight on `self.stream`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsyncDsparkSeedState {
+    Idle,
+    InFlight,
 }
 
 /// Real DeepSeek-V4.1-Flash-1214 runner on NVIDIA GB300 SM103.
@@ -2653,6 +2841,9 @@ pub struct Gb300ModelRunner {
     /// asynchronously on `main_stream`/`swap_stream`; must be flushed before switching lanes to
     /// decode, hot-swap, or prefix snapshot (verified by `specs/Gb300Engine.tla`).
     prefill_async_in_flight: bool,
+    /// Tracks whether an asynchronous `dspark_seed_kv` graph launch (from a non-final small
+    /// prefill chunk or warmup) has not yet been synchronized on `self.stream`.
+    dspark_seed_state: AsyncDsparkSeedState,
     /// Optional lock-free telemetry metrics handle for live flight-recorder & stall watchdog.
     metrics: Option<Arc<EngineMetrics>>,
     /// Loads and runs without touching the hot-expert traffic cache.
@@ -3678,6 +3869,7 @@ impl Gb300ModelRunner {
             win_bounce: None,
             prefix_bounce_u8: None,
             prefill_async_in_flight: false,
+            dspark_seed_state: AsyncDsparkSeedState::Idle,
             metrics: None,
             is_probe_mode: true,
             in_warmup: false,
@@ -4058,6 +4250,7 @@ impl Gb300ModelRunner {
             win_bounce,
             prefix_bounce_u8,
             prefill_async_in_flight: false,
+            dspark_seed_state: AsyncDsparkSeedState::Idle,
             metrics: None,
             is_probe_mode: false,
             in_warmup: false,
@@ -4076,19 +4269,52 @@ impl Gb300ModelRunner {
         self.metrics = Some(metrics);
     }
 
-    /// Synchronize any in-flight asynchronous intermediate prefill chunk (`!is_final`) before
-    /// switching lanes to batched decode, `DSpark`-5, async hot-swap, or prefix snapshot operations.
+    /// Synchronize any in-flight asynchronous `dspark_seed_kv` graph launch on `self.stream`
+    /// before overwriting `d_seed_{pos,slots}`, resuming prefill, drafting, or saving/restoring
+    /// a prefix snapshot. No-op when `dspark_seed_kv` was not left in flight (including all
+    /// decode/verify paths that overlap seeding on `aux_stream` behind Layer 39 `lm_head`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the CUDA stream synchronization error if syncing fails.
+    pub fn flush_pending_dspark_seed(&mut self) -> Result<()> {
+        if self.dspark_seed_state == AsyncDsparkSeedState::Idle {
+            return Ok(());
+        }
+        self.stream.sync()?;
+        self.dspark_seed_state = AsyncDsparkSeedState::Idle;
+        Ok(())
+    }
+
+    /// Returns whether large-chunk `PrefillScratch` is allocated on this runner.
+    #[inline]
+    #[must_use]
+    pub fn has_prefill_scratch(&self) -> bool {
+        self.prefill_scratch.is_some()
+    }
+
+    /// Returns the attention/DSpark strip size (`strip_m`) for large-chunk prefill (`0` if unallocated).
+    #[inline]
+    #[must_use]
+    pub fn prefill_strip_m(&self) -> usize {
+        self.prefill_scratch.as_ref().map_or(0, |ps| ps.strip_m)
+    }
+
+    /// Synchronize any in-flight asynchronous intermediate prefill chunk (`!is_final`) and any
+    /// pending trailing `dspark_seed_kv` launch before switching lanes to batched decode,
+    /// `DSpark`-5, async hot-swap, or prefix snapshot operations.
     /// No-op when consecutive large prefill chunks pipeline back-to-back or when already synced.
     /// # Errors
     ///
     /// Propagates the devic, allocator, or shape error of the operation described above.
     pub fn flush_async_prefill(&mut self) -> Result<()> {
         if !self.prefill_async_in_flight {
-            return Ok(());
+            return self.flush_pending_dspark_seed();
         }
         let fg = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::FlushAsyncPrefill, 0);
         fg.set_subop(FlightSubop::StreamSync);
         self.stream.sync()?;
+        self.dspark_seed_state = AsyncDsparkSeedState::Idle;
         if let Some(ref mut ps) = self.prefill_scratch {
             for bank in &mut ps.input_banks {
                 bank.in_flight = false;

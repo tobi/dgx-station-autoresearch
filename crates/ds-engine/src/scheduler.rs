@@ -46,8 +46,8 @@ use crate::metrics::{EngineMetrics, RequestCompletion};
 use crate::nums::{count_i32, idx_usize, size_f64, total_u64, wide_f64};
 use crate::dspark_control::DsparkAvailability;
 use crate::model::{
-    DsparkBatchItem, GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS,
-    WINDOW_RING_CAP, init_rng_state, prefill_block_has_dspark_seed, update_dspark_sync_after_step,
+    DsparkBatchItem, DsparkSlotWindowState, GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner,
+    MAX_RUNNER_TOKENS, init_rng_state, prefill_chunk_dspark_seeded_tail,
 };
 use crate::suffix_draft::SuffixDrafter;
 
@@ -671,7 +671,7 @@ impl EngineHandle {
                 let mut free_slots: VecDeque<usize> = (0..max_batch).collect();
                 let mut reserved_decode_blocks: usize = 0;
                 let mut step_arena = BumpArena::new(4 * 1024 * 1024);
-                let mut slot_dspark_synced = [false; MAX_RUNNER_TOKENS];
+                let mut slot_dspark_win = [DsparkSlotWindowState::new(); MAX_RUNNER_TOKENS];
                 let mut slot_dspark_steps = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_accepted = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_us = [[0u64; 3]; MAX_RUNNER_TOKENS];
@@ -801,7 +801,7 @@ impl EngineHandle {
                             // 1. Try restoring any newly admitted sequence (prefill_idx == 0) from Grace-UVA prefix cache
                             for seq in &mut active {
                                 if seq.prefill_idx == 0 && seq.pos == 0 {
-                                    slot_dspark_synced[seq.seq_slot] = false;
+                                    slot_dspark_win[seq.seq_slot].reset();
                                     slot_dspark_steps[seq.seq_slot] = 0;
                                     slot_dspark_accepted[seq.seq_slot] = 0;
                                     slot_dspark_us[seq.seq_slot] = [0; 3];
@@ -810,7 +810,7 @@ impl EngineHandle {
                                     } else {
                                         None
                                     };
-                                    if let Ok(Some((restored_len, hist, dspark_restored))) =
+                                    if let Ok(Some((restored_len, hist, dspark_seeded_len))) =
                                         r.restore_prefix_snapshot(
                                             seq.seq_slot,
                                             &seq.req.prompt_tokens,
@@ -821,7 +821,10 @@ impl EngineHandle {
                                         seq.pos = restored_len;
                                         seq.engram_hist = hist;
                                         seq.cached_tokens = restored_len;
-                                        slot_dspark_synced[seq.seq_slot] = dspark_restored;
+                                        slot_dspark_win[seq.seq_slot]
+                                            .on_prefix_restore(dspark_seeded_len);
+                                        let dspark_restored = slot_dspark_win[seq.seq_slot]
+                                            .is_decode_ready(restored_len);
                                         if let Some(t0) = trace_pr_t0 {
                                             crate::trace_dump::record_engine_step(&
                                                 crate::trace_dump::StepTraceEvent {
@@ -1045,14 +1048,54 @@ impl EngineHandle {
                                         active[p_idx].prefill_idx = new_pos;
                                         active[p_idx].pos = new_pos;
                                         active[p_idx].engram_hist = new_hist;
-                                        if k <= 16 && new_pos.is_multiple_of(128) && new_pos < plen {
-                                            let capture_mtp = prefill_block_has_dspark_seed(
-                                                new_pos,
+                                        // Update exact contiguous trailing DSpark KV window coverage
+                                        // from the chunks actually executed by the runner.
+                                        let has_ps = r.has_prefill_scratch();
+                                        let strip_m = r.prefill_strip_m();
+                                        let n_layers = r.num_layers();
+                                        let has_dsp = r.has_dspark();
+                                        let has_img = !active[p_idx].encoded_images.is_empty();
+                                        if is_group_dispatch {
+                                            let mut c_pos = cur;
+                                            let g_len = group_plan.len();
+                                            for (gi, cg) in group_plan.iter().enumerate() {
+                                                let is_final_g = is_final && gi + 1 == g_len;
+                                                let is_large = has_ps && (cg.len >= 64 || has_img);
+                                                let seeded = prefill_chunk_dspark_seeded_tail(
+                                                    c_pos,
+                                                    cg.len,
+                                                    plen,
+                                                    is_final_g,
+                                                    target,
+                                                    n_layers,
+                                                    has_dsp,
+                                                    is_large,
+                                                    strip_m,
+                                                    false,
+                                                );
+                                                slot_dspark_win[slot_u]
+                                                    .on_prefill_chunk(cg.len, seeded);
+                                                c_pos += cg.len;
+                                            }
+                                        } else {
+                                            let is_large = has_ps && (k >= 64 || has_img);
+                                            let seeded = prefill_chunk_dspark_seeded_tail(
+                                                cur,
+                                                k,
                                                 plen,
+                                                is_final,
                                                 target,
-                                                active[p_idx].cached_tokens,
-                                                slot_dspark_synced[slot_u],
+                                                n_layers,
+                                                has_dsp,
+                                                is_large,
+                                                strip_m,
+                                                false,
                                             );
+                                            slot_dspark_win[slot_u].on_prefill_chunk(k, seeded);
+                                        }
+                                        if k <= 16 && new_pos.is_multiple_of(128) && new_pos < plen {
+                                            let capture_mtp = slot_dspark_win[slot_u]
+                                                .can_capture_window_block(new_pos);
                                             let _ = r.capture_prefill_window_block(
                                                 slot_u,
                                                 new_pos,
@@ -1061,10 +1104,8 @@ impl EngineHandle {
                                         }
                                         if target == Some(new_pos) && new_pos >= 64 {
                                             let snap_len = new_pos;
-                                            let save_mtp = slot_dspark_synced[slot_u]
-                                                || active[p_idx].cached_tokens == 0
-                                                || snap_len.saturating_sub(active[p_idx].cached_tokens)
-                                                    >= WINDOW_RING_CAP;
+                                            let save_mtp = slot_dspark_win[slot_u]
+                                                .can_save_tail_snapshot(snap_len);
                                             let trace_ps_t0 = if crate::trace_dump::is_trace_active() {
                                                 Some(Instant::now())
                                             } else {
@@ -1122,7 +1163,7 @@ impl EngineHandle {
                                                         == active[p_idx].req.prompt_tokens[..snap_len];
                                                 if can_upgrade {
                                                     let o_slot = active[j].seq_slot;
-                                                    if let Ok(Some((rlen, rhist, dspark_ok))) =
+                                                    if let Ok(Some((rlen, rhist, dspark_seeded_len))) =
                                                         r.restore_prefix_snapshot(
                                                             o_slot,
                                                             &active[j].req.prompt_tokens,
@@ -1133,7 +1174,8 @@ impl EngineHandle {
                                                         active[j].pos = rlen;
                                                         active[j].engram_hist = rhist;
                                                         active[j].cached_tokens = rlen;
-                                                        slot_dspark_synced[o_slot] = dspark_ok;
+                                                        slot_dspark_win[o_slot]
+                                                            .on_prefix_restore(dspark_seeded_len);
                                                     }
                                                 }
                                             }
@@ -1145,10 +1187,6 @@ impl EngineHandle {
                                             if let Some(ref mut c) = active[p_idx].constraint {
                                                 let _ = c.on_token(pred_tok);
                                             }
-                                            slot_dspark_synced[slot_u] = slot_dspark_synced[slot_u]
-                                                || active[p_idx].cached_tokens == 0
-                                                || plen.saturating_sub(active[p_idx].cached_tokens)
-                                                    >= ds41::SLIDING_WINDOW;
                                             emit_gb300_tokens_and_retire(
                                                 &mut active,
                                                 p_idx,
@@ -1221,8 +1259,8 @@ impl EngineHandle {
                                     } else {
                                         None
                                     };
-                                    let slot_synced =
-                                        r.has_dspark() && slot_dspark_synced[seq.seq_slot];
+                                    let slot_synced = r.has_dspark()
+                                        && slot_dspark_win[seq.seq_slot].is_decode_ready(seq.pos);
                                     if (slot_synced || pld_match.is_some())
                                         && max_emit >= 2
                                         && seq.pos > 0
@@ -1261,12 +1299,24 @@ impl EngineHandle {
                                         );
                                         active[d_idx].rng_state = b1_item.rng_state;
                                         let used_pld = r.last_step_used_pld();
-                                        // B=1 verify uses vlen in {1, 2, 3, 4, 6} <= 16, so Layer 39
-                                        // overlaps dspark_seed_kv on aux_stream and preserves sync!
-                                        slot_dspark_synced[slot_u] =
-                                            update_dspark_sync_after_step(slot_avail, 6);
                                         match res {
                                             Ok((emitted, new_hist, n_acc, step_us)) => {
+                                                // B=1 verify (Plain k=0, PLD, or DSpark) uses vlen
+                                                // in {1, 2, 3, 4, 6} <= 16, so Layer 39 overlaps
+                                                // dspark_seed_kv on aux_stream and keeps sync!
+                                                let new_pos = trace_pos + emitted.len();
+                                                let dspark_loaded = if r.has_dspark() {
+                                                    DsparkAvailability::Ready
+                                                } else {
+                                                    DsparkAvailability::Unavailable
+                                                };
+                                                slot_dspark_win[slot_u].on_decode_step(
+                                                    6,
+                                                    emitted.len(),
+                                                    dspark_loaded,
+                                                );
+                                                let post_synced = slot_dspark_win[slot_u]
+                                                    .is_decode_ready(new_pos);
                                                 if let Some(t0) = trace_t0 {
                                                     crate::trace_dump::record_engine_step(&
                                                         crate::trace_dump::StepTraceEvent {
@@ -1285,7 +1335,7 @@ impl EngineHandle {
                                                             prompt_tokens: trace_plen,
                                                             cached_tokens: trace_cached,
                                                             temps: vec![trace_temp],
-                                                            dspark_synced: usize::from(slot_dspark_synced[slot_u]),
+                                                            dspark_synced: usize::from(post_synced),
                                                             dspark_emitted: emitted.len(),
                                                             dspark_accepted: n_acc,
                                                             dspark_skip_reason: None,
@@ -1356,9 +1406,10 @@ impl EngineHandle {
                                             && s.pos + 6 < GB300_ACTUAL_MAX_CONTEXT_TOKENS
                                     });
                                     let all_dspark_synced = r.has_dspark()
-                                        && decode_indices
-                                            .iter()
-                                            .all(|&idx| slot_dspark_synced[active[idx].seq_slot]);
+                                        && decode_indices.iter().all(|&idx| {
+                                            let s = &active[idx];
+                                            slot_dspark_win[s.seq_slot].is_decode_ready(s.pos)
+                                        });
                                     let all_greedy = decode_indices
                                         .iter()
                                         .all(|&idx| active[idx].req.temperature <= 1e-4);
@@ -1423,23 +1474,22 @@ impl EngineHandle {
                                         ) {
                                             Ok(batch_out) => {
                                                 let used_pld = r.last_step_used_pld();
+                                                let dspark_loaded = if r.has_dspark() {
+                                                    DsparkAvailability::Ready
+                                                } else {
+                                                    DsparkAvailability::Unavailable
+                                                };
                                                 for (bi, &d_idx) in decode_indices.iter().enumerate() {
                                                     active[d_idx].rng_state = batch_items[bi].rng_state;
                                                     let su = active[d_idx].seq_slot;
-                                                    // Batch verify total tokens <= 16, so Layer 39
-                                                    // overlaps dspark_seed_kv and preserves sync!
-                                                    let prev_avail = if r.has_dspark()
-                                                        && slot_dspark_synced[su]
-                                                    {
-                                                        DsparkAvailability::Ready
-                                                    } else {
-                                                        DsparkAvailability::Unavailable
-                                                    };
-                                                    slot_dspark_synced[su] =
-                                                        update_dspark_sync_after_step(
-                                                            prev_avail,
-                                                            16,
-                                                        );
+                                                    // Batch verify total tokens <= 16 (Plain k=0,
+                                                    // PLD, or DSpark), so Layer 39 overlaps
+                                                    // dspark_seed_kv on aux_stream and keeps sync!
+                                                    slot_dspark_win[su].on_decode_step(
+                                                        16,
+                                                        batch_out[bi].0.len(),
+                                                        dspark_loaded,
+                                                    );
                                                 }
                                                 if let Some(t0) = trace_t0 {
                                                     let tot_emit: usize =
@@ -1451,8 +1501,13 @@ impl EngineHandle {
                                                         .map_or((0, 0), |r| (r.3[0], r.3[1]));
                                                     let synced_cnt = decode_indices
                                                         .iter()
-                                                        .filter(|&&i| {
-                                                            slot_dspark_synced[active[i].seq_slot]
+                                                        .enumerate()
+                                                        .filter(|&(bi, &i)| {
+                                                            let s = &active[i];
+                                                            slot_dspark_win[s.seq_slot]
+                                                                .is_decode_ready(
+                                                                    s.pos + batch_out[bi].0.len(),
+                                                                )
                                                         })
                                                         .count();
                                                     crate::trace_dump::record_engine_step(&
@@ -1557,7 +1612,10 @@ impl EngineHandle {
                                 let trace_t0 = if trace_on { Some(Instant::now()) } else { None };
                                 let trace_dspark_synced = decode_indices
                                     .iter()
-                                    .filter(|&&idx| slot_dspark_synced[active[idx].seq_slot])
+                                    .filter(|&&idx| {
+                                        let s = &active[idx];
+                                        slot_dspark_win[s.seq_slot].is_decode_ready(s.pos)
+                                    })
                                     .count();
                                 let trace_skip_reason: Option<&'static str> = if !trace_on {
                                     None
@@ -1588,15 +1646,16 @@ impl EngineHandle {
                                     batch_top_ps.push(seq.req.top_p);
                                     batch_rngs.push(seq.rng_state);
                                     // overlap_dspark_seed runs for b in 1..=16 behind LM head!
-                                    let prev_avail = if r.has_dspark()
-                                        && slot_dspark_synced[seq.seq_slot]
-                                    {
+                                    let dspark_loaded = if r.has_dspark() {
                                         DsparkAvailability::Ready
                                     } else {
                                         DsparkAvailability::Unavailable
                                     };
-                                    slot_dspark_synced[seq.seq_slot] =
-                                        update_dspark_sync_after_step(prev_avail, nb);
+                                    slot_dspark_win[seq.seq_slot].on_decode_step(
+                                        nb,
+                                        1,
+                                        dspark_loaded,
+                                    );
                                 }
                                 // Stage per-row llguidance allowed-token bitmasks when any sequence is constrained.
                                 let mut owned_masks: Vec<Option<Vec<u32>>> =
@@ -3760,6 +3819,8 @@ mod tests {
 
     #[test]
     fn dspark_sync_preserved_across_pld_to_dspark_transitions() {
+        use crate::model::update_dspark_sync_after_step;
+
         // Synced slot stays synced across B=1 PLD (vlen=2,3,4,6), B=2..8 PLD (total_toks<=16),
         // and plain decode (b<=16), so switching back to DSpark never sees stale KV.
         let mut synced = true;
@@ -3787,5 +3848,132 @@ mod tests {
             !update_dspark_sync_after_step(DsparkAvailability::Unavailable, 6),
             "unsynced slot must stay unsynced after a PLD step"
         );
+    }
+
+    #[test]
+    fn dspark_k0_plain_fallback_priming_and_reengagement() {
+        use crate::dspark_control::{B1DraftChoice, DsparkController, DsparkSamplingMode};
+
+        let mut ctrl = DsparkController::new();
+        let mut win = DsparkSlotWindowState::new();
+        let mut pos = 512usize;
+        // Cold prefill seeded the trailing 256-slot ring.
+        win.on_prefill_chunk(512, 512);
+        assert!(win.is_decode_ready(pos));
+        assert_eq!(win.seeded_len(), crate::model::WINDOW_RING_CAP);
+
+        // Drive acceptance to 0 with expensive speculative cost so controller picks Plain (k = 0).
+        ctrl.observe_plain_step(2_000);
+        for _ in 0..16 {
+            ctrl.observe_dspark_step(5, 0, [0.05; 5], 5_000);
+        }
+
+        let mut saw_plain = false;
+        let mut saw_reengaged_dspark = false;
+        for _ in 0..200 {
+            let avail = if win.is_decode_ready(pos) {
+                DsparkAvailability::Ready
+            } else {
+                DsparkAvailability::Unavailable
+            };
+            assert_eq!(
+                avail,
+                DsparkAvailability::Ready,
+                "k=0 plain fallback must preserve DSpark KV sync at pos={pos}"
+            );
+            match ctrl.choose_b1_strategy(DsparkSamplingMode::Greedy, 5, None, avail) {
+                B1DraftChoice::Plain => {
+                    saw_plain = true;
+                    // Plain B=1 step still overlaps Layer-39 DSpark KV seeding on aux_stream.
+                    win.on_decode_step(1, 1, DsparkAvailability::Ready);
+                    pos += 1;
+                    ctrl.observe_plain_step(2_000);
+                }
+                B1DraftChoice::Dspark { k } => {
+                    if saw_plain {
+                        saw_reengaged_dspark = true;
+                        // High-acceptance regime resumes: verify full sync & ring coverage.
+                        win.on_decode_step(k + 1, k + 1, DsparkAvailability::Ready);
+                        pos += k + 1;
+                        ctrl.observe_dspark_step(k, k, [0.95; 5], 3_000);
+                        break;
+                    }
+                    win.on_decode_step(k + 1, 1, DsparkAvailability::Ready);
+                    pos += 1;
+                    ctrl.observe_dspark_step(k, 0, [0.05; 5], 5_000);
+                }
+                B1DraftChoice::Pld { .. } => unreachable!("no PLD hint passed"),
+            }
+        }
+        assert!(saw_plain, "controller must fall back to k=0 Plain during 0-acceptance stretch");
+        assert!(
+            saw_reengaged_dspark,
+            "controller must re-engage DSpark after k=0 plain fallback with unbroken KV sync"
+        );
+        assert!(win.is_decode_ready(pos));
+        assert_eq!(win.seeded_len(), crate::model::WINDOW_RING_CAP);
+    }
+
+    #[test]
+    fn dspark_window_flush_across_resumed_prefill_and_dynamic_prefix_save() {
+        // 1. Dynamic shared_target arriving mid-prefill: [0..512) unseeded, then [512..600) seeded.
+        //    Only 88 trailing tokens are valid in dsp.window_kv, so saving a 256-slot tail-ring
+        //    mtp_window_kv snapshot at 600 MUST be refused!
+        let mut win = DsparkSlotWindowState::new();
+        let s0 = prefill_chunk_dspark_seeded_tail(0, 512, 2000, false, None, 40, true, true, 512, false);
+        assert_eq!(s0, 0);
+        win.on_prefill_chunk(512, s0);
+        assert_eq!(win.seeded_len(), 0);
+        let s1 = prefill_chunk_dspark_seeded_tail(
+            512,
+            88,
+            2000,
+            false,
+            Some(600),
+            40,
+            true,
+            true,
+            512,
+            false,
+        );
+        assert_eq!(s1, 88);
+        win.on_prefill_chunk(88, s1);
+        assert_eq!(win.seeded_len(), 88);
+        assert!(
+            !win.can_save_tail_snapshot(600),
+            "must NOT save stale 256-slot mtp_window_kv when only 88 trailing tokens were seeded"
+        );
+        assert!(!win.can_capture_window_block(600));
+
+        // 2. Partial-prefix WindowBlock restore (128 tokens valid) -> resumed prefill -> prefix save.
+        win.reset();
+        win.on_prefix_restore(128);
+        assert!(win.is_decode_ready(1024));
+        assert!(
+            !win.can_save_tail_snapshot(1024),
+            "128-token WindowBlock restore cannot immediately save a 256-slot tail snapshot"
+        );
+        // Resume prefill with 64 seeded tokens -> 192 contiguous (still < 256).
+        win.on_prefill_chunk(64, 64);
+        assert_eq!(win.seeded_len(), 192);
+        assert!(win.can_capture_window_block(1088));
+        assert!(!win.can_save_tail_snapshot(1088));
+        // Resume prefill with 64 more seeded tokens -> 256 contiguous (full tail ring valid!).
+        win.on_prefill_chunk(64, 64);
+        assert_eq!(win.seeded_len(), 256);
+        assert!(win.can_save_tail_snapshot(1152));
+
+        // 3. Unseeded intermediate chunk after restore resets contiguous tail coverage to 0.
+        win.on_prefill_chunk(512, 0);
+        assert_eq!(win.seeded_len(), 0);
+        assert!(!win.is_decode_ready(1664));
+        assert!(!win.can_save_tail_snapshot(1664));
+
+        // 4. Batch > 16 decode invalidates sync; batch <= 16 keeps sync.
+        win.on_prefix_restore(256);
+        win.on_decode_step(16, 1, DsparkAvailability::Ready);
+        assert!(win.is_decode_ready(1665));
+        win.on_decode_step(17, 1, DsparkAvailability::Ready);
+        assert!(!win.is_decode_ready(1666));
     }
 }
