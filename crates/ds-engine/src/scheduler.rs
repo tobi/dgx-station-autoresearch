@@ -145,6 +145,8 @@ pub struct GenerationRequest {
     pub structured_output: Option<ds_frontend::StructuredOutputSpec>,
     /// Optional prefix-cache partition salt (`None` shares only with `None`).
     pub cache_salt: Option<String>,
+    /// Optional sorted token IDs strictly suppressed via `logit_bias: -100`.
+    pub suppressed_tokens: Vec<u32>,
 }
 
 /// Native checkpoint context window (`config.json` `max_position_embeddings`).
@@ -482,11 +484,85 @@ struct ActiveSeq {
     encoded_images: Vec<crate::vision::EncodedImage>,
     constraint: Option<crate::structured::StructuredConstraint>,
     pending_constraint: Option<crate::structured::PendingConstraint>,
+    /// Static all-ones `[LOGIT_MASK_WORDS]` mask with `suppressed_tokens` cleared (built once per request).
+    suppression_mask: Option<Vec<u32>>,
     /// Bounded 32k-token CPU suffix / prompt-lookup drafter (greedy `Gb300Full` streams only).
     suffix_drafter: Option<SuffixDrafter>,
 }
 
+/// Which preallocated buffer backs a sequence's per-step logit bitmask after pass 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepMaskSource {
+    /// Active `llguidance` mask buffer (already bitwise-ANDed with any static suppression mask).
+    GrammarMaskBuf,
+    /// Static `logit_bias: -100` suppression mask alone (or `None` when unconstrained).
+    StaticSuppressionOnly,
+}
+
 impl ActiveSeq {
+    /// Returns `true` when this sequence carries any per-step logit constraint (`llguidance`
+    /// structured output or strict `logit_bias: -100` token suppression).
+    #[inline]
+    fn has_logit_constraint(&self) -> bool {
+        self.constraint.is_some()
+            || self.pending_constraint.is_some()
+            || self.suppression_mask.is_some()
+    }
+
+    /// Computes the composed per-step logit mask (`llguidance & suppression_mask`, or
+    /// `suppression_mask` alone) with zero per-step heap allocation.
+    fn compute_step_logit_mask(&mut self) -> Option<&[u32]> {
+        let suppression = self.suppression_mask.as_deref();
+        if let Some(ref mut c) = self.constraint {
+            match c.compute_mask_with_suppression(suppression) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "llguidance compute_mask failed; falling back to static suppression mask"
+                    );
+                    suppression
+                }
+            }
+        } else {
+            suppression
+        }
+    }
+
+    /// Pass 1 of batched decode masking: updates `self.constraint.mask_buf` in place (with
+    /// `suppression_mask` bitwise-ANDed) and returns which buffer holds the prepared step mask.
+    fn prepare_step_logit_mask(&mut self) -> StepMaskSource {
+        let suppression = self.suppression_mask.as_deref();
+        if let Some(ref mut c) = self.constraint {
+            match c.prepare_mask_with_suppression(suppression) {
+                Ok(true) => StepMaskSource::GrammarMaskBuf,
+                Ok(false) => StepMaskSource::StaticSuppressionOnly,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "llguidance prepare_mask failed; falling back to static suppression mask"
+                    );
+                    StepMaskSource::StaticSuppressionOnly
+                }
+            }
+        } else {
+            StepMaskSource::StaticSuppressionOnly
+        }
+    }
+
+    /// Pass 2 of batched decode masking: immutably borrows the prepared mask slice (`llguidance &
+    /// suppression_mask` when `GrammarMaskBuf`, else `suppression_mask` alone).
+    #[inline]
+    fn step_logit_mask(&self, source: StepMaskSource) -> Option<&[u32]> {
+        match source {
+            StepMaskSource::GrammarMaskBuf => self
+                .constraint
+                .as_ref()
+                .map(crate::structured::StructuredConstraint::mask_buf),
+            StepMaskSource::StaticSuppressionOnly => self.suppression_mask.as_deref(),
+        }
+    }
+
     /// Non-blocking poll for an off-thread compiled grammar constraint.
     fn poll_constraint_nonblocking(&mut self) {
         if self.constraint.is_some() {
@@ -1046,17 +1122,13 @@ impl EngineHandle {
                                     choose_prefill_chunk(stop_at - cur, max_prefill_chunk)
                                 };
                                 let is_final = cur + k >= plen;
-                                let prefill_mask: Option<Vec<u32>> = if is_final {
+                                let prefill_mask: Option<&[u32]> = if is_final {
                                     active[p_idx].resolve_constraint();
-                                    active[p_idx]
-                                        .constraint
-                                        .as_mut()
-                                        .and_then(|c| c.compute_mask().ok().flatten())
-                                        .map(<[u32]>::to_vec)
+                                    active[p_idx].compute_step_logit_mask()
                                 } else {
                                     None
                                 };
-                                r.set_batch_logit_masks(&[prefill_mask.as_deref()]);
+                                r.set_batch_logit_masks(&[prefill_mask]);
                                 let seq = &active[p_idx];
                                 let next_tokens = if is_final {
                                     None
@@ -1362,7 +1434,9 @@ impl EngineHandle {
                                         .iter()
                                         .map(|&idx| {
                                             let s = &active[idx];
-                                            if s.constraint.is_none() && s.req.temperature <= 1e-4 {
+                                            if !s.has_logit_constraint()
+                                                && s.req.temperature <= 1e-4
+                                            {
                                                 s.suffix_drafter
                                                     .as_ref()
                                                     .and_then(|sd| sd.lookup(5))
@@ -1378,7 +1452,7 @@ impl EngineHandle {
                                         let s = &active[idx];
                                         let max_emit =
                                             s.req.max_output_tokens.saturating_sub(s.generated);
-                                        let constraint_mode = if s.constraint.is_some() {
+                                        let constraint_mode = if s.has_logit_constraint() {
                                             DecodeConstraintMode::Constrained
                                         } else {
                                             DecodeConstraintMode::Unconstrained
@@ -1768,11 +1842,11 @@ impl EngineHandle {
                                     continue;
                                 }
 
-                                // Batched decode step for plain / llguidance-constrained sequences
+                                // Batched decode step for plain / llguidance / logit_bias-constrained sequences
                                 let nb = plain_indices.len();
                                 let plain_has_constrained = plain_indices
                                     .iter()
-                                    .any(|&i| active[i].constraint.is_some());
+                                    .any(|&i| active[i].has_logit_constraint());
                                 let trace_on = crate::trace_dump::is_trace_active();
                                 let trace_t0 = if trace_on { Some(Instant::now()) } else { None };
                                 let trace_dspark_synced = plain_indices
@@ -1824,23 +1898,24 @@ impl EngineHandle {
                                         dspark_loaded,
                                     );
                                 }
-                                // Stage per-row llguidance allowed-token bitmasks when any sequence is constrained.
-                                let mut owned_masks: Vec<Option<Vec<u32>>> =
-                                    Vec::with_capacity(plain_indices.len());
-                                for &d_idx in &plain_indices {
-                                    let m = if let Some(ref mut c) = active[d_idx].constraint {
-                                        c.compute_mask()
-                                            .ok()
-                                            .flatten()
-                                            .map(<[u32]>::to_vec)
-                                    } else {
-                                        None
-                                    };
-                                    owned_masks.push(m);
+                                // Stage per-row composed allowed-token bitmasks (`llguidance` &
+                                // `logit_bias` suppression) with zero per-step heap allocation.
+                                {
+                                    let mut mask_sources =
+                                        step_arena.new_vec_with_capacity::<StepMaskSource>(nb);
+                                    for &d_idx in &plain_indices {
+                                        mask_sources
+                                            .push(active[d_idx].prepare_step_logit_mask());
+                                    }
+                                    let mut mask_refs =
+                                        step_arena.new_vec_with_capacity::<Option<&[u32]>>(nb);
+                                    for (row, &d_idx) in plain_indices.iter().enumerate() {
+                                        mask_refs.push(
+                                            active[d_idx].step_logit_mask(mask_sources[row]),
+                                        );
+                                    }
+                                    r.set_batch_logit_masks(&mask_refs);
                                 }
-                                let mask_refs: Vec<Option<&[u32]>> =
-                                    owned_masks.iter().map(|o| o.as_deref()).collect();
-                                r.set_batch_logit_masks(&mask_refs);
                                 let mut prev_deferred = std::mem::take(&mut deferred_sends);
                                 let res = r.forward_real_step_with_overlap(
                                     &batch_tids,
@@ -2462,7 +2537,12 @@ fn admit_waiting_sequences(
             job.req.prompt_tokens.len()
         };
         let seq_rng = seed_sequence_rng(job.req.seed);
-        let suffix_drafter = if mode == EngineMode::Gb300Full && job.req.temperature <= 1e-4 {
+        let suppression_mask =
+            crate::structured::build_suppression_mask(&job.req.suppressed_tokens);
+        let suffix_drafter = if mode == EngineMode::Gb300Full
+            && job.req.temperature <= 1e-4
+            && suppression_mask.is_none()
+        {
             Some(SuffixDrafter::from_prompt(&job.req.prompt_tokens))
         } else {
             None
@@ -2489,6 +2569,7 @@ fn admit_waiting_sequences(
             encoded_images: Vec::new(),
             constraint: None,
             pending_constraint: job.pending_constraint,
+            suppression_mask,
             suffix_drafter,
         });
     }
@@ -2549,7 +2630,30 @@ fn deliver_step_and_retire(
         let mut generated_token = false;
 
         if let Some(ref mut chunks) = seq.scripted_chunks {
-            if let Some(chunk) = chunks.pop_front() {
+            let next_chunk = loop {
+                let Some(chunk) = chunks.pop_front() else {
+                    break None;
+                };
+                let encoded = tokenizer.and_then(|t| t.encode(&chunk).ok());
+                let tid = encoded
+                    .as_ref()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(100);
+                if let Some(ref mask) = seq.suppression_mask {
+                    let blocked = encoded.as_ref().map_or_else(
+                        || !crate::structured::is_token_allowed(mask, tid),
+                        |ids| {
+                            ids.iter()
+                                .any(|&id| !crate::structured::is_token_allowed(mask, id))
+                        },
+                    );
+                    if blocked {
+                        continue;
+                    }
+                }
+                break Some((chunk, tid));
+            };
+            if let Some((chunk, tid)) = next_chunk {
                 if seq.cached_tokens > 0 && !seq.prompt_stats_sent {
                     seq.prompt_stats_sent = true;
                     let _ = seq.tx.send(StreamEvent::PromptStats {
@@ -2565,10 +2669,6 @@ fn deliver_step_and_retire(
                     seq.first_token_at = Some(now);
                 }
                 seq.last_token_at = Some(now);
-                let tid = tokenizer
-                    .and_then(|t| t.encode(&chunk).ok())
-                    .and_then(|v| v.first().copied())
-                    .unwrap_or(100);
                 seq.last_token = tid;
                 seq.pos += 1;
                 seq.generated += 1;
@@ -3032,6 +3132,7 @@ mod tests {
 
                 structured_output: None,
                 cache_salt: None,
+                suppressed_tokens: Vec::new(),
             })
             .unwrap();
         let mut cached1 = None;
@@ -3057,6 +3158,7 @@ mod tests {
 
                 structured_output: None,
                 cache_salt: None,
+                suppressed_tokens: Vec::new(),
             })
             .unwrap();
         let mut cached2 = None;
@@ -3069,6 +3171,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end cancellation and KV reclamation test constructs three GenerationRequest literals"
+    )]
     fn scheduler_prunes_cancelled_waiting_and_active_reclaiming_slots_and_kv() {
         let mut kv = PagedKvAllocator::new(8);
         let mut free_slots: VecDeque<usize> = VecDeque::new(); // saturated (0 free slots)
@@ -3095,6 +3201,7 @@ mod tests {
 
                 structured_output: None,
                 cache_salt: None,
+                suppressed_tokens: Vec::new(),
             },
             tx: active_tx,
             kv_blocks: vec![b0, b1],
@@ -3117,6 +3224,7 @@ mod tests {
 
             constraint: None,
             pending_constraint: None,
+            suppression_mask: None,
             suffix_drafter: None,
         }];
 
@@ -3138,6 +3246,7 @@ mod tests {
 
                 structured_output: None,
                 cache_salt: None,
+                suppressed_tokens: Vec::new(),
             },
             tx: wait_drop_tx,
             queued_at: Instant::now(),
@@ -3158,6 +3267,7 @@ mod tests {
 
                 structured_output: None,
                 cache_salt: None,
+                suppressed_tokens: Vec::new(),
             },
             tx: wait_live_tx,
             queued_at: Instant::now(),
@@ -3213,6 +3323,7 @@ mod tests {
 
                 structured_output: None,
                 cache_salt: None,
+                suppressed_tokens: Vec::new(),
                 },
                 tx: tx_a,
                 kv_blocks: vec![ba],
@@ -3235,6 +3346,7 @@ mod tests {
 
             constraint: None,
             pending_constraint: None,
+            suppression_mask: None,
             suffix_drafter: None,
             },
             ActiveSeq {
@@ -3252,6 +3364,7 @@ mod tests {
 
                 structured_output: None,
                 cache_salt: None,
+                suppressed_tokens: Vec::new(),
                 },
                 tx: tx_b,
                 kv_blocks: vec![bb],
@@ -3274,6 +3387,7 @@ mod tests {
 
             constraint: None,
             pending_constraint: None,
+            suppression_mask: None,
             suffix_drafter: None,
             },
         ];
@@ -3366,6 +3480,7 @@ mod tests {
 
                 structured_output: None,
                 cache_salt: None,
+                suppressed_tokens: Vec::new(),
                     },
                     tx,
                     queued_at: Instant::now(),
@@ -3505,6 +3620,7 @@ mod tests {
 
                 structured_output: None,
                 cache_salt: None,
+                suppressed_tokens: Vec::new(),
             },
             tx,
             kv_blocks: vec![b0],
@@ -3527,6 +3643,7 @@ mod tests {
 
             constraint: None,
             pending_constraint: None,
+            suppression_mask: None,
             suffix_drafter: None,
         }];
 
@@ -3573,6 +3690,7 @@ mod tests {
 
                 structured_output: None,
                 cache_salt: None,
+                suppressed_tokens: Vec::new(),
             },
             tx: tx_zero,
             queued_at: Instant::now(),
@@ -3593,6 +3711,7 @@ mod tests {
 
                 structured_output: None,
                 cache_salt: None,
+                suppressed_tokens: Vec::new(),
             },
             tx: tx_peer,
             queued_at: Instant::now(),
@@ -3651,6 +3770,7 @@ mod tests {
 
                 structured_output: None,
                 cache_salt: None,
+                suppressed_tokens: Vec::new(),
                     },
                     tx,
                     queued_at: Instant::now(),
@@ -3712,6 +3832,7 @@ mod tests {
 
                 structured_output: None,
                 cache_salt: None,
+                suppressed_tokens: Vec::new(),
             })
             .expect("mock submit must accept usize::MAX");
 
@@ -4297,5 +4418,144 @@ mod tests {
         }
         assert_eq!(constrained_masked_total, 3, "zero starvation on constrained stream");
         assert_eq!(unconstrained_dspark_total, 4, "unconstrained peers ran DSpark every turn");
+    }
+
+    #[test]
+    fn suppression_only_stream_coexists_with_unconstrained_dspark_peers() {
+        // A stream with `logit_bias: -100` suppression ONLY (no `llguidance`) must be classified
+        // as `DecodeConstraintMode::Constrained` so it runs the exact masked decode path while
+        // unconstrained batch peers continue running DSpark / PLD at full speed.
+        let sup_mask = crate::structured::build_suppression_mask(&[42, 100]);
+        let empty_mask = crate::structured::build_suppression_mask(&[]);
+        assert!(sup_mask.is_some(), "non-empty suppression builds static mask");
+        assert!(empty_mask.is_none(), "empty suppression builds no mask");
+
+        let mk_cand = |active_idx, seq_slot, has_sup: bool| DecodeCandidate {
+            active_idx,
+            seq_slot,
+            constraint_mode: if has_sup {
+                DecodeConstraintMode::Constrained
+            } else {
+                DecodeConstraintMode::Unconstrained
+            },
+            bounds_ok: true,
+            dspark_sync: DsparkAvailability::Ready,
+            pld_state: PldDecodeState::GreedyNoMatch,
+        };
+
+        // Mixed B=3 batch: 2 unconstrained peers + 1 suppression-only stream.
+        let plan = plan_decode_batch(
+            &[
+                mk_cand(0, 10, false),
+                mk_cand(1, 20, true),
+                mk_cand(2, 30, false),
+            ],
+            16,
+            DsparkAvailability::Ready,
+        );
+        assert_eq!(
+            plan.speculative_mode,
+            Some(UnconstrainedSpecMode::Batched),
+            "unconstrained peers must keep running batched DSpark"
+        );
+        assert_eq!(
+            plan.speculative_indices,
+            vec![0, 2],
+            "only unconstrained peers enter DSpark speculative batch"
+        );
+        assert_eq!(
+            plan.plain_slots,
+            vec![20],
+            "suppression-only stream routes to exact masked plain decode"
+        );
+
+        // Mixed B=2 batch: 1 unconstrained peer + 1 suppression-only stream -> SingleStream DSpark!
+        let plan_b2 = plan_decode_batch(
+            &[mk_cand(0, 10, true), mk_cand(1, 20, false)],
+            16,
+            DsparkAvailability::Ready,
+        );
+        assert_eq!(
+            plan_b2.speculative_mode,
+            Some(UnconstrainedSpecMode::SingleStream),
+            "single unconstrained peer runs SingleStream DSpark alongside suppressed stream"
+        );
+        assert_eq!(plan_b2.speculative_indices, vec![1]);
+        assert_eq!(plan_b2.plain_slots, vec![10]);
+    }
+
+    #[test]
+    fn mock_engine_never_emits_suppressed_tokens() {
+        let engine = EngineHandle::spawn(EngineMode::Mock, &PathBuf::new(), 2, None)
+            .expect("spawn Mock engine");
+
+        // Without a tokenizer, Mock assigns token_id = 100 to scripted chunks.
+        // Suppressing 100 must guarantee token 100 is never emitted.
+        let rx_blocked = engine
+            .submit(GenerationRequest {
+                request_id: "sup-blocked".to_string(),
+                prompt_tokens: vec![1, 2, 3],
+                max_output_tokens: 16,
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: None,
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: false,
+                images: Vec::new(),
+                structured_output: None,
+                cache_salt: None,
+                suppressed_tokens: vec![100],
+            })
+            .expect("submit suppressed request");
+
+        let mut emitted_blocked = Vec::new();
+        while let Ok(ev) = rx_blocked.recv() {
+            match ev {
+                StreamEvent::Token { token_id, .. } => emitted_blocked.push(token_id),
+                StreamEvent::Finished { .. } | StreamEvent::Error(_) => break,
+                StreamEvent::PromptStats { .. } => {}
+            }
+        }
+        assert!(
+            !emitted_blocked.contains(&100),
+            "suppressed token 100 must never be emitted (got {emitted_blocked:?})"
+        );
+
+        // Suppressing an unrelated token ID (999) allows Mock tokens (100) through normally.
+        let rx_allowed = engine
+            .submit(GenerationRequest {
+                request_id: "sup-allowed".to_string(),
+                prompt_tokens: vec![1, 2, 3],
+                max_output_tokens: 4,
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: None,
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: false,
+                images: Vec::new(),
+                structured_output: None,
+                cache_salt: None,
+                suppressed_tokens: vec![999],
+            })
+            .expect("submit unrelated suppression request");
+
+        let mut emitted_allowed = Vec::new();
+        while let Ok(ev) = rx_allowed.recv() {
+            match ev {
+                StreamEvent::Token { token_id, .. } => emitted_allowed.push(token_id),
+                StreamEvent::Finished { .. } | StreamEvent::Error(_) => break,
+                StreamEvent::PromptStats { .. } => {}
+            }
+        }
+        assert!(
+            !emitted_allowed.is_empty(),
+            "unrelated suppression must not block allowed tokens"
+        );
+        assert!(
+            !emitted_allowed.contains(&999),
+            "suppressed token 999 must never be emitted"
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! `OpenAI` Responses API wire types (`/v1/responses`), adapted cleanly for DeepSeek-V4.1-Flash.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
@@ -72,6 +72,9 @@ pub struct ResponsesRequest {
     #[serde(default)]
     /// Optional prefix-cache partition salt (matching `vLLM` / `SGLang` / Magnitude).
     pub cache_salt: Option<String>,
+    #[serde(default)]
+    /// Optional strict token suppression map (`token_id_str -> -100.0`).
+    pub logit_bias: Option<BTreeMap<String, f64>>,
 }
 
 /// Normalized structured-output constraint passed to the inference engine.
@@ -163,6 +166,64 @@ impl ResponsesRequest {
             return fmt.to_structured_spec();
         }
         Ok(None)
+    }
+
+    /// Validates and normalizes `logit_bias` into a sorted, deduplicated list of suppressed token IDs.
+    ///
+    /// Strict token suppression only:
+    /// - `None` or an empty `{}` map returns `Ok(Vec::new())` (unconstrained).
+    /// - Every key must parse as a base-10 non-negative integer token ID strictly `< ds41::VOCAB_SIZE`.
+    /// - Every value must be finite and equal to `-100.0`.
+    /// - Suppressing the `</think>` end-of-thinking token (`THINK_END_TOKEN_ID`) is rejected so
+    ///   clients cannot trap thinking mode open indefinitely.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message when any key or value violates the strict suppression rules.
+    pub fn suppressed_tokens(&self) -> Result<Vec<u32>, String> {
+        let Some(ref map) = self.logit_bias else {
+            return Ok(Vec::new());
+        };
+        if map.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(map.len());
+        for (raw_id, &bias) in map {
+            if raw_id.is_empty() || !raw_id.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "logit_bias key `{raw_id}` must be a base-10 non-negative integer token ID in 0..{}",
+                    ds_config::ds41::VOCAB_SIZE
+                ));
+            }
+            let Ok(tok_id) = raw_id.parse::<u32>() else {
+                return Err(format!(
+                    "logit_bias token ID `{raw_id}` is out of range (must be < {})",
+                    ds_config::ds41::VOCAB_SIZE
+                ));
+            };
+            let tok_usize = usize::try_from(tok_id).unwrap_or(usize::MAX);
+            if tok_usize >= ds_config::ds41::VOCAB_SIZE {
+                return Err(format!(
+                    "logit_bias token ID {tok_id} is out of range (must be < {})",
+                    ds_config::ds41::VOCAB_SIZE
+                ));
+            }
+            if !bias.is_finite() || bias.to_bits() != (-100.0_f64).to_bits() {
+                return Err(format!(
+                    "logit_bias only supports strict token suppression (-100.0); got {bias} for token ID {tok_id}"
+                ));
+            }
+            if tok_id == crate::template::THINK_END_TOKEN_ID {
+                return Err(format!(
+                    "logit_bias cannot suppress the </think> end-of-thinking token (ID {})",
+                    crate::template::THINK_END_TOKEN_ID
+                ));
+            }
+            out.push(tok_id);
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
     }
 
     /// Collect all `input_image` / `image_url` strings in reading order across all message items.
@@ -825,6 +886,9 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     /// Optional prefix-cache partition salt (matching `vLLM` / `SGLang` / Magnitude).
     pub cache_salt: Option<String>,
+    #[serde(default)]
+    /// Optional strict token suppression map (`token_id_str -> -100.0`).
+    pub logit_bias: Option<BTreeMap<String, f64>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -913,6 +977,7 @@ impl ChatCompletionRequest {
             response_format: self.response_format.clone(),
             guided_json: self.guided_json.clone(),
             cache_salt: self.cache_salt.clone(),
+            logit_bias: self.logit_bias.clone(),
         })
     }
 

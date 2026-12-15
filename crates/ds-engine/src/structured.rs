@@ -33,6 +33,49 @@ use toktrie_hf_tokenizers::ByteTokenizer;
 /// Number of `u32` bitmask words required to cover `ds41::VOCAB_SIZE`.
 pub const LOGIT_MASK_WORDS: usize = ds41::VOCAB_SIZE.div_ceil(32);
 
+/// Builds a static all-ones `[LOGIT_MASK_WORDS]` bitmask with every token ID in
+/// `suppressed_tokens` cleared to `0` (disallowed).
+///
+/// Returns `None` when `suppressed_tokens` is empty so unconstrained streams incur zero
+/// mask allocation or kernel overhead. Out-of-range token IDs (`>= ds41::VOCAB_SIZE`) are
+/// ignored defensively.
+#[must_use]
+pub fn build_suppression_mask(suppressed_tokens: &[u32]) -> Option<Vec<u32>> {
+    if suppressed_tokens.is_empty() {
+        return None;
+    }
+    let mut mask = vec![u32::MAX; LOGIT_MASK_WORDS];
+    for &tok in suppressed_tokens {
+        let idx = usize::try_from(tok).unwrap_or(usize::MAX);
+        if idx < ds41::VOCAB_SIZE {
+            mask[idx >> 5] &= !(1u32 << (idx & 31));
+        }
+    }
+    Some(mask)
+}
+
+/// Bitwise-ANDs a static suppression bitmask into `mask` in place so both constraints hold.
+#[inline]
+pub fn apply_suppression_mask_in_place(mask: &mut [u32], suppression: &[u32]) {
+    for (dst, &sup) in mask.iter_mut().zip(suppression.iter()) {
+        *dst &= sup;
+    }
+}
+
+/// Returns whether `token_id` is allowed (bit == 1) in a `LOGIT_MASK_WORDS` bitmask.
+#[inline]
+#[must_use]
+pub fn is_token_allowed(mask: &[u32], token_id: u32) -> bool {
+    let Ok(idx) = usize::try_from(token_id) else {
+        return false;
+    };
+    let word_idx = idx >> 5;
+    if word_idx >= mask.len() {
+        return false;
+    }
+    ((mask[word_idx] >> (idx & 31)) & 1) != 0
+}
+
 /// Default maximum number of compiled `llguidance` grammar templates held in the LRU cache.
 pub const DEFAULT_GRAMMAR_CACHE_CAPACITY: usize = 64;
 
@@ -625,8 +668,25 @@ impl StructuredConstraint {
     ///
     /// Returns an error if `llguidance` fails to compute the token bitmask.
     pub fn compute_mask(&mut self) -> Result<Option<&[u32]>> {
+        if self.prepare_mask_with_suppression(None)? {
+            Ok(Some(&self.mask_buf))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Computes the allowed-token bitmask into `self.mask_buf` when `Active`, bitwise-ANDing an
+    /// optional static `suppression` bitmask in place with zero heap allocation.
+    ///
+    /// Returns `Ok(true)` when `self.mask_buf` now holds an active mask, or `Ok(false)` while
+    /// waiting for `</think>` or `Done`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `llguidance` fails to compute the token bitmask.
+    pub fn prepare_mask_with_suppression(&mut self, suppression: Option<&[u32]>) -> Result<bool> {
         if self.phase != ConstraintPhase::Active {
-            return Ok(None);
+            return Ok(false);
         }
         let vob = self
             .matcher
@@ -638,7 +698,34 @@ impl StructuredConstraint {
         for w in &mut self.mask_buf[copy_len..] {
             *w = 0;
         }
-        Ok(Some(&self.mask_buf))
+        if let Some(sup) = suppression {
+            apply_suppression_mask_in_place(&mut self.mask_buf, sup);
+        }
+        Ok(true)
+    }
+
+    /// Computes the composed step mask: `llguidance & suppression` when `Active`, or `suppression`
+    /// alone while waiting for `</think>` or `Done` (zero per-step allocation).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `llguidance` fails to compute the token bitmask.
+    pub fn compute_mask_with_suppression<'a>(
+        &'a mut self,
+        suppression: Option<&'a [u32]>,
+    ) -> Result<Option<&'a [u32]>> {
+        if self.prepare_mask_with_suppression(suppression)? {
+            Ok(Some(&self.mask_buf))
+        } else {
+            Ok(suppression)
+        }
+    }
+
+    /// Returns the most recently prepared `LOGIT_MASK_WORDS` bitmask slice.
+    #[inline]
+    #[must_use]
+    pub fn mask_buf(&self) -> &[u32] {
+        &self.mask_buf
     }
 
     /// Advances the constraint state machine after `tok` is sampled.
@@ -1534,6 +1621,136 @@ mod tests {
                 }
             ),
             "Lark literal boundary merged by `:true` token must detect collision"
+        );
+    }
+
+    #[test]
+    fn suppression_mask_construction_handles_empty_boundaries_and_oob() {
+        assert!(
+            build_suppression_mask(&[]).is_none(),
+            "empty suppressed_tokens must return None"
+        );
+
+        let last_valid = u32::try_from(ds41::VOCAB_SIZE - 1).expect("vocab fits u32");
+        let out_of_range = u32::try_from(ds41::VOCAB_SIZE).expect("vocab fits u32");
+        let sup_mask = build_suppression_mask(&[0, 31, 32, last_valid, out_of_range])
+            .expect("non-empty suppression mask");
+        assert_eq!(
+            sup_mask.len(),
+            LOGIT_MASK_WORDS,
+            "suppression mask must span LOGIT_MASK_WORDS"
+        );
+        for &blocked in &[0u32, 31, 32, last_valid] {
+            assert!(
+                !is_token_allowed(&sup_mask, blocked),
+                "suppressed token {blocked} must have bit cleared"
+            );
+        }
+        for &allowed in &[1u32, 30, 33, 128_822, last_valid - 1] {
+            assert!(
+                is_token_allowed(&sup_mask, allowed),
+                "unsuppressed token {allowed} must stay allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn suppression_mask_bitwise_and_composes_with_llguidance() {
+        // Synthetic vocab: bytes 0..=255, EOS = 256, </think> = 257.
+        let mut words: Vec<Vec<u8>> = (0u8..=255u8).map(|b| vec![b]).collect();
+        let eos_id = 256u32;
+        words.push(b"<|eos|>".to_vec());
+        let think_close_id = 257u32;
+        words.push(b"</think>".to_vec());
+        let vocab_size = u32::try_from(words.len()).expect("synthetic vocab fits u32");
+        let think_env: TokEnv = Arc::new(toktrie::ApproximateTokEnv::new(TokTrie::from(
+            &toktrie::TokRxInfo::new(vocab_size, eos_id),
+            &words,
+        )));
+        let factory = StructuredFactory::from_tok_env(&think_env, Some(think_close_id))
+            .expect("factory with think_close");
+        let schema = StructuredOutputSpec::JsonSchema(serde_json::json!({
+            "type": "object",
+            "properties": { "a": { "type": "boolean" } },
+            "required": ["a"],
+            "additionalProperties": false
+        }));
+        let mut constraint = factory
+            .build_constraint(&schema, ThinkingMode::Enabled)
+            .expect("compile constraint");
+        assert_eq!(constraint.phase(), ConstraintPhase::WaitingForThinkClose, "starts waiting");
+
+        let (space_tok, lbrace_tok, tab_tok) = (u32::from(b' '), u32::from(b'{'), u32::from(b'\t'));
+        let composed_sup =
+            build_suppression_mask(&[space_tok, lbrace_tok]).expect("suppression mask");
+
+        // While waiting for </think>, suppression mask still applies alone.
+        let think_mask = constraint
+            .compute_mask_with_suppression(Some(&composed_sup))
+            .expect("mask while thinking")
+            .expect("suppression mask must remain active during thinking");
+        assert!(
+            !is_token_allowed(think_mask, space_tok) && !is_token_allowed(think_mask, lbrace_tok),
+            "suppressed tokens must stay blocked during <think>"
+        );
+        assert!(is_token_allowed(think_mask, think_close_id), "</think> remains allowed");
+
+        // Close </think> -> llguidance becomes Active; both constraints hold via bitwise AND.
+        constraint.on_token(think_close_id).expect("transition on </think>");
+        assert_eq!(constraint.phase(), ConstraintPhase::Active, "phase becomes Active");
+
+        let pure_llg = constraint
+            .compute_mask()
+            .expect("pure llguidance mask")
+            .expect("active llguidance mask")
+            .to_vec();
+        assert!(
+            is_token_allowed(&pure_llg, lbrace_tok),
+            "pure JSON object grammar allows '{{'"
+        );
+        assert!(
+            !is_token_allowed(&pure_llg, u32::from(b'z')),
+            "pure JSON object grammar disallows 'z'"
+        );
+
+        let active_composed = constraint
+            .compute_mask_with_suppression(Some(&composed_sup))
+            .expect("composed mask")
+            .expect("active composed mask")
+            .to_vec();
+        assert!(
+            !is_token_allowed(&active_composed, lbrace_tok)
+                && !is_token_allowed(&active_composed, space_tok)
+                && !is_token_allowed(&active_composed, u32::from(b'z')),
+            "composed mask must clear both suppressed and grammar-disallowed tokens"
+        );
+        assert_eq!(
+            is_token_allowed(&active_composed, tab_tok),
+            is_token_allowed(&pure_llg, tab_tok),
+            "unsuppressed grammar-allowed tokens must remain allowed"
+        );
+        for (i, (&got, (&llg_w, &sup_w))) in active_composed
+            .iter()
+            .zip(pure_llg.iter().zip(composed_sup.iter()))
+            .enumerate()
+        {
+            assert_eq!(
+                got,
+                llg_w & sup_w,
+                "word {i} must equal exact bitwise AND of llguidance & suppression"
+            );
+        }
+
+        assert!(
+            constraint
+                .prepare_mask_with_suppression(Some(&composed_sup))
+                .expect("prepare composed mask"),
+            "prepare_mask_with_suppression must return true when Active"
+        );
+        assert_eq!(
+            constraint.mask_buf(),
+            active_composed.as_slice(),
+            "two-pass prepared mask_buf must match compute_mask_with_suppression"
         );
     }
 }

@@ -2531,6 +2531,7 @@ fn local_responses_request(history: &[ChatTurn], opts: &TurnOptions<'_>) -> Resp
         response_format: None,
         guided_json: None,
         cache_salt: None,
+        logit_bias: None,
     }
 }
 
@@ -2563,6 +2564,7 @@ fn run_turn_local(
         images: Vec::new(),
         structured_output: None,
         cache_salt: None,
+        suppressed_tokens: Vec::new(),
     };
 
     let rx = engine.submit(gen_req)?;

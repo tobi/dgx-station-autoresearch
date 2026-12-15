@@ -282,6 +282,15 @@ pub(crate) fn prepare_generation(
     request_id: String,
 ) -> Result<(flume::Receiver<StreamEvent>, usize, bool), HttpResponse> {
     let (temperature, top_p) = validate_sampling(req)?;
+    let suppressed_tokens = req.suppressed_tokens().map_err(|msg| {
+        error_response(
+            400,
+            msg,
+            "invalid_request_error",
+            Some("logit_bias"),
+            "invalid_parameter",
+        )
+    })?;
     let (mut prompt_tokens, thinking_enabled) = tokenize_prompt(state, req)?;
     let prepared_images = expand_images(req, &mut prompt_tokens)?;
 
@@ -331,6 +340,7 @@ pub(crate) fn prepare_generation(
             top_p,
             thinking_enabled,
             images: prepared_images,
+            suppressed_tokens,
         },
     )
 }
@@ -344,6 +354,7 @@ struct AdmittedRequest {
     top_p: f32,
     thinking_enabled: bool,
     images: Vec<ds_frontend::vision::PreparedImage>,
+    suppressed_tokens: Vec<u32>,
 }
 
 /// Build and submit the engine [`GenerationRequest`] for an admitted request.
@@ -365,6 +376,7 @@ fn sub_generation(
     let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
     let has_tools = tools_allowed && !req.tools.is_empty();
     let n_images = admitted.images.len();
+    let n_suppressed = admitted.suppressed_tokens.len();
     let req_id_log = admitted.request_id.clone();
     let max_output_tokens = admitted.max_output_tokens;
     let gen_req = GenerationRequest {
@@ -380,6 +392,7 @@ fn sub_generation(
         images: admitted.images,
         structured_output,
         cache_salt: req.cache_salt.clone(),
+        suppressed_tokens: admitted.suppressed_tokens,
     };
     let rx = state.engine.submit(gen_req).map_err(|e| {
         error_response(
@@ -399,6 +412,7 @@ fn sub_generation(
         thinking = admitted.thinking_enabled,
         has_tools,
         n_images,
+        suppressed_tokens = n_suppressed,
         "request admitted"
     );
     Ok((rx, prompt_len, admitted.thinking_enabled))
@@ -1991,6 +2005,122 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+        srv.shutdown_and_join();
+    }
+
+    #[test]
+    fn logit_bias_strict_suppression_validation_on_both_endpoints() {
+        let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
+        let addr = srv.local_addr();
+        let responses_url = format!("http://{addr}/v1/responses");
+        let chat_url = format!("http://{addr}/v1/chat/completions");
+
+        let post_both = |logit_bias: Value| -> (u16, Value, u16, Value) {
+            let r1 = agent.post(&responses_url).send_json(json!({
+                "model": "current",
+                "input": "hello",
+                "max_output_tokens": 4,
+                "stream": false,
+                "logit_bias": logit_bias
+            }));
+            let (s1, b1) = match r1 {
+                Ok(resp) => (resp.status(), resp.into_json().unwrap()),
+                Err(ureq::Error::Status(code, resp)) => (code, resp.into_json().unwrap()),
+                Err(e) => panic!("unexpected /v1/responses transport error: {e}"),
+            };
+            let r2 = agent.post(&chat_url).send_json(json!({
+                "model": "current",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 4,
+                "stream": false,
+                "logit_bias": logit_bias
+            }));
+            let (s2, b2) = match r2 {
+                Ok(resp) => (resp.status(), resp.into_json().unwrap()),
+                Err(ureq::Error::Status(code, resp)) => (code, resp.into_json().unwrap()),
+                Err(e) => panic!("unexpected /v1/chat/completions transport error: {e}"),
+            };
+            (s1, b1, s2, b2)
+        };
+
+        // 1. Valid -100 suppression accepted on both endpoints (200 OK).
+        let (s1, _b1, s2, _b2) = post_both(json!({"0": -100, "42": -100.0, "129279": -100}));
+        assert_eq!(s1, 200, "/v1/responses must accept valid -100 logit_bias");
+        assert_eq!(s2, 200, "/v1/chat/completions must accept valid -100 logit_bias");
+
+        // 2. Empty `{}` map accepted as unconstrained no-op (200 OK).
+        let (s1, _b1, s2, _b2) = post_both(json!({}));
+        assert_eq!(s1, 200, "/v1/responses must accept empty logit_bias {{}}");
+        assert_eq!(s2, 200, "/v1/chat/completions must accept empty logit_bias {{}}");
+
+        // Snapshot engine completed count before sending invalid requests to prove
+        // InvalidRequestNeverEntersEngine (`HttpApiSurface.tla`).
+        let metrics_before: String = agent
+            .get(&format!("http://{addr}/metrics"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+
+        // 3. Invalid cases: all must return 400 Bad Request (`invalid_request_error`, param `logit_bias`).
+        let invalid_cases = [
+            ("non_-100_negative", json!({"42": -50.0})),
+            ("non_-100_zero", json!({"42": 0})),
+            ("non_-100_positive", json!({"42": 100})),
+            ("non_-100_near", json!({"42": -99.9})),
+            ("out_of_range_exact_vocab", json!({"129280": -100})),
+            ("out_of_range_huge", json!({"99999999999999999": -100})),
+            ("non_integer_alpha", json!({"abc": -100})),
+            ("non_integer_negative", json!({"-1": -100})),
+            ("non_integer_plus", json!({"+5": -100})),
+            ("non_integer_empty", json!({"": -100})),
+            (
+                "think_end_suppression",
+                json!({ ds_frontend::template::THINK_END_TOKEN_ID.to_string(): -100 }),
+            ),
+        ];
+
+        for (name, payload) in invalid_cases {
+            let (s1, b1, s2, b2) = post_both(payload);
+            assert_eq!(s1, 400, "/v1/responses must reject {name} with 400");
+            assert_eq!(
+                b1["error"]["type"], "invalid_request_error",
+                "/v1/responses {name} error.type"
+            );
+            assert_eq!(
+                b1["error"]["param"], "logit_bias",
+                "/v1/responses {name} error.param"
+            );
+            assert_eq!(s2, 400, "/v1/chat/completions must reject {name} with 400");
+            assert_eq!(
+                b2["error"]["type"], "invalid_request_error",
+                "/v1/chat/completions {name} error.type"
+            );
+            assert_eq!(
+                b2["error"]["param"], "logit_bias",
+                "/v1/chat/completions {name} error.param"
+            );
+        }
+
+        // Verify none of the rejected requests entered the engine.
+        let metrics_after: String = agent
+            .get(&format!("http://{addr}/metrics"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let extract_finished = |m: &str| -> String {
+            m.lines()
+                .filter(|l| l.starts_with("ds_requests_finished_total"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(
+            extract_finished(&metrics_before),
+            extract_finished(&metrics_after),
+            "400-rejected logit_bias requests must never enter the engine"
+        );
+
         srv.shutdown_and_join();
     }
 }
