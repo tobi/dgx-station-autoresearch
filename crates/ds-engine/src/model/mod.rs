@@ -104,11 +104,12 @@ use self::arena_color::{
     ArenaPlan, ArenaSlice, decode_indexer_row_tile_plan, plan_prefill_arena, plan_scratch_arena,
 };
 
-/// Global water-filling `HBM3e` routed-expert budget across all 40 hidden layers (`40 * 318 = 12,720`).
-/// Sized for GB300 (`249.5 GiB` `HBM3e`) so `128/128` HBM `DSpark-5` experts, `M=8192` prefill
-/// scratch, and all post-boot CUDA Graphs fit with comfortable headroom even under Node-1 page cache.
+/// Global water-filling `HBM3e` routed-expert budget across all 40 hidden layers (`40 * 321 = 12,840`).
+/// Sized for GB300 (`249.5 GiB` `HBM3e`) after the 438 MiB colored-arena reclaim so `128/128` HBM
+/// `DSpark-5` experts, `M=8192` prefill scratch + `G=4` layer-major group slots (`>= 2.0 GiB` reserve),
+/// and all post-boot CUDA Graphs fit with `~2.25 GiB` free headroom.
 pub(crate) const HBM_HOT_EXPERTS_TARGET: usize =
-    ds41::NUM_HIDDEN_LAYERS * ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(12);
+    ds41::NUM_HIDDEN_LAYERS * ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(9);
 
 /// Estimated `HBM3e` bytes for all 40 backbone layers' non-routed weights (`MLA`, shared `MLP`,
 /// router, norms, indexer, compressor, `Engram`) loaded alongside routed experts.
@@ -4147,7 +4148,7 @@ impl Gb300ModelRunner {
         store.advise_engram_random();
         // Global-optimal water-filling per-layer HBM expert budget from `hot-experts-v1.bin`:
         // ranks all 40*384 experts globally by observed hit count and pins up to `HBM_HOT_EXPERTS_TARGET`
-        // (12,720 = 40x318, clamped to [min_hot, 384] per layer), capped dynamically by live
+        // (12,840 = 40x321, clamped to [min_hot, 384] per layer), capped dynamically by live
         // `device.mem_info()` minus our explicit dense + DSpark + prefill + CUDA-graph reserve.
         let (free_after_head_b, _) = device.mem_info()?;
         let total_hbm_budget: usize = compute_hbm_expert_budget(free_after_head_b);

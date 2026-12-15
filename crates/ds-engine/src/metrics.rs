@@ -243,7 +243,7 @@ pub struct BootDiagnostics {
     pub engine_mode: String,
     /// Routed backbone experts pinned in GB300 `HBM3e` across all 40 layers.
     pub hbm_experts: usize,
-    /// Target routed backbone experts in `HBM3e` (`12720`).
+    /// Target routed backbone experts in `HBM3e` (`12840`).
     pub hbm_experts_target: usize,
     /// Routed backbone experts resident in Grace UVA.
     pub uva_experts: usize,
