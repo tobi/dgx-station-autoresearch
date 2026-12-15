@@ -672,7 +672,7 @@ impl Gb300ModelRunner {
                                     .add(so * eng_row),
                                 eng.wkv.weight.as_ptr(),
                                 eng.wkv.scale_swizzled.as_ptr(),
-                                prefill.q_bf16_ptr(),
+                                prefill.engram_kv_proj.as_ptr().cast_mut(),
                                 count_i32(sub_m),
                                 count_i32(eng.wkv.n),
                                 count_i32(eng.wkv.k),
@@ -690,7 +690,7 @@ impl Gb300ModelRunner {
                         unsafe {
                             ffi::ds_engram_gate_bf16(
                                 h_a.add(so * hc_u * d_u),
-                                prefill.q_bf16_ptr(),
+                                prefill.engram_kv_proj.as_ptr(),
                                 eng.q_weight.as_ptr(),
                                 eng.k_weight.as_ptr(),
                                 count_i32(sub_m),
@@ -1159,8 +1159,8 @@ impl Gb300ModelRunner {
                             idx.ratio,
                             self.scratch.compress_max_lens[idx.kv_src_idx],
                             cand_mode,
-                            self.scratch.idx_score_scratch.len(),
-                            self.scratch.cand_block_scores.len(),
+                            prefill.idx_score_scratch.len(),
+                            prefill.cand_block_scores.len(),
                         );
                     let mut off = 0usize;
                     while off < sub_m {
@@ -1181,8 +1181,8 @@ impl Gb300ModelRunner {
                                     pkv.max_pages_i32(),
                                     pos_strip.add(off),
                                     slot_s.add(off),
-                                    self.scratch.idx_score_scratch.as_ptr().cast_mut(),
-                                    self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                                    prefill.idx_score_scratch.as_ptr().cast_mut(),
+                                    prefill.cand_block_scores.as_ptr().cast_mut(),
                                     cand_s.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
                                     topk_s.add(off * topk_row),
                                     count_i32(sub),
@@ -2731,7 +2731,7 @@ impl Gb300ModelRunner {
                                             .add(so * eng_row),
                                         eng.wkv.weight.as_ptr(),
                                         eng.wkv.scale_swizzled.as_ptr(),
-                                        prefill.q_bf16_ptr(),
+                                        prefill.engram_kv_proj.as_ptr().cast_mut(),
                                         count_i32(sub_m),
                                         count_i32(eng.wkv.n),
                                         count_i32(eng.wkv.k),
@@ -2749,7 +2749,7 @@ impl Gb300ModelRunner {
                                 unsafe {
                                     ffi::ds_engram_gate_bf16(
                                         h_a.add(so * hc_u * d_u),
-                                        prefill.q_bf16_ptr(),
+                                        prefill.engram_kv_proj.as_ptr(),
                                         eng.q_weight.as_ptr(),
                                         eng.k_weight.as_ptr(),
                                         count_i32(sub_m),
@@ -3190,8 +3190,8 @@ impl Gb300ModelRunner {
                                     idx.ratio,
                                     self.scratch.compress_max_lens[idx.kv_src_idx],
                                     cand_mode,
-                                    self.scratch.idx_score_scratch.len(),
-                                    self.scratch.cand_block_scores.len(),
+                                    prefill.idx_score_scratch.len(),
+                                    prefill.cand_block_scores.len(),
                                 );
                             let mut off = 0usize;
                             while off < sub_m {
@@ -3215,8 +3215,8 @@ impl Gb300ModelRunner {
                                             pkv.max_pages_i32(),
                                             pos_strip.add(off),
                                             slot_s.add(off),
-                                            self.scratch.idx_score_scratch.as_ptr().cast_mut(),
-                                            self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                                            prefill.idx_score_scratch.as_ptr().cast_mut(),
+                                            prefill.cand_block_scores.as_ptr().cast_mut(),
                                             cand_s.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
                                             topk_s.add(off * topk_row),
                                             count_i32(sub),

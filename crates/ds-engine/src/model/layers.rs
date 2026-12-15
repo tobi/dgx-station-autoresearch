@@ -520,43 +520,76 @@ impl Gb300ModelRunner {
                 ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
                 l if l > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
                 _ => 0,
-            };            let max_cand_blocks = self
+            };
+            let max_cand_blocks = self
                 .scratch
                 .max_seq_len
                 .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
-            check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    let pkv = &self.scratch.paged_kv[idx.kv_src_idx];
-                    ffi::ds_indexer_score_topk_candidates_ring_fp4_paged(
-                        self.scratch.idx_q_bf16.as_ptr(),
-                        self.scratch.idx_w_f32.as_ptr(),
-                        pkv.index_k_pool.as_ptr(),
-                        pkv.page_table.as_ptr(),
-                        pkv.max_pages_i32(),
-                        self.scratch.d_pos_ids.as_ptr(),
-                        self.scratch.d_seq_slots.as_ptr(),
-                        self.scratch.idx_score_scratch.as_ptr().cast_mut(),
-                        self.scratch.cand_block_scores.as_ptr().cast_mut(),
-                        self.scratch.cand_blocks.as_ptr().cast_mut(),
-                        self.scratch.d_active_topk_idxs.as_ptr().cast_mut(),
-                        count_i32(b),
-                        count_i32(ds41::SLIDING_WINDOW),
-                        count_i32(WINDOW_RING_CAP),
-                        count_i32(ds41::INDEX_TOPK),
-                        count_i32(idx.ratio),
-                        count_i32(self.scratch.compress_max_lens[idx.kv_src_idx]),
-                        count_i32(max_cand_blocks),
-                        count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
-                        count_i32(ds41::CANDIDATE_BLOCK_SIZE),
-                        cand_mode,
-                        count_i32(ds41::INDEX_N_HEADS),
-                        count_i32(ds41::INDEX_HEAD_DIM),
-                        s,
-                    )
-                },
-                "indexer_score_topk_candidates",
-            )?;
+            let max_comp_len = self.scratch.compress_max_lens[idx.kv_src_idx];
+            let (score_stride, cand_block_stride, idx_row_tile) =
+                super::decode_indexer_row_tile_plan(
+                    b,
+                    max_comp_len,
+                    max_cand_blocks,
+                    cand_mode,
+                    self.scratch.idx_score_scratch.len(),
+                    self.scratch.cand_block_scores.len(),
+                );
+            let idx_q_row = ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM;
+            let topk_row = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
+            let pkv = &self.scratch.paged_kv[idx.kv_src_idx];
+            let mut off = 0usize;
+            while off < b {
+                let sub = (b - off).min(idx_row_tile);
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "row-tile pointer offsets and the strided indexer launch are one stream-ordered step"
+                    )]
+                    // SAFETY: all input/output buffers have >= b rows and `sub * score_stride <= idx_score_scratch.len()`,
+                    // and `sub * cand_block_stride <= cand_block_scores.len()` when `cand_mode == 1`.
+                    unsafe {
+                        ffi::ds_indexer_score_topk_candidates_ring_strided_fp4_paged(
+                            self.scratch.idx_q_bf16.as_ptr().add(off * idx_q_row),
+                            self.scratch.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
+                            pkv.index_k_pool.as_ptr(),
+                            pkv.page_table.as_ptr(),
+                            pkv.max_pages_i32(),
+                            self.scratch.d_pos_ids.as_ptr().add(off),
+                            self.scratch.d_seq_slots.as_ptr().add(off),
+                            self.scratch.idx_score_scratch.as_ptr().cast_mut(),
+                            self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                            self.scratch
+                                .cand_blocks
+                                .as_ptr()
+                                .cast_mut()
+                                .add(off * ds41::CANDIDATE_TOPK_BLOCKS),
+                            self.scratch
+                                .d_active_topk_idxs
+                                .as_ptr()
+                                .cast_mut()
+                                .add(off * topk_row),
+                            count_i32(sub),
+                            count_i32(ds41::SLIDING_WINDOW),
+                            count_i32(WINDOW_RING_CAP),
+                            count_i32(ds41::INDEX_TOPK),
+                            count_i32(idx.ratio),
+                            count_i32(max_comp_len),
+                            count_i32(score_stride),
+                            count_i32(max_cand_blocks),
+                            count_i32(cand_block_stride),
+                            count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                            count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                            cand_mode,
+                            count_i32(ds41::INDEX_N_HEADS),
+                            count_i32(ds41::INDEX_HEAD_DIM),
+                            s,
+                        )
+                    },
+                    "indexer_score_topk_candidates",
+                )?;
+                off += sub;
+            }
         } else {
             check_cuda(
                 #[expect(

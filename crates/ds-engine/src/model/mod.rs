@@ -100,6 +100,10 @@ use ds_weights::SafetensorsStore;
 use half::bf16;
 use tracing::info;
 
+use self::arena_color::{
+    ArenaPlan, ArenaSlice, decode_indexer_row_tile_plan, plan_prefill_arena, plan_scratch_arena,
+};
+
 /// Global water-filling `HBM3e` routed-expert budget across all 40 hidden layers (`40 * 318 = 12,720`).
 /// Sized for GB300 (`249.5 GiB` `HBM3e`) so `128/128` HBM `DSpark-5` experts, `M=8192` prefill
 /// scratch, and all post-boot CUDA Graphs fit with comfortable headroom even under Node-1 page cache.
@@ -952,16 +956,23 @@ pub struct LayerWeights {
 }
 
 /// Reusable GPU activation scratch buffers (allocated once at startup -> zero runtime `cudaMalloc`!).
+///
+/// Transient per-step activation buffers are packed into a single 256-byte-aligned
+/// graph-colored `HBM3e` arena (`_transient_arena`) planned and verified by [`arena_color`].
 #[derive(Debug)]
 pub struct ScratchBuffers {
-    /// Packd batch rows the scratch buffers were sized for.
+    /// Packed batch rows the scratch buffers were sized for.
     pub max_batch: usize,
+    /// Backing 256-byte-aligned `HBM3e` arena owning all colored transient [`ArenaSlice`]s.
+    _transient_arena: DeviceBuf<u8>,
+    /// Verified interference-graph coloring plan for `_transient_arena`.
+    pub arena_plan: ArenaPlan,
     /// `[B, 4, 5120]`
     pub h_hc: DeviceBuf<u16>,
     /// `[B, 4, 5120]`
     pub h_hc_alt: DeviceBuf<u16>,
-    /// `[B, 5120]`
-    pub h_flat: DeviceBuf<u16>,
+    /// `[B, 5120]` (colored transient)
+    pub h_flat: ArenaSlice<u16>,
     /// `[B, 5120]`
     pub h_norm: DeviceBuf<u16>,
     /// `[B, 4]`
@@ -972,44 +983,40 @@ pub struct ScratchBuffers {
     pub comb_mix: DeviceBuf<f32>,
     /// `[B, 4]`
     pub next_pre_mix: DeviceBuf<f32>,
-    /// `[B, 1280]`
-    pub qr: DeviceBuf<u16>,
-    /// `[B, 64 * 512 = 32768]`
-    pub q: DeviceBuf<u16>,
-    /// `[B, 512]`
-    pub kv_cur: DeviceBuf<u8>,
-    /// `[B, 32768]`
-    pub attn_out: DeviceBuf<u16>,
-    /// `[B, 8192]`
-    pub o_lora: DeviceBuf<u16>,
+    /// `[B, 1792]` (colored transient)
+    pub qr: ArenaSlice<u16>,
+    /// `[B, 64 * 512 = 32768]` (colored transient)
+    pub q: ArenaSlice<u16>,
+    /// `[B, 528]` (colored transient)
+    pub kv_cur: ArenaSlice<u8>,
+    /// `[B, 32768]` (colored transient)
+    pub attn_out: ArenaSlice<u16>,
+    /// `[B, 8192]` (colored transient)
+    pub o_lora: ArenaSlice<u16>,
     /// `[B, 5120]`
     pub sub_out: DeviceBuf<u16>,
-    /// `[B, 384]`
-    pub gate_logits: DeviceBuf<f32>,
+    /// `[B, 384]` (colored transient)
+    pub gate_logits: ArenaSlice<f32>,
     /// `[B, 6]` `HBM3e` (zero NVLink-C2C round-trip!)
     pub moe_weights: DeviceBuf<f32>,
     /// `[B, 6]` `HBM3e` (zero NVLink-C2C round-trip!)
     pub moe_indices: DeviceBuf<i32>,
-    /// `[B, 4608]` (holds stacked w13 output!)
-    pub ffn_gate: DeviceBuf<u16>,
-    /// `[B, 2304]`
-    pub ffn_up: DeviceBuf<u16>,
-    /// `[B, 2304]`
-    pub ffn_act: DeviceBuf<u16>,
-    /// `[B, 6, 2304]`
-    pub moe_act: DeviceBuf<u16>,
-    /// `[B, 5120]`
-    pub sub_out_f32: DeviceBuf<f32>,
-    /// [`max_batch` * 6, 5120] deterministic zero-atomic W2 partials
-    pub moe_w2_partial_f32: DeviceBuf<f32>,
+    /// `[B, 4608]` (holds stacked w13 output! colored transient)
+    pub ffn_gate: ArenaSlice<u16>,
+    /// `[B, 2304]` (colored transient)
+    pub ffn_act: ArenaSlice<u16>,
+    /// `[B, 6, 2304]` (colored transient)
+    pub moe_act: ArenaSlice<u16>,
+    /// `[B, 5120]` (colored transient)
+    pub sub_out_f32: ArenaSlice<f32>,
+    /// [`max_batch` * 6, 5120] deterministic zero-atomic W2 partials (colored transient)
+    pub moe_w2_partial_f32: ArenaSlice<f32>,
     /// `[4096]`
     pub moe_group_ws: DeviceBuf<i32>,
-    /// `[B, 5120]`
-    pub expert_out: DeviceBuf<u16>,
     /// `[num_layers, max_batch, WINDOW_RING_CAP, 528]` `MXFP8`
     pub window_kv: DeviceBuf<u8>,
-    /// `[B, vocab]`
-    pub logits: DeviceBuf<f32>,
+    /// `[B, vocab]` (colored transient; aliases dead indexer/attention buffers at Layer 39)
+    pub logits: ArenaSlice<f32>,
     // ATS-coherent Grace-Blackwell NVLink-C2C UVA buffers (ZERO cudaMemcpyAsync per step!)
     /// `[B]`
     pub out_ids: UvaPinnedBuf<u32>,
@@ -1046,27 +1053,27 @@ pub struct ScratchBuffers {
     pub d_engram_ready: UvaPinnedBuf<u32>,
     /// `[1]` ATS-coherent expected epoch
     pub d_engram_expected: UvaPinnedBuf<u32>,
-    /// `[B, 25600]`
-    pub engram_kv_proj: DeviceBuf<u16>,
-    /// `[B, 1280]`
-    pub qr_norm: DeviceBuf<u16>,
-    /// `[B, 512]`
-    pub comp_kv_f32: DeviceBuf<f32>,
-    /// `[B, 512]`
-    pub comp_sc_f32: DeviceBuf<f32>,
-    /// `[B, 512]`
-    pub comp_latent: DeviceBuf<u16>,
-    /// `[B, 128]`
-    pub idx_k_raw_f32: DeviceBuf<f32>,
-    /// `[B, 4096]`
-    pub idx_q_bf16: DeviceBuf<u16>,
-    /// `[B, 32]`
-    pub idx_w_f32: DeviceBuf<f32>,
-    /// [B, `max_seq_len`] (64 MiB HBM at B=16, 1M)
-    pub idx_score_scratch: DeviceBuf<f32>,
-    /// [B, `max_seq_len` / 8] (8 MiB HBM for Layer 20)
-    pub cand_block_scores: DeviceBuf<f32>,
-    /// `[B, 2048]` (128 KiB HBM for Layers 24/28/32/36)
+    /// `[B, 25600]` (colored transient)
+    pub engram_kv_proj: ArenaSlice<u16>,
+    /// `[B, 1280]` (colored transient)
+    pub qr_norm: ArenaSlice<u16>,
+    /// `[B, 512]` (colored transient)
+    pub comp_kv_f32: ArenaSlice<f32>,
+    /// `[B, 512]` (colored transient)
+    pub comp_sc_f32: ArenaSlice<f32>,
+    /// `[B, 512]` (colored transient)
+    pub comp_latent: ArenaSlice<u16>,
+    /// `[B, 128]` (colored transient)
+    pub idx_k_raw_f32: ArenaSlice<f32>,
+    /// `[B, 4096]` (colored transient)
+    pub idx_q_bf16: ArenaSlice<u16>,
+    /// `[B, 32]` (colored transient)
+    pub idx_w_f32: ArenaSlice<f32>,
+    /// `[min(B, 4), max_seq_len]` row-tiled decode indexer scores (`16 MiB` vs `64 MiB`, colored transient)
+    pub idx_score_scratch: ArenaSlice<f32>,
+    /// `[min(B, 4), max_seq_len / 8]` row-tiled candidate block scores (`2 MiB` vs `8 MiB`, colored transient)
+    pub cand_block_scores: ArenaSlice<f32>,
+    /// `[B, 2048]` (128 KiB HBM for Layers 20..36, persistent across layers)
     pub cand_blocks: DeviceBuf<i32>,
     /// 4 KV sources in paged Grace ATS/UVA (`compress_kv` FP4-E4M3 + `index_k` MXFP4 + UVA page table).
     pub paged_kv: Vec<PagedKvSource>,
@@ -1132,43 +1139,120 @@ impl ScratchBuffers {
                 }
             }
         }
-        let max_cand_blocks = if full {
-            max_seq_len.div_ceil(ds41::CANDIDATE_BLOCK_SIZE)
-        } else {
-            1
-        };
+        let (arena_plan, aidx) = plan_scratch_arena(max_batch, vocab_size, max_seq_len, full)?;
+        let transient_arena = DeviceBuf::<u8>::alloc(arena_plan.total_bytes)?;
+
+        let h_flat = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.h_flat), max_batch * d)?;
+        let qr = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.qr),
+            max_batch * (ds41::Q_LORA_RANK + ds41::HEAD_DIM),
+        )?;
+        let q = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.q), max_batch * q_dim)?;
+        let kv_cur = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.kv_cur), max_batch * WIN_KV_BYTES)?;
+        let attn_out = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.attn_out), max_batch * q_dim)?;
+        let o_lora = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.o_lora), max_batch * o_dim)?;
+        let gate_logits = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.gate_logits),
+            max_batch * ds41::N_ROUTED_EXPERTS,
+        )?;
+        let ffn_gate = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.ffn_gate), max_batch * inter * 2)?;
+        let ffn_act = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.ffn_act), max_batch * inter)?;
+        let moe_act = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.moe_act),
+            max_batch * ds41::NUM_EXPERTS_PER_TOK * inter,
+        )?;
+        let sub_out_f32 = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.sub_out_f32), max_batch * d)?;
+        let moe_w2_partial_f32 = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.moe_w2_partial_f32),
+            max_batch * ds41::NUM_EXPERTS_PER_TOK * d,
+        )?;
+        let logits = ArenaSlice::from_arena(&transient_arena, arena_plan.offset(aidx.logits), max_batch * vocab_size)?;
+        let engram_kv_proj = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.engram_kv_proj),
+            aidx.engram_kv_proj_elems,
+        )?;
+        let qr_norm = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.qr_norm),
+            max_batch * ds41::Q_LORA_RANK,
+        )?;
+        let comp_kv_f32 = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.comp_kv_f32),
+            max_batch * ds41::HEAD_DIM,
+        )?;
+        let comp_sc_f32 = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.comp_sc_f32),
+            max_batch * ds41::HEAD_DIM,
+        )?;
+        let comp_latent = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.comp_latent),
+            max_batch * ds41::HEAD_DIM,
+        )?;
+        let idx_k_raw_f32 = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.idx_k_raw_f32),
+            max_batch * ds41::INDEX_HEAD_DIM,
+        )?;
+        let idx_q_bf16 = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.idx_q_bf16),
+            max_batch * ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM,
+        )?;
+        let idx_w_f32 = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.idx_w_f32),
+            max_batch * ds41::INDEX_N_HEADS,
+        )?;
+        let idx_score_scratch = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.idx_score_scratch),
+            aidx.idx_score_elems,
+        )?;
+        let cand_block_scores = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(aidx.cand_block_scores),
+            aidx.cand_block_scores_elems,
+        )?;
 
         Ok(Self {
             max_batch,
+            _transient_arena: transient_arena,
+            arena_plan,
             h_hc: DeviceBuf::alloc(max_batch * hc * d)?,
             h_hc_alt: DeviceBuf::alloc(max_batch * hc * d)?,
-            h_flat: DeviceBuf::alloc(max_batch * d)?,
+            h_flat,
             h_norm: DeviceBuf::alloc(max_batch * d)?,
             pre_mix: DeviceBuf::alloc(max_batch * hc)?,
             post_mix: DeviceBuf::alloc(max_batch * hc)?,
             comb_mix: DeviceBuf::alloc(max_batch * hc * hc)?,
             next_pre_mix: DeviceBuf::alloc(max_batch * hc)?,
-            qr: DeviceBuf::alloc(max_batch * (ds41::Q_LORA_RANK + ds41::HEAD_DIM))?,
-            q: DeviceBuf::alloc(max_batch * q_dim)?,
-            kv_cur: DeviceBuf::alloc(max_batch * WIN_KV_BYTES)?,
-            attn_out: DeviceBuf::alloc(max_batch * q_dim)?,
-            o_lora: DeviceBuf::alloc(max_batch * o_dim)?,
+            qr,
+            q,
+            kv_cur,
+            attn_out,
+            o_lora,
             sub_out: DeviceBuf::alloc(max_batch * d)?,
-            gate_logits: DeviceBuf::alloc(max_batch * ds41::N_ROUTED_EXPERTS)?,
+            gate_logits,
             moe_weights: DeviceBuf::alloc(max_batch * ds41::NUM_EXPERTS_PER_TOK)?,
             moe_indices: DeviceBuf::alloc(max_batch * ds41::NUM_EXPERTS_PER_TOK)?,
-            ffn_gate: DeviceBuf::alloc(max_batch * inter * 2)?,
-            ffn_up: DeviceBuf::alloc(max_batch * inter)?,
-            ffn_act: DeviceBuf::alloc(max_batch * inter)?,
-            moe_act: DeviceBuf::alloc(max_batch * ds41::NUM_EXPERTS_PER_TOK * inter)?,
-            sub_out_f32: DeviceBuf::alloc(max_batch * d)?,
-            moe_w2_partial_f32: DeviceBuf::alloc(max_batch * ds41::NUM_EXPERTS_PER_TOK * d)?,
+            ffn_gate,
+            ffn_act,
+            moe_act,
+            sub_out_f32,
+            moe_w2_partial_f32,
             moe_group_ws: DeviceBuf::alloc(4096)?,
-            expert_out: DeviceBuf::alloc(max_batch * d)?,
             window_kv: DeviceBuf::alloc(
                 num_layers * max_batch * WINDOW_RING_CAP * WIN_KV_BYTES,
             )?,
-            logits: DeviceBuf::alloc(max_batch * vocab_size)?,
+            logits,
             out_ids: UvaPinnedBuf::alloc(max_batch)?,
             d_sample_temps: UvaPinnedBuf::alloc(max_batch)?,
             d_sample_top_ps: UvaPinnedBuf::alloc(max_batch)?,
@@ -1207,16 +1291,16 @@ impl ScratchBuffers {
                 f.as_mut_slice().fill(0);
                 f
             },
-            engram_kv_proj: DeviceBuf::alloc(if full { max_batch * (hc + 1) * d } else { 1 })?,
-            qr_norm: DeviceBuf::alloc(max_batch * ds41::Q_LORA_RANK)?,
-            comp_kv_f32: DeviceBuf::alloc(max_batch * ds41::HEAD_DIM)?,
-            comp_sc_f32: DeviceBuf::alloc(max_batch * ds41::HEAD_DIM)?,
-            comp_latent: DeviceBuf::alloc(max_batch * ds41::HEAD_DIM)?,
-            idx_k_raw_f32: DeviceBuf::alloc(max_batch * ds41::INDEX_HEAD_DIM)?,
-            idx_q_bf16: DeviceBuf::alloc(max_batch * ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM)?,
-            idx_w_f32: DeviceBuf::alloc(max_batch * ds41::INDEX_N_HEADS)?,
-            idx_score_scratch: DeviceBuf::alloc(max_batch * max_seq_len)?,
-            cand_block_scores: DeviceBuf::alloc(max_batch * max_cand_blocks)?,
+            engram_kv_proj,
+            qr_norm,
+            comp_kv_f32,
+            comp_sc_f32,
+            comp_latent,
+            idx_k_raw_f32,
+            idx_q_bf16,
+            idx_w_f32,
+            idx_score_scratch,
+            cand_block_scores,
             cand_blocks: DeviceBuf::alloc(if full {
                 max_batch * ds41::CANDIDATE_TOPK_BLOCKS
             } else {
@@ -1263,73 +1347,83 @@ impl PrefillInputBank {
     }
 }
 
-/// Dedicated reusable large-chunk prefill scratch (`PREFILL_MAX_M = 4096`, `PREFILL_ATTN_STRIP_M = 512`).
-/// Uses ~588 MiB `HBM3e` for activations (aliasing `moe_a_f16`+`moe_act_f16` inside dead `h_hc` during `MoE`
-/// and `dspark_main_hidden` inside dead `cand_blocks` at layers 37..39) plus an adaptive multi-bank
-/// Copy-Engine HBM staging ring (`2..=12` banks x `4` experts, dynamically sized from free HBM while
-/// always leaving >= 384 MiB safety headroom) so cold Grace-C2C copies hide deeply behind HBM `MoE`!
+/// Dedicated reusable large-chunk prefill scratch (`PREFILL_MAX_M = 8192`).
+///
+/// Packs all per-layer transient activations (attention Q/QR/`o_lora`, Engram projection,
+/// compressor/indexer intermediates + 64 MiB/8 MiB indexer score scratch, shared FFN gate,
+/// router logits, and routed W2 partials) into a single 256-byte-aligned graph-colored `HBM3e`
+/// arena (`_transient_arena`), reclaiming `~369 MiB` at `M = 8192` vs separate allocations.
 #[derive(Debug)]
 pub struct PrefillScratch {
     /// Largest `M` (prefill strip rows) the prefill scratch was sized for.
     pub max_m: usize,
     /// Strip row count (`M`) the current prefill runs.
     pub strip_m: usize,
-    /// `[max_m, 4, 5120]` `BF16` (160 MiB at M=4096). Also aliases `moe_a_f16` `[0..max_m*5120)` and
+    /// Backing 256-byte-aligned `HBM3e` arena owning all colored transient [`ArenaSlice`]s.
+    _transient_arena: DeviceBuf<u8>,
+    /// Verified interference-graph coloring plan for `_transient_arena`.
+    pub arena_plan: ArenaPlan,
+    /// `[max_m, 4, 5120]` `BF16` (320 MiB at M=8192). Also aliases `moe_a_f16` `[0..max_m*5120)` and
     /// `moe_act_f16` `[max_m*5120..max_m*(5120+6*2304))` during routed `MoE` when `h_a` is dead!
     pub h_hc: DeviceBuf<u16>,
-    /// `[4096, 4, 5120]` (160.0 MiB)
+    /// `[max_m, 4, 5120]`
     pub h_hc_alt: DeviceBuf<u16>,
-    /// `[4096, 5120]`    (40.0 MiB)
+    /// `[max_m, 5120]`
     pub h_norm: DeviceBuf<u16>,
-    /// `[4096, 4]`
+    /// `[max_m, 4]`
     pub pre_mix: DeviceBuf<f32>,
-    /// `[4096, 4]`
+    /// `[max_m, 4]`
     pub post_mix: DeviceBuf<f32>,
-    /// `[4096, 16]`
+    /// `[max_m, 16]`
     pub comb_mix: DeviceBuf<f32>,
-    /// `[4096, 4]`
+    /// `[max_m, 4]`
     pub next_pre_mix: DeviceBuf<f32>,
-    /// `[4096, 4]`
+    /// `[max_m, 4]`
     pub d_init_pre: DeviceBuf<f32>,
-    // 512-token strip-sized attention/Engram/shared buffers (0 extra HBM vs M=512!):
-    /// `[512, 1792]`     (1.75 MiB)
-    pub qr: DeviceBuf<u16>,
-    /// `[512, 1280]`     (1.25 MiB)
-    pub qr_norm: DeviceBuf<u16>,
-    /// Attention Q / Engram projection, then FP32 routed W2 partials on the same stream.
-    pub q_or_shared: DeviceBuf<f32>,
-    /// `[512, 8192]`     (8.0 MiB)
-    pub o_lora: DeviceBuf<u16>,
-    /// `[512, 4608]`     (4.5 MiB)
-    pub ffn_gate: DeviceBuf<u16>,
-    /// `[512, 512]`
-    pub comp_kv_f32: DeviceBuf<f32>,
-    /// `[512, 512]`
-    pub comp_sc_f32: DeviceBuf<f32>,
-    /// `[512, 512]`
-    pub comp_latent: DeviceBuf<u16>,
-    /// `[512, 128]`
-    pub idx_k_raw_f32: DeviceBuf<f32>,
-    /// `[512, 4096]`     (4.0 MiB)
-    pub idx_q_bf16: DeviceBuf<u16>,
-    /// `[512, 32]`
-    pub idx_w_f32: DeviceBuf<f32>,
+    // Graph-colored transient activation views inside `_transient_arena`:
+    /// `[strip_m, 5, 5120]` Engram KV projection (Phase 0).
+    pub engram_kv_proj: ArenaSlice<u16>,
+    /// `[strip_m, 1792]` (Phase 1..3)
+    pub qr: ArenaSlice<u16>,
+    /// `[strip_m, 32768]` Attention Q (Phase 3..4).
+    pub q: ArenaSlice<u16>,
+    /// `[max_m, 6, 5120]` FP32 routed W2 partials (Phase 8).
+    pub q_or_shared: ArenaSlice<f32>,
+    /// `[strip_m, 8192]` (Phase 5)
+    pub o_lora: ArenaSlice<u16>,
+    /// `[strip_m, 4608]` (Phase 6)
+    pub ffn_gate: ArenaSlice<u16>,
+    /// `[strip_m, 512]` (Phase 2)
+    pub comp_kv_f32: ArenaSlice<f32>,
+    /// `[strip_m, 512]` (Phase 2)
+    pub comp_sc_f32: ArenaSlice<f32>,
+    /// `[strip_m, 512]` (Phase 2 & Phase 9 `DSpark` seeding)
+    pub comp_latent: ArenaSlice<u16>,
+    /// `[strip_m, 128]` (Phase 2)
+    pub idx_k_raw_f32: ArenaSlice<f32>,
+    /// `[strip_m, 4096]` (Phase 3)
+    pub idx_q_bf16: ArenaSlice<u16>,
+    /// `[strip_m, 32]` (Phase 2..3)
+    pub idx_w_f32: ArenaSlice<f32>,
+    /// Full-width prefill indexer score scratch (64 MiB at `M >= 4096`, Phase 3 — 0 extra HBM!).
+    pub idx_score_scratch: ArenaSlice<f32>,
+    /// Full-width prefill candidate block scores (8 MiB at `M >= 4096`, Phase 3 — 0 extra HBM!).
+    pub cand_block_scores: ArenaSlice<f32>,
     /// Shared expert BF16 output retained through post-FFN reduction for the whole chunk.
     pub sub_out: DeviceBuf<u16>,
-    /// `[512, 384]`      (0.75 MiB; router runs in <=512 strips!)
-    pub gate_logits: DeviceBuf<f32>,
-    /// `[8192, 6]`
+    /// `[strip_m, 384]` (Phase 7)
+    pub gate_logits: ArenaSlice<f32>,
+    /// `[max_m, 6]`
     pub moe_weights: DeviceBuf<f32>,
-    /// `[8192, 6]`
+    /// `[max_m, 6]`
     pub moe_indices: DeviceBuf<i32>,
     /// `[65536]`
     pub moe_group_ws: DeviceBuf<i32>,
-    /// `[PREFILL_WIN_RING, 528]` `MXFP8` rolling ring!
+    /// `[PREFILL_WIN_RING, 528]` `MXFP8` rolling ring (read by `aux_stream` — kept persistent).
     pub prefill_win_kv: DeviceBuf<u8>,
-    /// `[8192, 640]`   (20.0 MiB)
+    /// `[max_m, 640]` (persistent across non-indexer layers)
     pub d_active_topk_idxs: DeviceBuf<i32>,
-    /// `[8192, 2048]` i32 (64.0 MiB, live L20..L36). Also aliases `dspark_main_hidden`
-    /// (`[512, 3, 5120]` `BF16` = 15.0 MiB) at layers 37..39 after L36 finishes!
+    /// `[max_m, 2048]` i32 (live L20..L36). Also aliases `dspark_main_hidden` at layers 37..39.
     pub cand_blocks: DeviceBuf<i32>,
     // Adaptive multi-bank HBM cold-expert Copy-Engine staging ring (`cold_stage_banks * cold_stage_per_bank * EXP_STRIDE`)
     /// Grace slab holding cold-expert weights DMA-ed ahead of the strip.
@@ -1468,9 +1562,9 @@ fn hash_prefill_tokens(tokens: &[u32]) -> u64 {
 }
 
 impl PrefillScratch {
-    /// BF16 view before the same stream reuses the storage for FP32 partials.
+    /// BF16 attention Q view inside the colored transient arena.
     fn q_bf16_ptr(&self) -> *mut u16 {
-        self.q_or_shared.as_ptr().cast_mut().cast()
+        self.q.as_ptr().cast_mut()
     }
 
     #[expect(
@@ -1493,14 +1587,10 @@ impl PrefillScratch {
         let d = ds41::HIDDEN_SIZE;
         let hc = ds41::HC_MULT;
         let inter = ds41::MOE_INTERMEDIATE_SIZE;
-        let q_dim = ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM;
         let o_dim = ds41::O_GROUPS * ds41::O_LORA_RANK;
-        // Q dies before routed W2 on the main stream. Reuse its allocation
-        // for six FP32 partials, counted here in u16 elements (+288 MiB net
-        // at M=8192 after removing the old FP32 atomic accumulation buffer).
-        let shared_elems = (strip_m * q_dim)
-            .max(strip_m * (hc + 1) * d)
-            .max(max_m * ds41::NUM_EXPERTS_PER_TOK * d * 2);
+
+        let (arena_plan, pidx) =
+            plan_prefill_arena(max_m, strip_m, GB300_ACTUAL_MAX_CONTEXT_TOKENS)?;
 
         // Verify non-overlapping alias capacities at allocation time.
         let hc_elems = max_m * hc * d;
@@ -1519,15 +1609,10 @@ impl PrefillScratch {
             + max_m * d * 2       // h_norm
             + max_m * d * 2       // sub_out
             + max_m * (4 + 4 + 16 + 4 + 4) * 4
-            + strip_m * (ds41::Q_LORA_RANK + ds41::HEAD_DIM + ds41::Q_LORA_RANK) * 2
-            + shared_elems * 2
-            + strip_m * o_dim * 2
-            + strip_m * inter * 2 * 2
-            + strip_m * ds41::N_ROUTED_EXPERTS * 4 // gate_logits (strip-sized!)
+            + arena_plan.total_bytes
             + max_m * ds41::NUM_EXPERTS_PER_TOK * 8
             + group_ws_elems * 4
-            + PREFILL_WIN_RING * ds41::HEAD_DIM * 2
-            + strip_m * (ds41::HEAD_DIM * 10 + ds41::INDEX_HEAD_DIM * 4 + ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM * 2 + ds41::INDEX_N_HEADS * 4)
+            + PREFILL_WIN_RING * WIN_KV_BYTES
             + max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK) * 4
             + cand_elems * 4;
 
@@ -1562,6 +1647,83 @@ impl PrefillScratch {
         let mut d_cold_meta_uva = UvaPinnedBuf::<i32>::alloc(1 + 3 * ds41::N_ROUTED_EXPERTS)?;
         d_cold_meta_uva.as_mut_slice().fill(0);
 
+        let transient_arena = DeviceBuf::<u8>::alloc(arena_plan.total_bytes)?;
+        let engram_kv_proj = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.engram_kv_proj),
+            strip_m * (hc + 1) * d,
+        )?;
+        let qr = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.qr),
+            strip_m * (ds41::Q_LORA_RANK + ds41::HEAD_DIM),
+        )?;
+        let q = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.q),
+            pidx.q_bf16_elems,
+        )?;
+        let q_or_shared = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.moe_w2_partials),
+            pidx.moe_w2_partials_elems,
+        )?;
+        let o_lora = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.o_lora),
+            strip_m * o_dim,
+        )?;
+        let ffn_gate = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.ffn_gate),
+            strip_m * inter * 2,
+        )?;
+        let comp_kv_f32 = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.comp_kv_f32),
+            strip_m * ds41::HEAD_DIM,
+        )?;
+        let comp_sc_f32 = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.comp_sc_f32),
+            strip_m * ds41::HEAD_DIM,
+        )?;
+        let comp_latent = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.comp_latent),
+            strip_m * ds41::HEAD_DIM,
+        )?;
+        let idx_k_raw_f32 = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.idx_k_raw_f32),
+            strip_m * ds41::INDEX_HEAD_DIM,
+        )?;
+        let idx_q_bf16 = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.idx_q_bf16),
+            strip_m * ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM,
+        )?;
+        let idx_w_f32 = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.idx_w_f32),
+            strip_m * ds41::INDEX_N_HEADS,
+        )?;
+        let idx_score_scratch = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.idx_score_scratch),
+            pidx.idx_score_elems,
+        )?;
+        let cand_block_scores = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.cand_block_scores),
+            pidx.cand_block_scores_elems,
+        )?;
+        let gate_logits = ArenaSlice::from_arena(
+            &transient_arena,
+            arena_plan.offset(pidx.gate_logits),
+            strip_m * ds41::N_ROUTED_EXPERTS,
+        )?;
+
         let h_hc = DeviceBuf::alloc(hc_elems)?;
         let h_hc_alt = DeviceBuf::alloc(hc_elems)?;
         let h_norm = DeviceBuf::alloc(max_m * d)?;
@@ -1569,19 +1731,7 @@ impl PrefillScratch {
         let post_mix = DeviceBuf::alloc(max_m * hc)?;
         let comb_mix = DeviceBuf::alloc(max_m * hc * hc)?;
         let next_pre_mix = DeviceBuf::alloc(max_m * hc)?;
-        let qr = DeviceBuf::alloc(strip_m * (ds41::Q_LORA_RANK + ds41::HEAD_DIM))?;
-        let qr_norm = DeviceBuf::alloc(strip_m * ds41::Q_LORA_RANK)?;
-        let q_or_shared = DeviceBuf::alloc(shared_elems.div_ceil(2))?;
-        let o_lora = DeviceBuf::alloc(strip_m * o_dim)?;
-        let ffn_gate = DeviceBuf::alloc(strip_m * inter * 2)?;
-        let comp_kv_f32 = DeviceBuf::alloc(strip_m * ds41::HEAD_DIM)?;
-        let comp_sc_f32 = DeviceBuf::alloc(strip_m * ds41::HEAD_DIM)?;
-        let comp_latent = DeviceBuf::alloc(strip_m * ds41::HEAD_DIM)?;
-        let idx_k_raw_f32 = DeviceBuf::alloc(strip_m * ds41::INDEX_HEAD_DIM)?;
-        let idx_q_bf16 = DeviceBuf::alloc(strip_m * ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM)?;
-        let idx_w_f32 = DeviceBuf::alloc(strip_m * ds41::INDEX_N_HEADS)?;
         let sub_out = DeviceBuf::alloc(max_m * d)?;
-        let gate_logits = DeviceBuf::alloc(strip_m * ds41::N_ROUTED_EXPERTS)?;
         let moe_weights = DeviceBuf::alloc(max_m * ds41::NUM_EXPERTS_PER_TOK)?;
         let moe_indices = DeviceBuf::alloc(max_m * ds41::NUM_EXPERTS_PER_TOK)?;
         let moe_group_ws = DeviceBuf::alloc(group_ws_elems)?;
@@ -1661,6 +1811,8 @@ impl PrefillScratch {
         Ok(Self {
             max_m,
             strip_m,
+            _transient_arena: transient_arena,
+            arena_plan,
             h_hc,
             h_hc_alt,
             h_norm,
@@ -1669,8 +1821,9 @@ impl PrefillScratch {
             comb_mix,
             next_pre_mix,
             d_init_pre,
+            engram_kv_proj,
             qr,
-            qr_norm,
+            q,
             q_or_shared,
             o_lora,
             ffn_gate,
@@ -1680,6 +1833,8 @@ impl PrefillScratch {
             idx_k_raw_f32,
             idx_q_bf16,
             idx_w_f32,
+            idx_score_scratch,
+            cand_block_scores,
             sub_out,
             gate_logits,
             moe_weights,
@@ -4480,6 +4635,7 @@ pub(crate) fn sample_batch_logits(
 }
 
 
+pub mod arena_color;
 mod decode;
 mod dspark;
 mod expert_interest;
