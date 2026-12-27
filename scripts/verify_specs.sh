@@ -87,6 +87,8 @@ check_pass "D1Sidecar (liveness)"     specs/D1SidecarLiveness.cfg      specs/D1S
 check_pass "RtxSidecarMux"            specs/RtxSidecarMux.cfg          specs/RtxSidecarMux.tla       auto
 check_pass "RtxSidecarMux (liveness)" specs/RtxSidecarMuxLiveness.cfg  specs/RtxSidecarMux.tla       1
 check_pass "VisionCache"              specs/VisionCache.cfg            specs/VisionCache.tla         auto
+check_pass "Discovery"                specs/Discovery.cfg              specs/Discovery.tla           auto
+check_pass "ImageReplay"              specs/ImageReplay.cfg            specs/ImageReplay.tla         auto
 check_pass "StructuredOutput"         specs/StructuredOutput.cfg       specs/StructuredOutput.tla    auto
 check_pass "PrefixCoalesceEvict"      specs/PrefixCoalesceEvict.cfg    specs/PrefixCoalesceEvict.tla auto
 
@@ -118,8 +120,13 @@ check_expected_fail "RtxSidecarMuxBrokenKillBusy"    specs/RtxSidecarMuxBrokenKi
 check_expected_fail "RtxSidecarMuxBrokenGpuMix"      specs/RtxSidecarMuxBrokenGpuMix.cfg        specs/RtxSidecarMux.tla       12 invariant
 check_expected_fail "VisionCacheBrokenCap"           specs/VisionCacheBrokenCap.cfg             specs/VisionCache.tla         12 invariant
 check_expected_fail "VisionCacheBrokenArena"         specs/VisionCacheBrokenArena.cfg           specs/VisionCache.tla         12 invariant
+for bug in Mid Tools Search Validation Prefix Image Sidecar; do
+  check_expected_fail "DiscoveryBroken$bug" "specs/DiscoveryBroken$bug.cfg" specs/Discovery.tla 12 invariant
+done
+check_expected_fail "ImageReplayBrokenTool"          specs/ImageReplayBrokenTool.cfg           specs/ImageReplay.tla         12 invariant
+check_expected_fail "ImageReplayBrokenPixels"        specs/ImageReplayBrokenPixels.cfg         specs/ImageReplay.tla         12 invariant
 check_expected_fail "StructuredOutputBroken"         specs/StructuredOutputBroken.cfg           specs/StructuredOutput.tla    12 invariant
 check_expected_fail "PrefixCoalesceBrokenUserBranch" specs/PrefixCoalesceEvictBrokenUserBranch.cfg specs/PrefixCoalesceEvict.tla 12 invariant
 check_expected_fail "PrefixCoalesceBrokenCycle"      specs/PrefixCoalesceEvictBrokenCycle.cfg   specs/PrefixCoalesceEvict.tla 12 invariant
 
-echo "=== All 24 specs (17 modules + 7 liveness) + 30 mutation checks verified ==="
+echo "=== All 26 specs (19 modules + 7 liveness) + 39 mutation checks verified ==="

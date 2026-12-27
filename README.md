@@ -41,7 +41,7 @@ hidden grader tests passing):
 - **Monoio `io_uring` serving**: Thread-per-core `monoio` (`io_uring` × 4) OpenAI `/v1/responses` + `/v1/chat/completions` + vLLM-compatible `/metrics` server with clean client-disconnect cancellation and graceful `ds serve --reload`.
 - **O(1) prefix-cached KV pool & coherent Grace UVA tiering**: `IntrusiveFreeList` KV block allocator (45k-token warm admit `936 ms → 0.84 ms`); full 1M-token virtual KV pool in ATS-coherent Grace UVA with hot-prefix HBM3e first-touch and even-aligned partial-prefix reuse via `Arc<WindowBlock>` snapshots.
 - **Dynamic zero-stall expert hot-swapping & Grace CPU overlap**: Runtime `expert_ptr_table` indirection patched on the Compute Engine (~1.5 µs) so HBM3e and Grace UVA expert slots swap between steps without CUDA Graph recapture; 72-core Grace parallel Engram row gathers + non-blocking `mincore`-gated background page-cache warmer overlapped with GPU execution via UVA release/acquire flags.
-- **100% formal protocol verification (TLA+ via `everystate`)**: 14 TLA+ modules, 21 safety + liveness specs, 24 bug-catching broken mutations, and live Rust `everystate conform` trace tests covering every concurrent protocol (engine, hot-swap, scheduler lanes, idle warmup, KV pool, prefix-cache thinking boundary, HTTP API, SSE FSMs, DSML parser, stream printer, and sidecar mux; `just verify-specs` runs in `< 1s`).
+- **Protocol verification (TLA+ via `everystate`)**: bounded safety and liveness checks, broken mutations and Rust conformance traces, including image replay and tool results. See [specs](specs/README.md).
 - **Symlink-only model contract**: Fixed relative symlinks (`./models/{name}`), no Hugging Face cache scanning, no startup downloads, no `--model-dir` or env-var overrides.
 - **RTX PRO 2000 Blackwell sidecars**: Isolated RTX-only OS processes (`sm_120a`, `LiquidAI/d1-3B` decision endpoint and `Qwen3-Embedding-8B` `/v1/embeddings` proxy, coordinated by a mutually-exclusive TLA+-verified `RtxSidecarMux`) that exist primarily to get productive value out of the extra 16 GiB RTX PRO 2000 display GPU without touching GB300 HBM or ATS state.
 
@@ -222,8 +222,9 @@ keep every individual cycle capped at `<= 300s` via `./scripts/run_test_cycle.sh
 | --- | --- |
 | `just build` | Build the full workspace in release mode (`--locked`) |
 | `just install` | Build and install the release `ds` binary into `~/.cargo/bin` |
-| `just verify-specs` | Exhaustively model-check all 15 TLA+ specs (11 modules + 4 liveness) and 17 broken mutations (`< 1s`) |
-| `just test-conform` | Run all 10 live Rust `everystate conform` trace-conformance tests |
+| `just eval-vision` | Run a scored conversation with accumulating images plus swap and tool-result controls against local `ds` (port 8002). Writes `evals/logs/vision-torture-*/`. |
+| `just verify-specs` | Check the TLA+ models and confirm broken mutations fail |
+| `just test-conform` | Check Rust traces against the TLA+ specs |
 | `just test` | Run `verify-specs` plus all workspace CPU & conform tests (safe alongside a live GB300 server) |
 | `just bench [url]` | Measure `C = 1` and `C = 4` max turn TPS, per-stream/aggregate TPS, TTFT, ITL, cache hit %, and DSpark acceptance on a 3-turn ~4k shared-prefix coding task (`results/bench-coding-<ts>.json`) |
 | `just bench-mmlu [url]` | Run ~10 minutes of stratified MMLU-Pro (`100` cases across 2× `<=300s` slices at `C = 4`, `temp = 1.0`) |
@@ -316,11 +317,22 @@ The installer reuses mise when available, installs **Bun 1.4.5** without changin
 any global mise tool selection, and installs the **latest Pi** release from npm into
 `~/.pi-local/runtime` (rerunning upgrades it; the landing page shows the current
 npm version). `~/.local/bin/pi-local` uses `mise exec bun@1.4.5` to run
-Pi under Bun, with `PI_CODING_AGENT_DIR=~/.pi-local`. Configuration and sessions
-are isolated from the normal `~/.pi` installation. Bash/zsh login and interactive
-startup files and fish's `conf.d/pi-local.fish` gain idempotent PATH setup. A child
-installer cannot change its parent shell's PATH; the initial launch uses the full
-path, and new shells pick up the PATH addition.
+Pi under Bun, with `PI_CODING_AGENT_DIR=~/.pi-local`. Sessions and settings remain separate.
+The installer also registers `ds-local/current` and the full DeepSeek model ID in
+normal Pi's `~/.pi/agent/models.json`, preserving other providers, credentials and
+settings. Updates create a private backup. Unwritable, invalid or symlinked catalogs
+and conflicting provider origins are skipped, not overwritten. Shell PATH setup
+is best effort: if dotfiles are managed, launch `~/.local/bin/pi-local` directly.
+
+`GET /v1/models` and `GET /v1/models/{id}` expose the same `api`, `input`,
+`reasoning`, `thinkingLevelMap`, `contextWindow`, `maxTokens` and `compat` fields
+used by the Pi installer, plus a `capabilities` object. These are additive server
+extensions, not standard OpenAI discovery semantics. Only primary Responses cards
+include them. Image input depends on the loaded vision encoder. The server accepts
+mid-conversation `system`/`developer` messages and function declarations via
+`additional_tools` at their original transcript positions. Later definitions update
+an earlier addition, not a top-level tool. Tool search, configuration updates,
+strict function schemas and explicit cache retention are not advertised.
 
 `~/.pi-local/models.json` (Pi uses the plural filename) contains exactly the
 server's advertised model IDs and the request's server origin. Model scope and
@@ -355,25 +367,16 @@ The latter uses disposable homes to download the real Bun/Pi packages, verify th
 Pi model catalog, and exercise the terminal handoff with `--version`. It does not
 validate real inference or model quality.
 
-## Formal verification (100% protocol TLA+ coverage)
+## Formal verification
 
-Every concurrent GPU/CPU protocol, scheduler, KV pool, prompt/cache rule, HTTP
-route, streaming SSE wire protocol, parser, and CLI renderer in this repository
-is formally modeled in executable TLA+ under [specs/](specs/) and exhaustively
-model-checked with [`everystate`](https://github.com/mattzcarey/everystate) in
-**under 1 second** (`11` TLA+ modules, `15` safety + liveness specs, `17`
-bug-catching broken mutations, and `10` live Rust `everystate conform` trace
-tests):
+The [TLA+ models](specs/) describe selected concurrency and serving invariants.
+The verifier runs 26 configurations across 19 modules and checks 39 broken
+mutations. Run checks from the repository root within the cycle cap:
 
 ```bash
-# Exhaustively verify all 15 TLA+ specs + 17 broken-mutation checks (~0.8s):
-just verify-specs
-
-# Run all TLA+ specs + workspace CPU & `everystate conform` tests (safe alongside a live server):
-just test
-
-# Run only the 10 Rust trace-conformance tests against the TLA+ specs:
-just test-conform
+./scripts/run_test_cycle.sh --command just verify-specs
+./scripts/run_test_cycle.sh --command just test
+./scripts/run_test_cycle.sh --command just test-conform
 ```
 
 | Spec | Subsystem verified |
@@ -384,13 +387,14 @@ just test-conform
 | `specs/IdleWarmup.tla` | Post-boot deferred CUDA Graph warmup queue, immediate incoming-request preemption, slot-0 reset (+ liveness) |
 | `specs/KvCachePool.tla` | `PagedKvAllocator`, O(1) `IntrusiveFreeList`, refcounted prefix sharing, LRU eviction & hash unindexing |
 | `specs/PrefixCacheThinking.tla` | DeepSeek-V4.1 `drop_thinking`, `plen - 1` pre-`<think>` snapshots, post-decode snapshots, even-aligned partial restore |
+| `specs/ImageReplay.tla` | Same-size user and tool image replacements cannot reuse the changed span; unchanged retries can hit |
 | `specs/HttpApiSurface.tla` | All 9 HTTP routes, request validation (`400`/`413`/`503`), metrics accounting, graceful `SIGHUP` reload drain (+ liveness) |
 | `specs/ResponsesSse.tla` | `POST /v1/responses` streaming SSE lifecycle, single open item, exact `sequence_number` |
 | `specs/ChatCompletionsSse.tla` | `POST /v1/chat/completions` SSE chunks, `StopSequenceMatcher`, `include_usage`, contiguous tool-call indices |
 | `specs/DsmlParser.tla` | Streaming `<think>...</think>` + `<｜DSML｜ calls>` / `invoke` / `parameter` extraction + EOF invoke preservation |
 | `specs/StreamPrinter.tla` | CLI incremental `<think>` rail & answer rendering state machine |
 
-*Scope note: TLA+ covers 100% of finite-state protocol and concurrency invariants;
+*Scope note: Model checking covers the specified finite configurations, not every implementation behavior;
 GPU numerical precision and model output quality are gated separately by reference
 numerical tests and `evals/`.*
 
@@ -441,7 +445,7 @@ full-model inference results. Missing measurements are not passes or zeroes.
 | `crates/ds-cli` | `ds` query, chat, serve, and Pi commands |
 | `crates/ds-bench` | Benchmark and verification runner |
 | `models/{name}` | Required symlinks to local model checkpoints |
-| `specs/` | Executable TLA+ formal models (`11` modules, `15` specs, `17` broken mutations) verified by `everystate` |
+| `specs/` | Executable TLA+ formal models (`19` modules, `26` specs, `39` broken mutations) verified by `everystate` |
 | `scripts/` | Bounded test, formal verification, and benchmark entry points |
 | `docs/knowledge/` | Notes on non-obvious engine facts (KV layout, expert residency, audit blind spots, receipt provenance) |
 | `results/` | Experiment receipts and summaries |

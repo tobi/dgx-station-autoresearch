@@ -66,23 +66,17 @@ fn origin_from_headers(host_hdr: Option<&str>, proto_hdr: Option<&str>) -> Resul
 
 fn configuration(state: &AppState, origin: &str) -> Value {
     let context = ds_engine::actual_max_context_tokens(state.engine.mode()).unwrap_or(1_048_576);
+    let boot = state.engine.boot_diagnostics().unwrap_or_default();
     let models: Vec<Value> = state
         .served_models
         .iter()
         .map(|id| {
-            json!({
-                "id": id,
-                "name": if id == "current" { state.engine.model_name.as_str() } else { id.as_str() },
-                "api": "openai-responses",
-                "reasoning": true,
-                "input": ["text"],
-                "contextWindow": context,
-                "maxTokens": context,
-                "thinkingLevelMap": {"off": "none", "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
-                "samplingParams": {"temperature": 1.0, "top_p": 1.0},
-                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-                "compat": {"supportsLongCacheRetention": false, "supportsStrictMode": false}
-            })
+            let mut model = crate::responses_metadata(context, &boot);
+            model["id"] = json!(id);
+            model["name"] = json!(if id == "current" { state.engine.model_name.as_str() } else { id.as_str() });
+            model["samplingParams"] = json!({"temperature": 1.0, "top_p": 1.0});
+            model["cost"] = json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0});
+            model
         })
         .collect();
     json!({"providers": {"ds-local": {

@@ -226,19 +226,82 @@ impl ResponsesRequest {
         Ok(out)
     }
 
-    /// Collect all `input_image` / `image_url` strings in reading order across all message items.
-    pub fn collect_image_urls(&self) -> Vec<String> {
+    /// Whether the transcript declares tools in place.
+    pub fn has_additional_tools(&self) -> bool {
+        matches!(&self.input, ResponsesInput::Items(items) if items.iter().any(|item| matches!(item, ResponseInputItem::AdditionalTools { .. })))
+    }
+
+    /// Check updates without hoisting future tools into the initial system message.
+    ///
+    /// # Errors
+    /// Rejects invalid declarations, disabled tools and shadowing of top-level tools.
+    pub fn validate_additional_tools(&self) -> Result<(), String> {
+        let ResponsesInput::Items(items) = &self.input else {
+            return Ok(());
+        };
+        let mut reserved = None;
+        for item in items {
+            let ResponseInputItem::AdditionalTools { role, tools } = item else {
+                continue;
+            };
+            if self.tool_choice.as_ref().and_then(Value::as_str) == Some("none") {
+                return Err("additional_tools conflicts with tool_choice: none".into());
+            }
+            if !matches!(role.as_str(), "developer" | "system") || tools.is_empty() {
+                return Err(
+                    "additional_tools requires a developer or system role and nonempty tools"
+                        .into(),
+                );
+            }
+            let names = reserved.get_or_insert_with(|| {
+                self.tools
+                    .iter()
+                    .filter_map(ResponseTool::resolved_name)
+                    .collect::<std::collections::BTreeSet<_>>()
+            });
+            for tool in tools {
+                let name = tool.name.as_deref().unwrap_or_default();
+                if tool.kind != "function"
+                    || name.trim().is_empty()
+                    || tool.function.is_some()
+                    || !tool.parameters.as_ref().is_some_and(Value::is_object)
+                {
+                    return Err(
+                        "additional_tools requires named function tools with object parameters"
+                            .into(),
+                    );
+                }
+                if names.contains(name) {
+                    return Err(format!(
+                        "additional_tools cannot replace top-level tool {name}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Collect image URLs in prompt order across messages and tool results.
+    pub fn collect_image_urls(&self) -> Vec<&str> {
         let mut urls = Vec::new();
         if let ResponsesInput::Items(items) = &self.input {
             for item in items {
-                if let ResponseInputItem::Message { content, .. } = item
-                    && let ResponseMessageContent::Parts(parts) = content {
-                        for p in parts {
-                            if let Some(u) = p.image_url_str() {
-                                urls.push(u.to_owned());
-                            }
-                        }
+                let (ResponseInputItem::Message {
+                    content: ResponseMessageContent::Parts(parts),
+                    ..
+                }
+                | ResponseInputItem::FunctionCallOutput {
+                    output: ResponseToolOutput::Parts(parts),
+                    ..
+                }) = item
+                else {
+                    continue;
+                };
+                for part in parts {
+                    if let Some(url) = part.image_url_str() {
+                        urls.push(url);
                     }
+                }
             }
         }
         urls
@@ -327,13 +390,87 @@ pub enum ResponseInputItem {
         /// List of summary.
         summary: Vec<ReasoningTextPart>,
     },
+    /// Incremental function declarations at this position in the transcript.
+    #[serde(deserialize_with = "deserialize_additional_tools")]
+    AdditionalTools {
+        /// Developer or system.
+        role: String,
+        /// Newly available or replaced functions.
+        tools: Vec<ResponseTool>,
+    },
     /// Message.
+    #[serde(deserialize_with = "deserialize_message")]
     Message {
         /// Role.
         role: String,
         /// Content.
         content: ResponseMessageContent,
     },
+}
+
+// Prevent the untagged fallback from swallowing malformed updates with content.
+fn deserialize_message<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(String, ResponseMessageContent), D::Error> {
+    #[derive(Deserialize)]
+    struct Message {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        role: String,
+        content: ResponseMessageContent,
+        tools: Option<de::IgnoredAny>,
+    }
+    let msg = Message::deserialize(deserializer)?;
+    if !matches!(
+        msg.role.as_str(),
+        "developer" | "system" | "user" | "assistant"
+    ) {
+        return Err(de::Error::custom("unsupported message role"));
+    }
+    if msg.kind.as_deref() == Some("additional_tools") || msg.tools.is_some() {
+        return Err(de::Error::custom("unexpected tools in message"));
+    }
+    Ok((msg.role, msg.content))
+}
+
+fn deserialize_additional_tools<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(String, Vec<ResponseTool>), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Update {
+        #[serde(rename = "type")]
+        kind: String,
+        role: String,
+        tools: Vec<Function>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Function {
+        #[serde(rename = "type")]
+        kind: String,
+        name: String,
+        description: Option<String>,
+        parameters: serde_json::Map<String, Value>,
+        #[serde(rename = "strict")]
+        _strict: Option<bool>,
+    }
+    let update = Update::deserialize(deserializer)?;
+    if update.kind != "additional_tools" {
+        return Err(de::Error::custom("expected additional_tools"));
+    }
+    let tools = update
+        .tools
+        .into_iter()
+        .map(|tool| ResponseTool {
+            kind: tool.kind,
+            name: Some(tool.name),
+            description: tool.description,
+            parameters: Some(Value::Object(tool.parameters)),
+            function: None,
+        })
+        .collect();
+    Ok((update.role, tools))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -471,7 +608,9 @@ impl ResponseToolOutput {
                     if i > 0 {
                         out.write_str("\n")?;
                     }
-                    if let Some(t) = p.text() {
+                    if p.image_url_str().is_some() {
+                        out.write_str(crate::template::IMAGE_TOKEN)?;
+                    } else if let Some(t) = p.text() {
                         out.write_str(t)?;
                     }
                 }

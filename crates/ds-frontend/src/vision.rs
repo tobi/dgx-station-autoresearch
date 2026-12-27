@@ -19,12 +19,12 @@ pub const IMAGE_NEW_LINE: u8 = 2;
 pub const IMAGE_END: u8 = 3;
 
 /// One preprocessed image ready for `ViT + Aligner` encoding and LLM token-span injection.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedImage {
     /// Start token index in the prompt's `input_ids` (filled when expanding `<｜deepseek_image｜>`).
     pub start: usize,
     /// Flattened BF16 patches `[n_vit_h * n_vit_w, 3 * 14 * 14]` stored as raw `u16` bits.
-    pub patches_bf16: Vec<u16>,
+    pub patches_bf16: std::sync::Arc<[u16]>,
     /// N vit h.
     pub n_vit_h: usize,
     /// N vit w.
@@ -284,7 +284,7 @@ pub fn preprocess_image_bytes(bytes: &[u8]) -> Result<PreparedImage> {
 
     Ok(PreparedImage {
         start: 0,
-        patches_bf16,
+        patches_bf16: patches_bf16.into(),
         n_vit_h,
         n_vit_w,
         n_llm_h,

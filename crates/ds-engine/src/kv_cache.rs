@@ -6,6 +6,10 @@
 //! huge shared-prefix concurrency across 24+ concurrent coding agents.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use crate::image_prefix::history;
+use crate::prefix_policy::PrefixView;
 
 use crate::kv_block::{self, IntrusiveFreeList};
 
@@ -33,8 +37,34 @@ impl PrefixHash {
     }
 }
 
+/// Shared iterator for matching and allocation. Every dependent block also
+/// stores the exact serial: a hash collision can never authorize stale images.
+pub(crate) fn block_keys(
+    prompt: PrefixView<'_>,
+) -> impl Iterator<Item = (Option<PrefixHash>, u64)> {
+    let mut parent = prompt.salt.map_or(0, |salt| {
+        let mut h = DefaultHasher::new();
+        salt.hash(&mut h);
+        h.finish()
+    });
+    prompt
+        .tokens
+        .chunks(KV_BLOCK_TOKENS)
+        .enumerate()
+        .map(move |(index, chunk)| {
+            if chunk.len() != KV_BLOCK_TOKENS {
+                return (None, 0);
+            }
+            let serial = history(prompt.images, (index + 1) * KV_BLOCK_TOKENS);
+            let hash = PrefixHash::chain(parent ^ serial, chunk);
+            parent = hash.0;
+            (Some(hash), serial)
+        })
+}
+
 #[derive(Debug)]
 struct BlockEntry {
+    image_history: u64,
     state: kv_block::State,
 }
 
@@ -64,6 +94,7 @@ impl PagedKvAllocator {
         let mut free_list = IntrusiveFreeList::with_capacity(num_blocks);
         for id in 0..num_blocks {
             blocks.push(BlockEntry {
+                image_history: 0,
                 state: kv_block::State::free(),
             });
             free_list.push_back(id);
@@ -104,21 +135,22 @@ impl PagedKvAllocator {
     /// Match as many leading full `KV_BLOCK_TOKENS` blocks as possible in the prefix cache,
     /// pinning their refcounts and returning `(matched_block_ids, cached_token_count)`.
     pub fn match_prefix(&mut self, tokens: &[u32]) -> (Vec<usize>, usize) {
-        let mut matched = Vec::new();
-        let mut parent_hash = 0u64;
-        let full_blocks = tokens.len() / KV_BLOCK_TOKENS;
-        // Never cache the very last token so prefill still computes logits for the final prompt token
-        let usable_blocks = if tokens.len().is_multiple_of(KV_BLOCK_TOKENS) {
-            full_blocks.saturating_sub(1)
-        } else {
-            full_blocks
-        };
+        self.match_prompt(PrefixView {
+            tokens,
+            images: &[],
+            salt: None,
+        })
+    }
 
-        for blk in 0..usable_blocks {
-            let chunk = &tokens[blk * KV_BLOCK_TOKENS..(blk + 1) * KV_BLOCK_TOKENS];
-            let h = PrefixHash::chain(parent_hash, chunk);
-            parent_hash = h.0;
-            if let Some(&block_id) = self.prefix_index.get(&h) {
+    pub(crate) fn match_prompt(&mut self, prompt: PrefixView<'_>) -> (Vec<usize>, usize) {
+        let mut matched = Vec::new();
+        // Leave at least the final token for logits, even on a block boundary.
+        let usable_blocks = prompt.tokens.len().saturating_sub(1) / KV_BLOCK_TOKENS;
+        for (hash, serial) in block_keys(prompt).take(usable_blocks) {
+            if let Some(h) = hash
+                && let Some(&block_id) = self.prefix_index.get(&h)
+                && self.blocks[block_id].image_history == serial
+            {
                 self.aply(block_id, kv_block::Event::Match);
                 matched.push(block_id);
                 self.cache_hits += 1;
@@ -134,8 +166,21 @@ impl PagedKvAllocator {
     /// Allocate one physical block (evicting oldest unreferenced cached prefix block if needed).
     pub fn alloc_block(&mut self, prefix_hash: Option<PrefixHash>) -> Option<usize> {
         let block_id = self.free_list.pop_front()?;
+        self.blocks[block_id].image_history = 0;
         self.aply(block_id, kv_block::Event::Allocate(prefix_hash));
         Some(block_id)
+    }
+
+    pub(crate) fn alloc_prompt_block(
+        &mut self,
+        (hash, serial): (Option<PrefixHash>, u64),
+    ) -> Option<usize> {
+        // A collision or a deliberately unshared final block must not overwrite
+        // a still-indexed page. Allocate it privately instead.
+        let vacant = hash.filter(|h| !self.prefix_index.contains_key(h));
+        let id = self.alloc_block(vacant)?;
+        self.blocks[id].image_history = serial;
+        Some(id)
     }
 
     /// Release all blocks owned by a completed sequence (keeping their prefix hash entries
@@ -207,6 +252,62 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn image_blocks_compare_exact_history_before_pinning() {
+        use crate::image_prefix::{ImageInterner, sample};
+
+        let mut ids = ImageInterner::default();
+        let images = ids
+            .identify(&[sample(18, 1), sample(48, 2)])
+            .expect("valid spans");
+        let mut kv = PagedKvAllocator::new(32);
+        let prompt = PrefixView {
+            tokens: &[42; 81],
+            images: &images,
+            salt: Some("partition"),
+        };
+        let blocks: Vec<_> = block_keys(prompt)
+            .map(|key| kv.alloc_prompt_block(key).expect("free block"))
+            .collect();
+        kv.release_blocks(&blocks);
+        for (other, expected) in [
+            (
+                ids.identify(&[sample(18, 1), sample(48, 2)])
+                    .expect("valid spans"),
+                80,
+            ),
+            (
+                ids.identify(&[sample(18, 1), sample(48, 3)])
+                    .expect("valid spans"),
+                48,
+            ),
+            (
+                ids.identify(&[sample(18, 4), sample(48, 2)])
+                    .expect("valid spans"),
+                16,
+            ),
+            (
+                ids.identify(&[sample(18, 1), sample(48, 2), sample(65, 3)])
+                    .expect("valid spans"),
+                64,
+            ),
+            (Vec::new(), 16),
+        ] {
+            let (matched, count) = kv.match_prompt(PrefixView {
+                images: &other,
+                ..prompt
+            });
+            assert_eq!(count, expected, "only complete matching blocks");
+            kv.release_blocks(&matched);
+        }
+        // Force a stale serial behind a matching hash, as in a collision.
+        kv.blocks[blocks[1]].image_history = 0;
+        let (matched, count) = kv.match_prompt(prompt);
+        assert_eq!(count, 16, "image hash alone cannot authorize reuse");
+        kv.release_blocks(&matched);
+        assert!(kv.invariants_hold(), "all matches released");
+    }
 
     #[test]
     fn prefix_cache_reuses_shared_coding_agent_system_prompt() {

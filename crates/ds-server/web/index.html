@@ -176,7 +176,7 @@ Base URL: ${this.origin}/v1
 API key: any non-empty string, e.g. "ds-local" (this server does not check it)
 Model ID: ${model}   (alias: "current")
 Context window: ${ctx ? full(ctx) : 'see /v1/models'} tokens shared by prompt and output; max output = remaining context
-Capabilities: tool/function calling, reasoning (effort: none, low, medium, high, xhigh, max), text input only
+Capabilities: function calling, mid-conversation developer/system messages and additional_tools; reasoning (none, minimal, low, medium, high, xhigh, max). Read input modalities and Responses compat flags from the model catalog.
 Sampling: temperature 1.0, top_p 1.0
 Prompt caching: automatic prefix cache — keep the conversation prefix stable; usage is free
 Model catalog: ${this.origin}/v1/models
@@ -305,7 +305,7 @@ After configuring, verify with a short test request and report the model's reply
             <copy-box display="command" label="Copy install command" .text=${`curl -fsSL ${this.origin}/pi.sh | bash`}></copy-box>
           </section>
           <div class="footer">Linux & macOS · no sudo · safe to run again<br>
-            Installs mise + Bun + the latest Pi, then opens <b>pi-local</b>. Isolated in ~/.pi-local.<br>
+            Installs mise + Bun + the latest Pi, then opens <b>pi-local</b>. Separate sessions in ~/.pi-local. Also registers this server in ~/.pi/agent/models.json.<br>
             <a href="/pi.sh">Inspect installer</a> · <a href="/v1/models">Model catalog</a> · <a href="/pi-stats">Usage JSON</a><br>
             Files you send to the model are processed on this server. Use only a trusted server.
           </div>

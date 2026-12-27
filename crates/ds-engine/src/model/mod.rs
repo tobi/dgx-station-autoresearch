@@ -2802,6 +2802,7 @@ fn par_copy_u8(dst: &mut [u8], src: &[u8]) {
 #[derive(Debug)]
 struct PrefixSnapshot {
     prefix_tokens: Vec<u32>,
+    prefix_images: Vec<crate::image_prefix::ImageSpan>,
     engram_hist: [i64; 3],
     window_kv: Vec<u8>,             // [40, 256, 528] MXFP8
     mtp_window_kv: Option<Vec<u8>>, // [3, 256, 528] MXFP8
@@ -2837,6 +2838,7 @@ struct PrefixSnapshot {
 struct PendingPrefixSave {
     seq_slot: usize,
     prefix_tokens: Vec<u32>,
+    prefix_images: Vec<crate::image_prefix::ImageSpan>,
     engram_hist: [i64; 3],
     has_mtp: bool,
     cache_salt: Option<String>,

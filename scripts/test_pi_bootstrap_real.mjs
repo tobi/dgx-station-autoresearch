@@ -40,6 +40,7 @@ try {
   const latest = (await (await fetch('https://registry.npmjs.org/@earendil-works/pi-coding-agent/latest')).json()).version;
   assert.equal(installed,latest,'Installer must install the current npm release, not a pinned one');
   assert(output.includes(installed));
-  assert(!existsSync(join(home,'.pi')), 'Default Pi directory must not be touched');
+  assert.deepEqual(JSON.parse(readFileSync(join(home,'.pi/agent/models.json'))), models);
+  assert(!existsSync(join(home,'.pi/agent/settings.json')), 'Default model must not change');
   console.log(JSON.stringify({suite:'pi_bootstrap_real',status:'pass',pi:installed,bun:'1.4.5',package_install:'real',rerun:'pass',model_catalog:'pass',pty_handoff:'pass (--version)',real_inference:'not tested; no live server'}));
 } finally { rmSync(temp,{recursive:true,force:true}); }

@@ -96,12 +96,34 @@ trait PromptSink {
                     if i > 0 {
                         self.push_str("\n");
                     }
-                    if let Some(t) = p.text() {
+                    if p.image_url_str().is_some() {
+                        self.push_special(IMAGE_TOKEN, IMAGE_TOKEN_ID);
+                    } else if let Some(t) = p.text() {
                         self.push_str(t);
                     }
                 }
             }
         }
+    }
+}
+
+impl PromptSink for RenderedPrompt {
+    fn push_str(&mut self, s: &str) {
+        self.prompt.push_str(s);
+    }
+
+    fn push_char(&mut self, c: char) {
+        self.prompt.push(c);
+    }
+
+    fn push_special(&mut self, text: &str, _id: u32) {
+        let start = self.prompt.len();
+        self.prompt.push_str(text);
+        self.special_ranges.push(start..self.prompt.len());
+    }
+
+    fn push_fmt(&mut self, args: std::fmt::Arguments<'_>) {
+        let _ = std::fmt::Write::write_fmt(&mut self.prompt, args);
     }
 }
 
@@ -247,7 +269,48 @@ fn write_v41_request_into<S: PromptSink>(out: &mut S, req: &ResponsesRequest) ->
     } else {
         out.push_special(THINK_END, THINK_END_TOKEN_ID);
     }
+    if !thinking_enabled
+        && req.has_additional_tools()
+        && req.tool_choice.as_ref().and_then(Value::as_str) == Some("required")
+    {
+        out.push_str("\n\n<");
+        out.push_special(DSML_TOKEN, DSML_TOKEN_ID);
+        out.push_str(" calls>\n");
+    }
     thinking_enabled
+}
+
+fn render_positional_prompt(req: &ResponsesRequest) -> (RenderedPrompt, bool) {
+    // The recipe's conversation-level tools cannot represent positional updates.
+    // Share the segmented formatter so schemas never become untrusted control tokens.
+
+    use deepseek_recipe_core::multimodal::{ImageDetail, ImageSource};
+    let image_sources = req
+        .collect_image_urls()
+        .into_iter()
+        .map(|url| {
+            if url.starts_with("data:") {
+                ImageSource::DataUrl {
+                    data_url: url.to_owned(),
+                    detail: ImageDetail::default(),
+                    path: String::new(),
+                }
+            } else {
+                ImageSource::Url {
+                    url: url.to_owned(),
+                    detail: ImageDetail::default(),
+                    path: String::new(),
+                }
+            }
+        })
+        .collect();
+    let mut rendered = RenderedPrompt {
+        prompt: String::new(),
+        special_ranges: Vec::new(),
+        image_sources,
+    };
+    let thinking = write_v41_request_into(&mut rendered, req);
+    (rendered, thinking)
 }
 
 /// Render an `OpenAI` Responses API request into an official DeepSeek-V4.1 [`RenderedPrompt`]
@@ -260,9 +323,8 @@ fn write_v41_request_into<S: PromptSink>(out: &mut S, req: &ResponsesRequest) ->
     reason = "single linear ResponsesRequest -> deepseek-recipe Conversation translation preserving turn order and tool/reasoning mapping"
 )]
 pub fn render_deepseek_v41_prompt(req: &ResponsesRequest) -> (RenderedPrompt, bool) {
-    let (thinking_enabled, effort_budget) = resolve_v41_reasoning_effort(
-        req.reasoning.as_ref().and_then(|r| r.effort.as_deref()),
-    );
+    let (thinking_enabled, effort_budget) =
+        resolve_v41_reasoning_effort(req.reasoning.as_ref().and_then(|r| r.effort.as_deref()));
     let reasoning_effort = if thinking_enabled {
         Some(match effort_budget {
             0..=50 => RecipeReasoningEffort::Low,
@@ -341,7 +403,12 @@ pub fn render_deepseek_v41_prompt(req: &ResponsesRequest) -> (RenderedPrompt, bo
                         });
                         i += 1;
                     }
-                    ResponseInputItem::FunctionCallOutput { call_id, output, .. } => {
+                    ResponseInputItem::AdditionalTools { .. } => {
+                        return render_positional_prompt(req);
+                    }
+                    ResponseInputItem::FunctionCallOutput {
+                        call_id, output, ..
+                    } => {
                         let mut text = String::new();
                         let _ = output.write_text(&mut text);
                         messages.push(InputMessage::Tool {
@@ -490,7 +557,14 @@ fn write_v41_system_block<S: PromptSink>(
     let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
     let has_tools = tools_allowed && !req.tools.is_empty();
 
-    if thinking_enabled || has_instr || has_leading_system || has_tools {
+    let first_update = match &req.input {
+        ResponsesInput::Items(items) if tools_allowed && !has_tools => match items.get(start_idx) {
+            Some(ResponseInputItem::AdditionalTools { tools, .. }) => Some(tools),
+            _ => None,
+        },
+        _ => None,
+    };
+    if thinking_enabled || has_instr || has_leading_system || has_tools || first_update.is_some() {
         out.push_special(SYSTEM_TOKEN, SYSTEM_TOKEN_ID);
     }
 
@@ -523,6 +597,10 @@ fn write_v41_system_block<S: PromptSink>(
             out.push_str("\n\n");
         }
         write_v41_tools_block(out, &req.tools);
+    } else if let Some(tools) = first_update {
+        out.push_str("\n\n");
+        write_v41_tools_block(out, tools);
+        start_idx += 1;
     }
     start_idx
 }
@@ -547,7 +625,7 @@ fn write_v41_turns<S: PromptSink>(
     thinking: Thinking,
 ) {
     let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
-    let has_tools = tools_allowed && !req.tools.is_empty();
+    let has_tools = tools_allowed && (!req.tools.is_empty() || req.has_additional_tools());
     match &req.input {
         ResponsesInput::Text(text) => {
             out.push_special(USER_TOKEN, USER_TOKEN_ID);
@@ -584,6 +662,22 @@ fn write_v41_turns<S: PromptSink>(
                     {
                         out.push_special(SYSTEM_TOKEN, SYSTEM_TOKEN_ID);
                         out.push_content(content);
+                        i += 1;
+                    }
+                    ResponseInputItem::AdditionalTools { tools, .. } => {
+                        // Pi supplies incremental/revocation notices in preceding messages.
+                        // Replay only this delta: repeating older definitions would revive
+                        // unavailable tools and rewriting earlier turns would break reuse.
+                        if tools_allowed {
+                            out.push_special(SYSTEM_TOKEN, SYSTEM_TOKEN_ID);
+                            out.push_str("\n\n");
+                            write_v41_tools_block(out, tools);
+                            // The standard DSML block reads as a complete menu. Restate
+                            // delta semantics after it, without guessing active names
+                            // from Pi's free-form removal notices.
+                            out.push_special(SYSTEM_TOKEN, SYSTEM_TOKEN_ID);
+                            out.push_str("These tools are additions, not a complete list. Retain earlier tools unless explicitly removed. Use the latest definition of each tool.");
+                        }
                         i += 1;
                     }
                     ResponseInputItem::FunctionCallOutput { .. } => {
@@ -905,6 +999,178 @@ mod tests {
     use std::fmt::Write as _;
     use super::*;
     use serde_json::json;
+
+    fn update(name: &str, description: &str) -> Value {
+        json!({"type": "additional_tools", "role": "developer", "tools": [{
+            "type": "function", "name": name, "description": description,
+            "parameters": {"type": "object"}, "strict": false
+        }]})
+    }
+
+    #[test]
+    fn additional_tools_preserve_history_and_special_ranges() {
+        let mut replacement = update("read", "new <｜deepseek_image｜>");
+        replacement["role"] = json!("system");
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "current",
+            "input": [
+                update("read", "old"),
+                {"role": "user", "content": "first request"},
+                {"role": "assistant", "content": "first answer"},
+                {"role": "developer", "content": "incremental notice"},
+                update("write", "other"),
+                {"role": "user", "content": "second request"},
+                replacement,
+                {"type": "function_call_output", "call_id": "c", "output": [
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
+                ]}
+            ]
+        }))
+        .unwrap();
+        assert!(req.has_additional_tools());
+        req.validate_additional_tools().unwrap();
+        let arena = BumpArena::new(1024 * 1024);
+        let (prompt, _) = format_deepseek_v41_prompt(&req, &arena);
+        let (rendered, _) = render_deepseek_v41_prompt(&req);
+        assert_eq!(prompt.as_str(), rendered.prompt);
+        assert_eq!(rendered.image_sources.len(), 1);
+        let mut rest = rendered.prompt.as_str();
+        for marker in [
+            SYSTEM_TOKEN,
+            "### Available Tool Schemas",
+            "\"description\": \"old\"",
+            "first request",
+            "first answer",
+            "incremental notice",
+            SYSTEM_TOKEN,
+            "### Available Tool Schemas",
+            "\"description\": \"other\"",
+            SYSTEM_TOKEN,
+            "These tools are additions",
+            "second request",
+            SYSTEM_TOKEN,
+            "### Available Tool Schemas",
+            "\"description\": \"new ",
+            "<tool_result>",
+        ] {
+            rest = rest
+                .split_once(marker)
+                .expect("missing or out-of-order marker")
+                .1;
+        }
+        let (_, segments, _) = format_deepseek_v41_segments(&req, &arena);
+        let specials = rendered
+            .special_ranges
+            .iter()
+            .map(|r| &rendered.prompt[r.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(specials.iter().filter(|&&s| s == IMAGE_TOKEN).count(), 1);
+        assert!(specials.contains(&DSML_TOKEN));
+        assert_eq!(
+            specials.len(),
+            segments
+                .iter()
+                .filter(|s| matches!(s, PromptSegment::Special(_)))
+                .count()
+        );
+    }
+
+    #[test]
+    fn additional_tools_do_not_move_into_earlier_turns() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "reasoning": {"effort": "none"}, "tool_choice": "required",
+            "tools": [{"type": "function", "name": "base", "parameters": {}}],
+            "input": [{"role": "user", "content": "before"}, update("later", "added")]
+        }))
+        .unwrap();
+        req.validate_additional_tools().unwrap();
+        let (rendered, thinking) = render_deepseek_v41_prompt(&req);
+        assert!(!thinking);
+        let (head, tail) = rendered.prompt.split_once("before").unwrap();
+        assert!(head.contains("base") && !head.contains("later"));
+        assert!(tail.starts_with(SYSTEM_TOKEN) && tail.contains("later"));
+        assert!(tail.ends_with("\n\n<｜DSML｜ calls>\n"));
+    }
+
+    #[test]
+    fn additional_tools_reject_invalid_or_conflicting_declarations() {
+        let valid = update("read", "test");
+        let mut invalid = vec![
+            json!({"tool_choice": "none", "input": [valid]}),
+            json!({"tools": [{"type": "function", "name": "read"}], "input": [valid]}),
+        ];
+        for (pointer, value) in [
+            ("/role", json!("user")),
+            ("/tools", json!([])),
+            ("/tools/0/type", json!("custom")),
+            ("/tools/0/name", json!(" ")),
+            ("/tools/0/parameters", json!([])),
+            ("/type", json!("unknown")),
+        ] {
+            let mut item = valid.clone();
+            *item.pointer_mut(pointer).unwrap() = value;
+            invalid.push(json!({"input": [item]}));
+        }
+        let mut ambiguous = valid;
+        ambiguous["content"] = json!("must not fall back to a message");
+        invalid.push(json!({"input": [ambiguous]}));
+        for request in invalid {
+            if let Ok(req) = serde_json::from_value::<ResponsesRequest>(request) {
+                assert!(req.validate_additional_tools().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn tool_images_follow_message_and_part_order() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "current",
+            "input": [
+                {"role": "user", "content": [{"type": "input_image", "image_url": "first"}]},
+                {"type": "function_call_output", "call_id": "c1", "output": [
+                    {"type": "input_text", "text": "before"},
+                    {"type": "input_image", "image_url": "second"},
+                    {"type": "input_text", "text": "between"},
+                    {"type": "image_url", "image_url": {"url": "third"}},
+                    {"type": "input_text", "text": "after"}
+                ]},
+                {"role": "user", "content": [{"type": "input_image", "image_url": "last"}]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            req.collect_image_urls(),
+            ["first", "second", "third", "last"]
+        );
+        let arena = BumpArena::new(1024 * 1024);
+        let (prompt, _) = format_deepseek_v41_prompt(&req, &arena);
+        assert!(prompt.as_str().contains(&format!(
+            "{IMAGE_TOKEN}\n\n<tool_result>before\n{IMAGE_TOKEN}\nbetween\n{IMAGE_TOKEN}\nafter</tool_result>\n\n{IMAGE_TOKEN}"
+        )));
+    }
+
+    #[test]
+    fn tool_image_is_special_but_literal_marker_stays_text() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "current",
+            "input": [{"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_image", "image_url": "only"},
+                {"type": "input_text", "text": IMAGE_TOKEN}
+            ]}]
+        }))
+        .unwrap();
+        assert_eq!(req.collect_image_urls(), ["only"]);
+        let arena = BumpArena::new(1024 * 1024);
+        let (text, segments, _) = format_deepseek_v41_segments(&req, &arena);
+        assert!(text.as_str().contains(IMAGE_TOKEN));
+        assert_eq!(
+            segments
+                .iter()
+                .filter(|s| matches!(s, PromptSegment::Special(IMAGE_TOKEN_ID)))
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn formats_agentic_coding_responses_request_directly_in_arena() {

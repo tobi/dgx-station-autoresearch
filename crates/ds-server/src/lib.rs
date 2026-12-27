@@ -7,6 +7,10 @@ mod bootstrap;
 mod chat;
 mod d1_proxy;
 pub mod http;
+#[cfg(test)]
+mod image_replay;
+#[cfg(test)]
+mod discovery_trace;
 pub mod sse_fsm;
 pub mod usage;
 
@@ -196,7 +200,7 @@ fn tokenize_prompt(
     state: &AppState,
     req: &ResponsesRequest,
 ) -> std::result::Result<(Vec<u32>, bool), HttpResponse> {
-    if req.collect_image_urls().is_empty() && state.tokenizer.has_added_vocab() {
+    if !req.has_additional_tools() && req.collect_image_urls().is_empty() && state.tokenizer.has_added_vocab() {
         let (rendered, thinking) = render_deepseek_v41_prompt(req);
         return match state.tokenizer.encode_rendered(&rendered) {
             Ok(ids) => Ok((ids, thinking)),
@@ -209,7 +213,7 @@ fn tokenize_prompt(
             )),
         };
     }
-    // Multimodal requests keep the arena formatter for image-placeholder expansion.
+    // The segmented formatter preserves image spans and in-place tool declarations.
     let arena = state.arenas.checkout();
     match encode_deepseek_v41_prompt(req, &state.tokenizer, &arena) {
         Ok((ids, thinking)) => Ok((ids, thinking)),
@@ -236,7 +240,21 @@ fn expand_images(
     if image_urls.is_empty() {
         return Ok(prepared_images);
     }
-    for url in &image_urls {
+    // Never attach later images to the wrong placeholder or leave an image at position zero.
+    let placeholders = prompt_tokens
+        .iter()
+        .filter(|&&id| id == ds_frontend::vision::IMAGE_TOKEN_ID)
+        .count();
+    if placeholders != image_urls.len() {
+        return Err(error_response(
+            400,
+            "image parts and prompt placeholders do not match",
+            "invalid_request_error",
+            Some("input"),
+            "invalid_image",
+        ));
+    }
+    for url in image_urls {
         let bytes = ds_frontend::decode_image_url(url).map_err(|e| {
             error_response(
                 400,
@@ -282,6 +300,9 @@ pub(crate) fn prepare_generation(
     request_id: String,
 ) -> Result<(flume::Receiver<StreamEvent>, usize, bool), HttpResponse> {
     let (temperature, top_p) = validate_sampling(req)?;
+    req.validate_additional_tools().map_err(|msg| {
+        error_response(400, msg, "invalid_request_error", Some("input"), "invalid_additional_tools")
+    })?;
     let suppressed_tokens = req.suppressed_tokens().map_err(|msg| {
         error_response(
             400,
@@ -374,7 +395,7 @@ fn sub_generation(
         )
     })?;
     let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
-    let has_tools = tools_allowed && !req.tools.is_empty();
+    let has_tools = tools_allowed && (!req.tools.is_empty() || req.has_additional_tools());
     let n_images = admitted.images.len();
     let n_suppressed = admitted.suppressed_tokens.len();
     let req_id_log = admitted.request_id.clone();
@@ -577,18 +598,53 @@ pub(crate) fn maybe_tap_request_trace(
     out_rx
 }
 
-fn model_card(state: &AppState, id: &str, created: u64) -> Value {
-    let max_model_len =
-        ds_engine::actual_max_context_tokens(state.engine.mode()).unwrap_or(1_048_576);
+// Pi Responses extensions shared by the installer and both discovery routes. The
+// sidecars have different wire protocols, so do not advertise these on them.
+fn responses_metadata(context: usize, boot: &ds_engine::BootDiagnostics) -> Value {
     json!({
-        "id": id,
-        "object": "model",
-        "created": created,
-        "owned_by": "deepseek-scratch-gb300",
-        "root": state.engine.model_name,
-        "parent": Value::Null,
-        "max_model_len": max_model_len,
+        "api": "openai-responses",
+        "input": if boot.vision_enabled { vec!["text", "image"] } else { vec!["text"] },
+        "reasoning": true,
+        "contextWindow": context,
+        "maxTokens": context,
+        "thinkingLevelMap": {"off": "none", "minimal": "minimal", "low": "low", "medium": "medium",
+                             "high": "high", "xhigh": "xhigh", "max": "max"},
+        "compat": {
+            "supportsDeveloperRole": true,
+            "supportsMidConvoSystemMessages": true,
+            "supportsMaxOutputTokens": true,
+            "supportsLongCacheRetention": false,
+            "supportsStrictMode": false,
+            "supportsOpenAIGrammarTools": false,
+            "supportsAdditionalTools": true,
+            "supportsToolSearch": false,
+            "supportsExplicitPromptCacheMode": false,
+            "supportsMidConvoEffort": false,
+            "promptCacheKeyMode": "disabled"
+        }
     })
+}
+
+fn model_card(state: &AppState, id: &str, created: u64) -> Value {
+    let context = ds_engine::actual_max_context_tokens(state.engine.mode()).unwrap_or(1_048_576);
+    let boot = state.engine.boot_diagnostics().unwrap_or_default();
+    let mut card = responses_metadata(context, &boot);
+    card["id"] = json!(id);
+    card["object"] = json!("model");
+    card["created"] = json!(created);
+    card["owned_by"] = json!("deepseek-scratch-gb300");
+    card["root"] = json!(state.engine.model_name);
+    card["parent"] = Value::Null;
+    card["max_model_len"] = json!(context);
+    card["capabilities"] = json!({
+        "endpoints": ["/v1/responses", "/v1/chat/completions"],
+        "streaming": true,
+        "function_calling": true,
+        "tool_result_images": boot.vision_enabled,
+        "structured_outputs": boot.grammar_compiler_enabled,
+        "cache_salt": true,
+    });
+    card
 }
 
 /// Auxiliary RTX PRO 2000 sidecar models exposed alongside the primary GB300 model in `/v1/models`.
@@ -1534,7 +1590,7 @@ mod tests {
         );
     }
 
-    fn tiny_test_tokenizer() -> DeepSeekTokenizer {
+    pub(super) fn tiny_test_tokenizer() -> DeepSeekTokenizer {
         let json = r#"{
             "version": "1.0",
             "truncation": null,
@@ -1553,7 +1609,7 @@ mod tests {
         DeepSeekTokenizer::from_json_str(json).expect("build tiny test tokenizer")
     }
 
-    fn spawn_test_server(mode: EngineMode, admission_override: Option<EngineMode>) -> (MonoioServerHandle, ureq::Agent) {
+    pub(super) fn spawn_test_server(mode: EngineMode, admission_override: Option<EngineMode>) -> (MonoioServerHandle, ureq::Agent) {
         let engine = match admission_override {
             Some(adm) => EngineHandle::spawn_mock_for_admission_test(adm, 4).unwrap(),
             None => EngineHandle::spawn(mode, &PathBuf::new(), 4, None).unwrap(),

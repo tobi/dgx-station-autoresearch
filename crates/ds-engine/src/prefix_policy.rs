@@ -13,6 +13,8 @@
 
 use std::cmp::Ordering;
 
+use crate::image_prefix::{ImageSpan, covered, divergence};
+
 /// Minimum shared-prefix token gain over a peer's current `prefill_idx` required to wait on
 /// an in-flight producer instead of prefilling independently.
 pub const MIN_INFLIGHT_WAIT_GAIN: usize = 128;
@@ -110,24 +112,46 @@ pub fn select_prefix_eviction_victim(metas: &[SnapshotMeta]) -> Option<usize> {
         .map(|(idx, _)| idx)
 }
 
-/// Compute `shorter_ancestor_len` for each snapshot in `snaps`: the longest strictly shorter
-/// same-salt snapshot whose `prefix_tokens` is a verbatim prefix of `snaps[i]`.
+/// Model tokens and their out-of-band cache identity. The model never sees the
+/// image serials, even on partial replay or Engram history reconstruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefixView<'a> {
+    /// Actual model input IDs.
+    pub tokens: &'a [u32],
+    /// Ordered images touching this token range.
+    pub images: &'a [ImageSpan],
+    /// Client-supplied cache partition.
+    pub salt: Option<&'a str>,
+}
+
+impl PrefixView<'_> {
+    pub(crate) fn through(self, end: usize) -> Self {
+        Self {
+            tokens: &self.tokens[..end],
+            images: covered(self.images, end),
+            salt: self.salt,
+        }
+    }
+
+    pub(crate) fn shared(self, other: Self) -> usize {
+        if self.salt != other.salt {
+            return 0;
+        }
+        longest_common_prefix(self.tokens, other.tokens).min(divergence(self.images, other.images))
+    }
+}
+
+/// Compute the longest strictly shorter, same-salt, image-identical ancestor.
 #[must_use]
-pub fn compute_shorter_ancestors<'a>(
-    snaps: &[(&'a [u32], Option<&'a str>)],
-) -> Vec<usize> {
+pub fn compute_shorter_ancestors(snaps: &[PrefixView<'_>]) -> Vec<usize> {
     let mut out = vec![0usize; snaps.len()];
-    for (i, &(toks_i, salt_i)) in snaps.iter().enumerate() {
-        let mut best = 0usize;
-        for (j, &(toks_j, salt_j)) in snaps.iter().enumerate() {
-            if i == j || salt_i != salt_j || toks_j.len() >= toks_i.len() || toks_j.len() <= best {
-                continue;
-            }
-            if toks_i.starts_with(toks_j) {
-                best = toks_j.len();
+    for (i, &snap) in snaps.iter().enumerate() {
+        for &candidate in snaps {
+            let len = candidate.tokens.len();
+            if len < snap.tokens.len() && len > out[i] && snap.through(len) == candidate {
+                out[i] = len;
             }
         }
-        out[i] = best;
     }
     out
 }
@@ -137,6 +161,8 @@ pub fn compute_shorter_ancestors<'a>(
 pub struct PrefillPeer<'a> {
     /// Tokens already written into this sequence's KV cache.
     pub prefill_idx: usize,
+    /// Positioned image identities in this prompt.
+    pub images: &'a [ImageSpan],
     /// Full formatted prompt tokens.
     pub prompt_tokens: &'a [u32],
     /// Optional `cache_salt` tenant partition (`None` shares only with `None`).
@@ -185,6 +211,7 @@ pub fn find_inflight_prefix_producer(
             continue;
         }
         let lcp = longest_common_prefix(me.prompt_tokens, other.prompt_tokens)
+            .min(divergence(me.images, other.images))
             .min(my_plen.saturating_sub(1))
             .min(other_plen.saturating_sub(1));
         if lcp >= MIN_SHARED_PREFIX_TOKENS
@@ -311,16 +338,19 @@ mod tests {
 
         let peers = [
             PrefillPeer {
+                images: &[],
                 prefill_idx: 0,
                 prompt_tokens: &p0,
                 cache_salt: Some("tenant-a"),
             },
             PrefillPeer {
+                images: &[],
                 prefill_idx: 0,
                 prompt_tokens: &p1,
                 cache_salt: Some("tenant-a"),
             },
             PrefillPeer {
+                images: &[],
                 prefill_idx: 0,
                 prompt_tokens: &p2,
                 cache_salt: Some("tenant-b"),
@@ -336,14 +366,78 @@ mod tests {
     }
 
     #[test]
+    fn image_divergence_bounds_ancestors_upgrades_and_waits() {
+        use crate::image_prefix::{ImageInterner, sample};
+
+        let mut ids = ImageInterner::default();
+        let a = ids
+            .identify(&[sample(48, 1), sample(160, 2)])
+            .expect("valid spans");
+        let b = ids
+            .identify(&[sample(48, 1), sample(160, 3)])
+            .expect("valid spans");
+        let first = PrefixView {
+            tokens: &[7; 512],
+            images: &a,
+            salt: None,
+        };
+        let second = PrefixView {
+            images: &b,
+            ..first
+        };
+        assert_eq!(first.shared(second), 160, "partial restore bound");
+        assert_eq!(first.through(160), second.through(160), "safe upgrade");
+        assert_ne!(first.through(161), second.through(161), "unsafe upgrade");
+        let ancestors =
+            compute_shorter_ancestors(&[first.through(160), first.through(161), second]);
+        assert_eq!(ancestors, vec![0, 160, 160], "no cross-image ancestry");
+        let producer = PrefillPeer {
+            images: &a,
+            prefill_idx: 0,
+            prompt_tokens: first.tokens,
+            cache_salt: None,
+        };
+        let mut peers = [
+            producer,
+            PrefillPeer {
+                images: &b,
+                ..producer
+            },
+        ];
+        assert_eq!(
+            find_inflight_prefix_producer(1, &peers),
+            Some((0, 160)),
+            "wait for shared part"
+        );
+        peers[0].prefill_idx = 160;
+        assert_eq!(
+            find_inflight_prefix_producer(1, &peers),
+            None,
+            "no wait beyond divergence"
+        );
+    }
+
+    #[test]
     fn compute_shorter_ancestors_isolates_salts() {
         let a: Vec<u32> = (0..100).collect();
         let b: Vec<u32> = (0..200).collect();
         let c: Vec<u32> = (0..200).collect();
         let anc = compute_shorter_ancestors(&[
-            (&a, Some("s1")),
-            (&b, Some("s1")),
-            (&c, Some("s2")),
+            PrefixView {
+                tokens: &a,
+                images: &[],
+                salt: Some("s1"),
+            },
+            PrefixView {
+                tokens: &b,
+                images: &[],
+                salt: Some("s1"),
+            },
+            PrefixView {
+                tokens: &c,
+                images: &[],
+                salt: Some("s2"),
+            },
         ]);
         assert_eq!(anc, vec![0, 100, 0]);
     }
@@ -369,18 +463,12 @@ mod tests {
         ];
 
         // Real coalescing check: peer 2 awaits peer 1, peer 1 is selected producer.
-        let peers = [
-            PrefillPeer {
-                prefill_idx: 0,
-                prompt_tokens: &p1_toks,
-                cache_salt: Some("saltA"),
-            },
-            PrefillPeer {
-                prefill_idx: 0,
-                prompt_tokens: &p2_toks,
-                cache_salt: Some("saltA"),
-            },
-        ];
+        let peers = [&p1_toks, &p2_toks].map(|tokens| PrefillPeer {
+            images: &[],
+            prefill_idx: 0,
+            prompt_tokens: tokens,
+            cache_salt: Some("saltA"),
+        });
         assert_eq!(find_inflight_prefix_producer(1, &peers), Some((0, 256)));
         assert_eq!(select_prefill_candidate(&peers), Some(0));
         lines.push(

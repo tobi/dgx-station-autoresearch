@@ -1,7 +1,7 @@
 // Run only through scripts/run_test_cycle.sh --command.
 // Exercises the installer in disposable homes; no user shell/config changes.
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -16,7 +16,7 @@ try {
   const fake = join(temp, 'fake-bin');
   mkdirSync(home); mkdirSync(fake);
   const env = { ...process.env, HOME: home, PATH: `${fake}:/usr/bin:/bin`, ZDOTDIR: join(home, 'zsh'), XDG_CONFIG_HOME: join(home, 'config'), TEST_LOG: join(temp, 'commands.log') };
-  const models = {providers:{'ds-local':{baseUrl:'https://gb300.example.ts.net:8443/v1',api:'openai-responses',apiKey:'ds-local',models:[{id:'current',contextWindow:8192,maxTokens:4096}]}}};
+  const models = {providers:{'ds-local':{baseUrl:'https://gb300.example.ts.net:8443/v1',api:'openai-responses',apiKey:'ds-local',models:[{id:'current',contextWindow:8192,maxTokens:4096,compat:{supportsMidConvoSystemMessages:true,supportsAdditionalTools:true}}]}}};
   const defaults = {defaultProvider:'ds-local',defaultModel:'current',enabledModels:['ds-local/current']};
   const script = readFileSync(join(repo, 'crates/ds-server/web/pi.sh'), 'utf8')
     .replaceAll('@@BUN_VERSION@@', '1.4.5')
@@ -87,6 +87,30 @@ printf '%s\\n' '#!/usr/bin/env sh' 'cp ${quote(join(temp,'mise-stub'))} "$MISE_I
   const launched = JSON.parse(result.stdout);
   assert.deepEqual(launched.argv, ['-p','spaces & "$quoted"']);
   assert.equal(launched.cwd,temp); assert.equal(launched.dir,root); assert.equal(launched.session,undefined); checks++;
+  const normal = join(home,'.pi/agent/models.json');
+  assert.deepEqual(JSON.parse(readFileSync(normal)), models); checks++;
+  const previous = {providers:{other:{baseUrl:'https://elsewhere.invalid'},vllm:models.providers['ds-local'],'ds-local':{
+    ...models.providers['ds-local'], apiKey:'secret', models:[{id:'extra'}, {id:'current', compat:{special:true}}]
+  }}};
+  writeFileSync(normal,JSON.stringify(previous));
+  const managed = join(home, 'managed'); writeFileSync(managed, 'do not edit');
+  rmSync(files[0]); symlinkSync(managed,files[0]);
+  rmSync(files[1]); mkdirSync(files[1]);
+  const blocked = {ZDOTDIR:managed,XDG_CONFIG_HOME:managed};
+  pass(run([],blocked));
+  const updated = JSON.parse(readFileSync(normal));
+  assert.deepEqual(Object.keys(updated.providers),['other','vllm','ds-local']);
+  assert.deepEqual(updated.providers.other,previous.providers.other);
+  assert.deepEqual(updated.providers.vllm,previous.providers.vllm);
+  assert.equal(updated.providers['ds-local'].apiKey,'secret');
+  assert.deepEqual(updated.providers['ds-local'].models[0],{id:'extra'});
+  assert.deepEqual(updated.providers['ds-local'].models[1].compat,{special:true,supportsMidConvoSystemMessages:true,supportsAdditionalTools:true});
+  assert.equal(readFileSync(managed,'utf8'),'do not edit'); checks++;
+  const backups = () => readdirSync(join(home,'.pi/agent')).filter(n=>n.startsWith('models.json.before-'));
+  assert.equal(backups().length,1); pass(run([],blocked)); assert.equal(backups().length,1); checks++;
+  for (const value of ['{broken', JSON.stringify({providers:{'ds-local':previous.providers.other}})]) {
+    writeFileSync(normal,value); pass(run([],blocked)); assert.equal(readFileSync(normal,'utf8'),value); checks++;
+  }
   const badSettings = '{broken'; writeFileSync(join(root,'settings.json'),badSettings);
   const failed = run(); assert.notEqual(failed.status,0); checks++;
   assert.equal(readFileSync(join(root,'settings.json'),'utf8'),badSettings); checks++;

@@ -1,3 +1,4 @@
+use crate::prefix_policy::PrefixView;
 use crate::alined::{alined_slice, alined_slice_mut};
 use crate::nums::{count_i32};
 
@@ -9,6 +10,16 @@ use super::{
     WINDOW_RING_CAP, WindowBlock, check_cuda, ds41, ffi, par_copy_u8, size_f32, size_f64,
     u8_copy_alloc_thp,
 };
+
+impl PrefixSnapshot {
+    fn view(&self) -> PrefixView<'_> {
+        PrefixView {
+            tokens: &self.prefix_tokens,
+            images: &self.prefix_images,
+            salt: self.cache_salt.as_deref(),
+        }
+    }
+}
 
 /// Owned Grace RAM buffers unpacked from `prefix_bounce_u8`.
 struct UnpackedPrefixBounce {
@@ -275,6 +286,7 @@ impl Gb300ModelRunner {
         if approx_bytes <= MAX_PREFIX_SNAPSHOT_BYTES {
             self.prefix_cache.push(PrefixSnapshot {
                 prefix_tokens: p.prefix_tokens,
+                prefix_images: p.prefix_images,
                 engram_hist: p.engram_hist,
                 window_kv,
                 mtp_window_kv,
@@ -319,10 +331,10 @@ impl Gb300ModelRunner {
         if self.prefix_cache.is_empty() {
             return false;
         }
-        let views: Vec<(&[u32], Option<&str>)> = self
+        let views: Vec<_> = self
             .prefix_cache
             .iter()
-            .map(|sn| (sn.prefix_tokens.as_slice(), sn.cache_salt.as_deref()))
+            .map(PrefixSnapshot::view)
             .collect();
         let ancestors = crate::prefix_policy::compute_shorter_ancestors(&views);
         let metas: Vec<crate::prefix_policy::SnapshotMeta> = self
@@ -641,13 +653,12 @@ impl Gb300ModelRunner {
     pub fn save_prefix_snapshot(
         &mut self,
         seq_slot: usize,
-        prefix_tokens: &[u32],
+        prefix: PrefixView<'_>,
         engram_hist: [i64; 3],
         save_mtp: bool,
-        cache_salt: Option<&str>,
         kind: crate::prefix_policy::PrefixSnapshotKind,
     ) -> Result<()> {
-        let len = prefix_tokens.len();
+        let len = prefix.tokens.len();
         if len < 64 || self.is_probe_mode {
             return Ok(());
         }
@@ -655,9 +666,7 @@ impl Gb300ModelRunner {
         // and before checking for an already-cached identical prefix.
         self.flush_pending_prefix_save()?;
         let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefixSave, len);
-        if let Some(existing) = self.prefix_cache.iter_mut().find(|s| {
-            s.cache_salt.as_deref() == cache_salt && s.prefix_tokens.as_slice() == prefix_tokens
-        }) {
+        if let Some(existing) = self.prefix_cache.iter_mut().find(|s| s.view() == prefix) {
             if kind == crate::prefix_policy::PrefixSnapshotKind::UserBranch {
                 existing.kind = crate::prefix_policy::PrefixSnapshotKind::UserBranch;
             }
@@ -678,7 +687,7 @@ impl Gb300ModelRunner {
         // Compute base logical byte footprint and retain physical `paged_kv` pages synchronously
         // (pure CPU refcount increment, zero GPU sync) so any subsequent write to `seq_slot`
         // triggers fork-on-write on shared partial pages while the async D2H is in flight.
-        let mut base_approx_bytes = win_total + 6 * st_bytes;
+        let mut base_approx_bytes = win_total + 6 * st_bytes + std::mem::size_of_val(prefix.images);
         if has_mtp {
             base_approx_bytes += mtp_total;
         }
@@ -817,10 +826,11 @@ impl Gb300ModelRunner {
 
         self.pending_prefix_save = Some(PendingPrefixSave {
             seq_slot,
-            prefix_tokens: prefix_tokens.to_vec(),
+            prefix_tokens: prefix.tokens.to_vec(),
+            prefix_images: prefix.images.to_vec(),
             engram_hist,
             has_mtp,
-            cache_salt: cache_salt.map(str::to_owned),
+            cache_salt: prefix.salt.map(str::to_owned),
             kind,
             win_total,
             mtp_total,
@@ -866,8 +876,8 @@ impl Gb300ModelRunner {
     pub fn restore_prefix_snapshot(
         &mut self,
         seq_slot: usize,
-        prompt_tokens: &[u32],
-        cache_salt: Option<&str>,
+        prompt: PrefixView<'_>,
+        current_pos: usize,
     ) -> Result<Option<(usize, [i64; 3], usize)>> {
         if !self.is_probe_mode {
             // Finalize any in-flight async save BEFORE lookup so an immediate next turn or
@@ -876,7 +886,12 @@ impl Gb300ModelRunner {
             self.flush_pending_prefix_save()?;
             self.flush_async_prefill()?;
         }
-        self.reset_slot_prefix_blocks(seq_slot);
+        // An upgrade must not clear a peer's window history on a miss or a
+        // shorter fallback (e.g. snapshot save skipped due to memory budget).
+        if current_pos == 0 {
+            self.reset_slot_prefix_blocks(seq_slot);
+        }
+        let prompt_tokens = prompt.tokens;
         if self.is_probe_mode || self.prefix_cache.is_empty() || prompt_tokens.len() <= 1 {
             return Ok(None);
         }
@@ -892,17 +907,8 @@ impl Gb300ModelRunner {
         let mut best_enc_replay = false;
 
         for (i, snap) in self.prefix_cache.iter().enumerate() {
-            if snap.cache_salt.as_deref() != cache_salt {
-                continue;
-            }
             let slen = snap.prefix_tokens.len();
-            let lcp = snap
-                .prefix_tokens
-                .iter()
-                .zip(prompt_tokens.iter())
-                .take(max_strict)
-                .take_while(|(a, b)| a == b)
-                .count();
+            let lcp = snap.view().shared(prompt).min(max_strict);
             if lcp < 64 {
                 continue;
             }
@@ -945,6 +951,12 @@ impl Gb300ModelRunner {
             return Ok(None);
         };
 
+        if best_len <= current_pos {
+            return Ok(None);
+        }
+        if current_pos != 0 {
+            self.reset_slot_prefix_blocks(seq_slot);
+        }
         self.prefix_cache_clock += 1;
         let clock = self.prefix_cache_clock;
         let n_layers = self.layers.len();

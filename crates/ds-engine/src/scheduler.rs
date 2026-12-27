@@ -40,11 +40,13 @@ impl StatsBus {
     }
 }
 
-use crate::kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
+use crate::dspark_control::DsparkAvailability;
+use crate::image_prefix::{ImageInterner, ImageSpan};
+use crate::kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, block_keys};
 use crate::lane::{self, Lane, SeqPhase, seq_phase};
 use crate::metrics::{EngineMetrics, RequestCompletion};
 use crate::nums::{count_i32, idx_usize, size_f64, total_u64, wide_f64};
-use crate::dspark_control::DsparkAvailability;
+use crate::prefix_policy::PrefixView;
 use crate::model::{
     DsparkBatchItem, DsparkSlotWindowState, GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner,
     MAX_RUNNER_TOKENS, init_rng_state, prefill_chunk_dspark_seeded_tail,
@@ -321,6 +323,7 @@ pub struct RequestStats {
 }
 
 struct PendingJob {
+    images: Vec<ImageSpan>,
     req: GenerationRequest,
     tx: flume::Sender<StreamEvent>,
     queued_at: Instant,
@@ -463,6 +466,7 @@ fn plan_decode_batch(
 }
 
 struct ActiveSeq {
+    images: Vec<ImageSpan>,
     req: GenerationRequest,
     tx: flume::Sender<StreamEvent>,
     kv_blocks: Vec<usize>,
@@ -500,6 +504,14 @@ enum StepMaskSource {
 }
 
 impl ActiveSeq {
+    fn prefix(&self) -> PrefixView<'_> {
+        PrefixView {
+            tokens: &self.req.prompt_tokens,
+            images: &self.images,
+            salt: self.req.cache_salt.as_deref(),
+        }
+    }
+
     /// Returns `true` when this sequence carries any per-step logit constraint (`llguidance`
     /// structured output or strict `logit_bias: -100` token suppression).
     #[inline]
@@ -594,6 +606,7 @@ impl ActiveSeq {
 }
 
 struct EngineCore {
+    image_ids: parking_lot::Mutex<ImageInterner>,
     submit_tx: Option<flume::Sender<PendingJob>>,
     stats_tx: StatsBus,
     metrics: Arc<EngineMetrics>,
@@ -1008,8 +1021,8 @@ impl EngineHandle {
                                     if let Ok(Some((restored_len, hist, dspark_seeded_len))) =
                                         r.restore_prefix_snapshot(
                                             seq.seq_slot,
-                                            &seq.req.prompt_tokens,
-                                            seq.req.cache_salt.as_deref(),
+                                            seq.prefix(),
+                                            0,
                                         )
                                     {
                                         seq.prefill_idx = restored_len;
@@ -1066,6 +1079,7 @@ impl EngineHandle {
                                     .iter()
                                     .map(|s| crate::prefix_policy::PrefillPeer {
                                         prefill_idx: s.prefill_idx,
+                                        images: &s.images,
                                         prompt_tokens: &s.req.prompt_tokens,
                                         cache_salt: s.req.cache_salt.as_deref(),
                                     })
@@ -1105,6 +1119,8 @@ impl EngineHandle {
                                         Err(e) => {
                                             let msg = format!("{e:#}");
                                             let seq = active.remove(p_idx);
+                                            error!(request_id = %seq.req.request_id, error = %msg, "image encoding failed");
+                                            release_prefill_resources(&seq, &mut kv, &mut free_slots, &mut reserved_decode_blocks);
                                             let _ = seq.tx.send(StreamEvent::Error(msg));
                                             continue;
                                         }
@@ -1332,10 +1348,9 @@ impl EngineHandle {
                                             };
                                             let _ = r.save_prefix_snapshot(
                                                 slot_u,
-                                                &active[p_idx].req.prompt_tokens[..snap_len],
+                                                active[p_idx].prefix().through(snap_len),
                                                 new_hist,
                                                 save_mtp,
-                                                active[p_idx].req.cache_salt.as_deref(),
                                                 snap_kind,
                                             );
                                             if let Some(t0) = trace_ps_t0 {
@@ -1366,19 +1381,17 @@ impl EngineHandle {
                                                 if j == p_idx {
                                                     continue;
                                                 }
-                                                let can_upgrade = active[j].req.cache_salt
-                                                    == active[p_idx].req.cache_salt
-                                                    && active[j].prefill_idx < snap_len
+                                                let can_upgrade = active[j].prefill_idx < snap_len
                                                     && active[j].req.prompt_tokens.len() > snap_len
-                                                    && active[j].req.prompt_tokens[..snap_len]
-                                                        == active[p_idx].req.prompt_tokens[..snap_len];
+                                                    && active[j].prefix().through(snap_len)
+                                                        == active[p_idx].prefix().through(snap_len);
                                                 if can_upgrade {
                                                     let o_slot = active[j].seq_slot;
                                                     if let Ok(Some((rlen, rhist, dspark_seeded_len))) =
                                                         r.restore_prefix_snapshot(
                                                             o_slot,
-                                                            &active[j].req.prompt_tokens,
-                                                            active[j].req.cache_salt.as_deref(),
+                                                            active[j].prefix(),
+                                                            active[j].prefill_idx,
                                                         )
                                                     {
                                                         active[j].prefill_idx = rlen;
@@ -2232,6 +2245,7 @@ impl EngineHandle {
 
         Ok(Self {
             core: Arc::new(EngineCore {
+                image_ids: parking_lot::Mutex::default(),
                 submit_tx: Some(submit_tx),
                 stats_tx,
                 metrics,
@@ -2285,6 +2299,11 @@ impl EngineHandle {
             self.core.metrics.record_admission_rejection(&msg);
             anyhow::bail!(msg);
         }
+        let images = if req.images.is_empty() {
+            Vec::new()
+        } else {
+            self.core.image_ids.lock().identify(&req.images)?
+        };
         let pending_constraint = req.structured_output.as_ref().and_then(|spec| {
             let gc = self.core.grammar_compiler.as_ref()?;
             let tmode = if req.thinking_enabled {
@@ -2300,6 +2319,7 @@ impl EngineHandle {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("engine scheduler shut down"))?
             .send(PendingJob {
+                images,
                 req,
                 tx,
                 queued_at: Instant::now(),
@@ -2490,7 +2510,12 @@ fn admit_waiting_sequences(
         let total_blocks = total_tokens.div_ceil(KV_BLOCK_TOKENS);
         let decode_blocks_needed = total_blocks.saturating_sub(total_prompt_blocks);
 
-        let (mut blocks, matched_cached_tokens) = kv.match_prefix(&job.req.prompt_tokens);
+        let prompt = PrefixView {
+            tokens: &job.req.prompt_tokens,
+            images: &job.images,
+            salt: job.req.cache_salt.as_deref(),
+        };
+        let (mut blocks, matched_cached_tokens) = kv.match_prompt(prompt);
         let cached_tokens = effective_cached_tokens(mode, matched_cached_tokens);
         let prompt_new_blocks = total_prompt_blocks.saturating_sub(blocks.len());
         let total_new_blocks_needed = prompt_new_blocks.saturating_add(decode_blocks_needed);
@@ -2509,21 +2534,10 @@ fn admit_waiting_sequences(
         }
 
         // Allocate remaining prompt KV blocks; never silently drop alloc_block() == None.
-        let mut parent_hash = 0u64;
         let mut alloc_failed = false;
-        for b_idx in 0..total_prompt_blocks {
-            let start = b_idx * KV_BLOCK_TOKENS;
-            let end = (start + KV_BLOCK_TOKENS).min(job.req.prompt_tokens.len());
-            let chunk = &job.req.prompt_tokens[start..end];
-            let p_hash = if chunk.len() == KV_BLOCK_TOKENS {
-                let h = PrefixHash::chain(parent_hash, chunk);
-                parent_hash = h.0;
-                Some(h)
-            } else {
-                None
-            };
+        for (b_idx, key) in block_keys(prompt).enumerate() {
             if b_idx >= blocks.len() {
-                if let Some(bid) = kv.alloc_block(p_hash) {
+                if let Some(bid) = kv.alloc_prompt_block(key) {
                     blocks.push(bid);
                 } else {
                     alloc_failed = true;
@@ -2577,6 +2591,7 @@ fn admit_waiting_sequences(
             None
         };
         active.push(ActiveSeq {
+            images: job.images,
             pos: init_pos,
             prefill_idx: 0,
             seq_slot,
@@ -2614,6 +2629,18 @@ fn prune_cancelled_waiting(waiting: &mut VecDeque<PendingJob>) {
     waiting.retain(|job| !job.tx.is_disconnected());
 }
 
+// A failed image encode owns the same reservations as a cancelled prefill.
+fn release_prefill_resources(
+    seq: &ActiveSeq,
+    kv: &mut PagedKvAllocator,
+    free_slots: &mut VecDeque<usize>,
+    reserved_decode_blocks: &mut usize,
+) {
+    kv.release_blocks(&seq.kv_blocks);
+    *reserved_decode_blocks = reserved_decode_blocks.saturating_sub(seq.reserved_decode_blocks);
+    free_slots.push_back(seq.seq_slot);
+}
+
 fn prune_cancelled_active(
     active: &mut Vec<ActiveSeq>,
     kv: &mut PagedKvAllocator,
@@ -2624,10 +2651,7 @@ fn prune_cancelled_active(
     while i < active.len() {
         if active[i].tx.is_disconnected() {
             let cancelled = active.swap_remove(i);
-            kv.release_blocks(&cancelled.kv_blocks);
-            *reserved_decode_blocks =
-                reserved_decode_blocks.saturating_sub(cancelled.reserved_decode_blocks);
-            free_slots.push_back(cancelled.seq_slot);
+            release_prefill_resources(&cancelled, kv, free_slots, reserved_decode_blocks);
         } else {
             i += 1;
         }
@@ -2863,10 +2887,6 @@ fn deliver_step_and_retire(
     }
 }
 
-fn longest_common_prefix(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
-}
-
 fn highest_pow2_chunk(rem: usize, max_chunk: usize) -> usize {
     let cap = rem.min(max_chunk);
     if cap == 0 {
@@ -2905,7 +2925,9 @@ fn compute_shared_prefix_target(
         if j == seq_idx || other.req.cache_salt != seq.req.cache_salt {
             continue;
         }
-        let lcp = longest_common_prefix(&seq.req.prompt_tokens, &other.req.prompt_tokens)
+        let lcp = seq
+            .prefix()
+            .shared(other.prefix())
             .min(plen - 1)
             .min(other.req.prompt_tokens.len().saturating_sub(1));
         if lcp >= 64 && lcp > cur && other.prefill_idx < lcp {
@@ -2916,7 +2938,13 @@ fn compute_shared_prefix_target(
         if job.req.cache_salt != seq.req.cache_salt {
             continue;
         }
-        let lcp = longest_common_prefix(&seq.req.prompt_tokens, &job.req.prompt_tokens)
+        let lcp = seq
+            .prefix()
+            .shared(PrefixView {
+                tokens: &job.req.prompt_tokens,
+                images: &job.images,
+                salt: job.req.cache_salt.as_deref(),
+            })
             .min(plen - 1)
             .min(job.req.prompt_tokens.len().saturating_sub(1));
         if lcp >= 64 && lcp > cur {
@@ -3216,6 +3244,7 @@ mod tests {
         assert_eq!(kv.free_blocks(), 6);
         let (active_tx, active_rx) = flume::unbounded();
         let mut active = vec![ActiveSeq {
+            images: Vec::new(),
             req: GenerationRequest {
                 request_id: "active-prefill".into(),
                 prompt_tokens: vec![1, 2, 3, 4],
@@ -3261,6 +3290,7 @@ mod tests {
         let (wait_drop_tx, wait_drop_rx) = flume::unbounded();
         let (wait_live_tx, _wait_live_rx) = flume::unbounded();
         waiting.push_back(PendingJob {
+            images: Vec::new(),
             req: GenerationRequest {
                 request_id: "wait-dropped".into(),
                 prompt_tokens: vec![10; 32],
@@ -3282,6 +3312,7 @@ mod tests {
             pending_constraint: None,
         });
         waiting.push_back(PendingJob {
+            images: Vec::new(),
             req: GenerationRequest {
                 request_id: "wait-live".into(),
                 prompt_tokens: vec![20; 16],
@@ -3338,6 +3369,7 @@ mod tests {
 
         let mut active = vec![
             ActiveSeq {
+                images: Vec::new(),
                 req: GenerationRequest {
                     request_id: "A".into(),
                     prompt_tokens: vec![10],
@@ -3379,6 +3411,7 @@ mod tests {
             suffix_drafter: None,
             },
             ActiveSeq {
+                images: Vec::new(),
                 req: GenerationRequest {
                     request_id: "B".into(),
                     prompt_tokens: vec![20],
@@ -3495,6 +3528,7 @@ mod tests {
             let (tx, rx) = flume::unbounded();
             (
                 PendingJob {
+                    images: Vec::new(),
                     req: GenerationRequest {
                         request_id: id.to_string(),
                         prompt_tokens: vec![7; prompt_len],
@@ -3635,6 +3669,7 @@ mod tests {
 
         let (tx, rx) = flume::unbounded();
         let mut active = vec![ActiveSeq {
+            images: Vec::new(),
             req: GenerationRequest {
                 request_id: "oom-decode".into(),
                 prompt_tokens: vec![5; 16],
@@ -3705,6 +3740,7 @@ mod tests {
         let (tx_zero, rx_zero) = flume::unbounded();
         let (tx_peer, _rx_peer) = flume::unbounded();
         waiting.push_back(PendingJob {
+            images: Vec::new(),
             req: GenerationRequest {
                 request_id: "probe-8192-zero".into(),
                 prompt_tokens: vec![3; 8_192],
@@ -3726,6 +3762,7 @@ mod tests {
             pending_constraint: None,
         });
         waiting.push_back(PendingJob {
+            images: Vec::new(),
             req: GenerationRequest {
                 request_id: "live-peer".into(),
                 prompt_tokens: vec![4; 32],
@@ -3785,6 +3822,7 @@ mod tests {
             let (tx, rx) = flume::unbounded();
             (
                 PendingJob {
+                    images: Vec::new(),
                     req: GenerationRequest {
                         request_id: id.to_string(),
                         prompt_tokens: vec![9; prompt_len],

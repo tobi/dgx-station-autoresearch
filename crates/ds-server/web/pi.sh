@@ -86,31 +86,88 @@ PI_LOCAL_LAUNCHER
   chmod 755 "$launcher"
   mv -f "$launcher" "$bin/pi-local"
 
+  # Register with standard Pi too. Never replace a provider for another server,
+  # move credentials between origins, or change normal Pi's default/allowlist.
+  cat > "$stage/register.mjs" <<'PI_NORMAL_REGISTER'
+import fs from 'node:fs';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+const dir = join(process.env.HOME, '.pi', 'agent');
+const path = join(dir, 'models.json');
+const read = file => fs.readFileSync(file, 'utf8');
+const incoming = JSON.parse(read(process.argv[2])).providers['ds-local'];
+const record = x => x && typeof x === 'object' && !Array.isArray(x);
+const url = p => typeof p?.baseUrl === 'string' ? p.baseUrl.replace(/\/+$/, '') : null;
+fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+const stat = fs.lstatSync(path, {throwIfNoEntry: false});
+if (stat && !stat.isFile()) throw Error('not a regular models.json');
+const original = stat ? read(path) : null;
+const config = original === null ? {} : JSON.parse(original);
+if (!record(config)) throw Error('invalid catalog');
+if (config.providers === undefined) config.providers = {};
+const providers = config.providers;
+if (!record(providers)) throw Error('invalid providers');
+const key = 'ds-local';
+if (!Object.hasOwn(providers, key)) {
+  providers[key] = incoming;
+} else {
+  const existing = providers[key];
+  if (url(existing) !== url(incoming) || existing.api !== incoming.api)
+    throw Error('provider name already in use');
+  if (existing.models === undefined) existing.models = [];
+  if (!Array.isArray(existing.models)) throw Error('invalid models');
+  for (const model of incoming.models) {
+    const old = existing.models.find(m => m.id === model.id);
+    if (old) Object.assign(old, model, {compat: {...old.compat, ...model.compat}});
+    else existing.models.push(model);
+  }
+}
+const next = JSON.stringify(config, null, 2) + '\n';
+if (original !== next) {
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, next, {flag:'wx', mode:0o600});
+    if (original !== null) {
+      if (read(path) !== original) throw Error('catalog changed during install');
+      fs.writeFileSync(`${path}.before-pi-local-${randomUUID()}`, original, {flag:'wx',mode:0o600});
+      fs.renameSync(tmp, path);
+    } else fs.linkSync(tmp, path);
+  } finally { fs.rmSync(tmp, {force:true}); }
+}
+console.log(`Registered ${key}/current in ${path}`);
+PI_NORMAL_REGISTER
+  (cd "$root" && mise exec bun@@@BUN_VERSION@@ -- bun --no-install "$stage/register.mjs" "$root/models.json") 2>/dev/null ||
+    printf 'Skipped normal Pi catalog (unwritable, invalid or conflicting). pi-local is unaffected.\n' >&2
+
   # Keep variables literal for expansion by future shells.
   # shellcheck disable=SC2016
   local path_line='case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac'
-  add_path() {
+  append_path() {
     local file="$1" line
+    [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || return 0
     if [[ -f "$file" ]]; then
       while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ "$line" == '# pi-local PATH' ]] && return 0
-      done < "$file"
+        if [[ "$line" == '# pi-local PATH' ]]; then return 0; fi
+      done < "$file" || return 0
     fi
     printf '\n# pi-local PATH\n%s\n' "$path_line" >> "$file"
   }
+  # Shell integration is optional, including on hosts with managed dotfiles.
+  add_path() { append_path "$1" 2>/dev/null || :; }
   add_path "$HOME/.profile"
   add_path "$HOME/.bashrc"
   # Bash login shells ignore .profile if either of these exists.
   if [[ -f "$HOME/.bash_profile" ]]; then add_path "$HOME/.bash_profile";
   elif [[ -f "$HOME/.bash_login" ]]; then add_path "$HOME/.bash_login"; fi
   local zdir="${ZDOTDIR:-$HOME}"
-  mkdir -p "$zdir"
+  mkdir -p "$zdir" 2>/dev/null || :
   add_path "$zdir/.zprofile"
   add_path "$zdir/.zshrc"
   local fishdir="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d"
-  mkdir -p "$fishdir"
-  # shellcheck disable=SC2016
-  printf 'fish_add_path --global "$HOME/.local/bin"\n' > "$fishdir/pi-local.fish"
+  if mkdir -p "$fishdir" 2>/dev/null && [[ ! -e "$fishdir/pi-local.fish" ]]; then
+    # shellcheck disable=SC2016
+    (set -C; printf 'fish_add_path --global "$HOME/.local/bin"\n' > "$fishdir/pi-local.fish") 2>/dev/null || :
+  fi
 
   mkdir -p "$root/skills/herdr"
   tee "$stage/herdr-SKILL.md" >/dev/null <<'PI_LOCAL_HERDR_SKILL'

@@ -3,6 +3,7 @@
 
 pub mod alined;
 pub mod dspark_control;
+pub mod image_prefix;
 pub mod kv_block;
 pub mod kv_cache;
 pub mod lane;

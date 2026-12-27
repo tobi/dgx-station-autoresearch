@@ -4,7 +4,6 @@
 //! costing **0 bytes of GB300 `HBM3e`** when idle and leaving hot-expert residency untouched.
 
 use std::collections::VecDeque;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -90,7 +89,7 @@ pub struct VisionState {
     /// Reusable bump arena for the transient `ViT` and Aligner buffers (Grace UVA, 0 HBM).
     arena: parking_lot::Mutex<VisionScratchArena>,
     /// Bounded 16-entry LRU cache of encoded image embeddings in Grace UVA (0ms hit on multi-turn!).
-    cache: parking_lot::Mutex<VecDeque<(u64, Arc<EncodedImageData>)>>,
+    cache: parking_lot::Mutex<VecDeque<(PreparedImage, Arc<EncodedImageData>)>>,
 }
 
 impl std::fmt::Debug for VisionState {
@@ -124,12 +123,13 @@ pub struct EncodedImage {
     pub data: Arc<EncodedImageData>,
 }
 
-fn hash_prepared_image(img: &PreparedImage) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    img.n_vit_h.hash(&mut h);
-    img.n_vit_w.hash(&mut h);
-    img.patches_bf16.hash(&mut h);
-    h.finish()
+/// The `ViT` does not see prompt position. Normalize *only* that field and compare
+/// every encoder input exactly, including layout and token-to-row mapping.
+fn embedding_key(img: &PreparedImage) -> PreparedImage {
+    PreparedImage {
+        start: 0,
+        ..img.clone()
+    }
 }
 
 fn load_bf16_uva(store: &SafetensorsStore, name: &str) -> Result<UvaPinnedBuf<u16>> {
@@ -223,10 +223,10 @@ impl VisionState {
         reason = "one linear SM103 ViT+aligner kernel pipeline whose only state is the image and the arena cursor"
     )]
     pub fn encode_image(&self, img: &PreparedImage, stream: &CudaStream) -> Result<EncodedImage> {
-        let key = hash_prepared_image(img);
+        let key = embedding_key(img);
         {
             let mut cache = self.cache.lock();
-            if let Some(pos) = cache.iter().position(|(k, _)| *k == key)
+            if let Some(pos) = cache.iter().position(|(k, _)| k == &key)
                 && let Some((k, data)) = cache.remove(pos)
             {
                 let out = EncodedImage {
@@ -740,6 +740,22 @@ impl VisionState {
 mod tests {
     use std::collections::VecDeque;
     use std::io::Write as _;
+
+    #[test]
+    fn embedding_identity_ignores_only_position() {
+        use super::embedding_key;
+        use crate::image_prefix::sample;
+
+        let key = embedding_key(&sample(20, 7));
+        assert_eq!(key, embedding_key(&sample(40, 7)), "repositioned image");
+        assert_ne!(key, embedding_key(&sample(20, 8)), "changed patches");
+        let mut other = sample(20, 7);
+        other.n_llm_w += 1;
+        assert_ne!(key, embedding_key(&other), "changed geometry");
+        let mut other = sample(20, 7);
+        other.img_idxs[1] = -1;
+        assert_ne!(key, embedding_key(&other), "changed aligner mapping");
+    }
 
     #[test]
     fn everystate_conform_vision_cache_trace() {
