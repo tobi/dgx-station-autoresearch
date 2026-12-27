@@ -1,0 +1,316 @@
+// Migrated from ExpertHotSwap.tla by `spock migrate`.
+
+const HBM_SLOTS: Int;
+const NUM_EXPERTS: Int;
+const PATCH_AFTER_DMA: Bool;
+const SKIP_LAZY_PACK: Bool;
+const SPARE_UVA_SLOTS: Int;
+
+type ColdInit = HBM_SLOTS + 1..=NUM_EXPERTS;
+
+type Experts = 1..=NUM_EXPERTS;
+
+type Slots = 1..=HBM_SLOTS;
+
+type GpuPtrLoc =
+    | Hbm
+    | Uva
+
+type HbmSlotState =
+    | Clean
+    | DmaWriting
+
+fn assumption_1() -> Bool {
+    NUM_EXPERTS == 4 && HBM_SLOTS == 2 && SPARE_UVA_SLOTS >= 1
+}
+
+fn total_uva_slots() -> Int {
+    NUM_EXPERTS - HBM_SLOTS + SPARE_UVA_SLOTS
+}
+
+struct State {
+    hbm_owner: Map<Slots, Experts>,
+    hbm_slot_state: Map<Slots, HbmSlotState>,
+    gpu_ptr_loc: Map<Experts, GpuPtrLoc>,
+    gpu_ptr_slot: Map<Experts, 0..=NUM_EXPERTS - HBM_SLOTS + SPARE_UVA_SLOTS>,
+    hbm_mask: Map<Experts, Bool>,
+    uva_backing: Map<Experts, 0..=NUM_EXPERTS - HBM_SLOTS + SPARE_UVA_SLOTS>,
+    uva_next_spare: 1..=NUM_EXPERTS - HBM_SLOTS + SPARE_UVA_SLOTS + 1,
+    pending_swap: (Int, Int),
+    in_warmup: Bool,
+    evict_unbacked_bug: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            hbm_owner: {s -> s for s: Slots},
+            hbm_slot_state: {s -> Clean for s: Slots},
+            gpu_ptr_loc: {e -> if e <= HBM_SLOTS { Hbm } else { Uva } for e: Experts},
+            gpu_ptr_slot: {e -> if e <= HBM_SLOTS { e } else { e - HBM_SLOTS } for e: Experts},
+            hbm_mask: {e -> e <= HBM_SLOTS for e: Experts},
+            uva_backing: {e -> if e <= HBM_SLOTS { 0 } else { e - HBM_SLOTS } for e: Experts},
+            uva_next_spare: NUM_EXPERTS - HBM_SLOTS + 1,
+            pending_swap: (0, 0),
+            in_warmup: false,
+            evict_unbacked_bug: false,
+        }
+    }
+
+    action toggle_warmup(self) -> State {
+        require self.pending_swap == (0, 0);
+        Self {
+            ..self,
+            in_warmup: !self.in_warmup,
+        }
+    }
+
+    action commit_async_swap(self) -> State {
+        require self.pending_swap != (0, 0);
+        let e_cold = self.pending_swap.0;
+        let slot = self.pending_swap.1;
+        let e_evict = self.hbm_owner[slot];
+        Self {
+            ..self,
+            hbm_owner: self.hbm_owner.update(slot, e_cold),
+            hbm_slot_state: self.hbm_slot_state.update(slot, Clean),
+            gpu_ptr_loc:
+                if PATCH_AFTER_DMA {
+                    {
+                        let _ex_0 = self.gpu_ptr_loc.update(e_evict, Uva);
+                        _ex_0.update(e_cold, Hbm)
+                    }
+                } else {
+                    self.gpu_ptr_loc.update(e_cold, Hbm)
+                },
+            gpu_ptr_slot:
+                if PATCH_AFTER_DMA {
+                    {
+                        let _ex_0 = self.gpu_ptr_slot.update(e_evict, self.uva_backing[e_evict]);
+                        _ex_0.update(e_cold, slot)
+                    }
+                } else {
+                    self.gpu_ptr_slot.update(e_cold, slot)
+                },
+            hbm_mask:
+                if PATCH_AFTER_DMA {
+                    {
+                        let _ex_0 = self.hbm_mask.update(e_evict, false);
+                        _ex_0.update(e_cold, true)
+                    }
+                } else {
+                    self.hbm_mask.update(e_cold, true)
+                },
+            pending_swap: (0, 0),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.toggle_warmup(),
+            any e: Experts,
+            s: Slots {
+                require !self.in_warmup;
+                require self.pending_swap == (0, 0);
+                require e in 1..=NUM_EXPERTS;
+                require s in 1..=HBM_SLOTS;
+                require self.gpu_ptr_loc[e] == Uva;
+                require self.uva_backing[e] > 0;
+                require self.hbm_slot_state[s] == Clean;
+                let e_evict = self.hbm_owner[s];
+                let needs_lazy = self.uva_backing[e_evict] == 0;
+                let can_lazy = self.uva_next_spare <= total_uva_slots();
+                require !needs_lazy || can_lazy || SKIP_LAZY_PACK;
+                let new_uva_slot = if !needs_lazy {
+                    self.uva_backing[e_evict]
+                } else {
+                    if SKIP_LAZY_PACK { 0 } else { self.uva_next_spare }
+                };
+                let next_spare = if needs_lazy && !SKIP_LAZY_PACK {
+                    self.uva_next_spare + 1
+                } else {
+                    self.uva_next_spare
+                };
+                let next_uva_backing = if needs_lazy && !SKIP_LAZY_PACK {
+                    self.uva_backing.update(e_evict, new_uva_slot)
+                } else {
+                    self.uva_backing
+                };
+                if PATCH_AFTER_DMA {
+                    Self {
+                        ..self,
+                        hbm_slot_state: self.hbm_slot_state.update(s, DmaWriting),
+                        uva_backing: next_uva_backing,
+                        uva_next_spare: next_spare,
+                        pending_swap: (e, s),
+                    }
+                } else {
+                    Self {
+                        ..self,
+                        gpu_ptr_loc: self.gpu_ptr_loc.update(e_evict, Uva),
+                        gpu_ptr_slot: self.gpu_ptr_slot.update(e_evict, new_uva_slot),
+                        hbm_mask: self.hbm_mask.update(e_evict, false),
+                        evict_unbacked_bug: self.evict_unbacked_bug || new_uva_slot == 0,
+                        hbm_slot_state: self.hbm_slot_state.update(s, DmaWriting),
+                        uva_backing: next_uva_backing,
+                        uva_next_spare: next_spare,
+                        pending_swap: (e, s),
+                    }
+                }
+            },
+            self.commit_async_swap(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        (
+            self.hbm_owner.keys() == 1..=HBM_SLOTS
+            && all _k in 1..=HBM_SLOTS {
+                (self.hbm_owner[_k] in 1..=NUM_EXPERTS)
+            }
+        )
+        && (
+            self.hbm_slot_state.keys() == 1..=HBM_SLOTS
+            && all _k in 1..=HBM_SLOTS {
+                (self.hbm_slot_state[_k] in {Clean, DmaWriting})
+            }
+        )
+        && (
+            self.gpu_ptr_loc.keys() == 1..=NUM_EXPERTS
+            && all _k in 1..=NUM_EXPERTS {
+                (self.gpu_ptr_loc[_k] in {Hbm, Uva})
+            }
+        )
+        && (
+            self.gpu_ptr_slot.keys() == 1..=NUM_EXPERTS
+            && all _k in 1..=NUM_EXPERTS {
+                (self.gpu_ptr_slot[_k] in 0..=total_uva_slots())
+            }
+        )
+        && (self.hbm_mask.keys() == 1..=NUM_EXPERTS)
+        && (
+            self.uva_backing.keys() == 1..=NUM_EXPERTS
+            && all _k in 1..=NUM_EXPERTS {
+                (self.uva_backing[_k] in 0..=total_uva_slots())
+            }
+        )
+        && self.uva_next_spare in 1..=total_uva_slots() + 1
+        && true
+        && true
+    }
+
+    fn every_expert_always_valid_ptr(self) -> Bool {
+        all e: Experts {
+            if self.gpu_ptr_loc[e] == Hbm {
+                self.gpu_ptr_slot[e] in 1..=HBM_SLOTS
+                && self.hbm_slot_state[self.gpu_ptr_slot[e]] == Clean
+                && self.hbm_owner[self.gpu_ptr_slot[e]] == e
+            } else {
+                self.gpu_ptr_slot[e] >= 1
+                && self.gpu_ptr_slot[e] <= total_uva_slots()
+                && self.gpu_ptr_slot[e] == self.uva_backing[e]
+            }
+        }
+    }
+
+    fn evicted_expert_always_backed_in_uva(self) -> Bool {
+        !self.evict_unbacked_bug
+        && all e: Experts {
+            self.gpu_ptr_loc[e] == Uva ==> self.uva_backing[e] >= 1
+        }
+    }
+
+    fn spare_uva_slots_never_overflow(self) -> Bool {
+        self.uva_next_spare <= total_uva_slots() + 1
+    }
+
+    fn hbm_mask_matches_table(self) -> Bool {
+        all e: Experts {
+            self.hbm_mask[e] == (self.gpu_ptr_loc[e] == Hbm)
+        }
+    }
+
+    fn warmup_never_swaps(self) -> Bool {
+        self.in_warmup ==> self.pending_swap == (0, 0)
+    }
+
+    fn pending_swap_always_commits() -> Temporal {
+        leads_to(
+            fn(st: State) {
+                st.pending_swap != (0, 0)
+            },
+            fn(st: State) {
+                st.pending_swap == (0, 0)
+            }
+        )
+    }
+}
+
+model ExpertHotSwap {
+    const HBM_SLOTS = 2;
+    const NUM_EXPERTS = 4;
+    const PATCH_AFTER_DMA = false;
+    const SKIP_LAZY_PACK = false;
+    const SPARE_UVA_SLOTS = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::every_expert_always_valid_ptr,
+        State::evicted_expert_always_backed_in_uva,
+        State::spare_uva_slots_never_overflow,
+        State::hbm_mask_matches_table,
+        State::warmup_never_swaps,
+    ];
+}
+
+model ExpertHotSwapBrokenNoLazyBack {
+    expect = invariant(State::evicted_expert_always_backed_in_uva);
+    const HBM_SLOTS = 2;
+    const NUM_EXPERTS = 4;
+    const PATCH_AFTER_DMA = false;
+    const SKIP_LAZY_PACK = true;
+    const SPARE_UVA_SLOTS = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::evicted_expert_always_backed_in_uva,
+    ];
+}
+
+model ExpertHotSwapBrokenPatchOrder {
+    expect = invariant(State::every_expert_always_valid_ptr);
+    const HBM_SLOTS = 2;
+    const NUM_EXPERTS = 4;
+    const PATCH_AFTER_DMA = true;
+    const SKIP_LAZY_PACK = false;
+    const SPARE_UVA_SLOTS = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::every_expert_always_valid_ptr,
+    ];
+}
+
+model ExpertHotSwapLiveness {
+    const HBM_SLOTS = 2;
+    const NUM_EXPERTS = 4;
+    const PATCH_AFTER_DMA = false;
+    const SKIP_LAZY_PACK = false;
+    const SPARE_UVA_SLOTS = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::every_expert_always_valid_ptr,
+        State::evicted_expert_always_backed_in_uva,
+    ];
+    fairness = [weakly_fair(State::commit_async_swap)];
+    properties = [State::pending_swap_always_commits];
+}

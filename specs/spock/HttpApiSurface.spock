@@ -1,0 +1,490 @@
+// Migrated from HttpApiSurface.tla by `spock migrate`.
+
+const ALLOW_FORCED_RELOAD: Bool;
+const MAX_COMPLETED_REQS: Int;
+const MAX_CONCURRENT: Int;
+const SKIP_VALIDATION: Bool;
+
+type Slots = 1..=MAX_CONCURRENT;
+
+type LastRoute =
+    | None
+    | Empty
+    | PiSh
+    | PiStatus
+    | Health
+    | Metrics
+    | V1Models
+    | V1ModelsOk
+    | V1Models404
+    | V1Responses
+    | V1ChatCompletions
+
+type ServerPhase =
+    | Serving
+    | Draining
+    | Reloaded
+
+type SlotRoute =
+    | Idle
+    | ResponsesJson
+    | ResponsesSse
+    | ChatJson
+    | ChatSse
+    | Running
+
+fn assumption_1() -> Bool {
+    MAX_CONCURRENT >= 1 && MAX_COMPLETED_REQS >= 2
+}
+
+struct State {
+    server_phase: ServerPhase,
+    slot_route: Map<Slots, SlotRoute>,
+    slot_state: Map<Slots, SlotRoute>,
+    http2xx: 0..=MAX_COMPLETED_REQS,
+    http4xx: 0..=MAX_COMPLETED_REQS,
+    http5xx: 0..=MAX_COMPLETED_REQS,
+    http_total: 0..=MAX_COMPLETED_REQS,
+    admission_rejects: 0..=MAX_COMPLETED_REQS,
+    last_route: LastRoute,
+    last_status: Int,
+    usage_violation: Bool,
+    validation_violation: Bool,
+    reload_drop_violation: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            server_phase: Serving,
+            slot_route: {s -> Idle for s: Slots},
+            slot_state: {s -> Idle for s: Slots},
+            http2xx: 0,
+            http4xx: 0,
+            http5xx: 0,
+            http_total: 0,
+            admission_rejects: 0,
+            last_route: LastRoute::None,
+            last_status: 0,
+            usage_violation: false,
+            validation_violation: false,
+            reload_drop_violation: false,
+        }
+    }
+
+    action handle_read_only_get(self, route: LastRoute) -> State {
+        require self.server_phase == Serving;
+        require self.http_total + self.in_flight() < MAX_COMPLETED_REQS;
+        require route in {Empty, PiSh, PiStatus, Health, Metrics, V1Models, V1ModelsOk};
+        Self {
+            ..self,
+            http2xx: self.http2xx + 1,
+            http_total: self.http_total + 1,
+            last_route: route,
+            last_status: 200,
+        }
+    }
+
+    action handle_model_not_found(self) -> State {
+        require self.server_phase == Serving;
+        require self.http_total + self.in_flight() < MAX_COMPLETED_REQS;
+        Self {
+            ..self,
+            http4xx: self.http4xx + 1,
+            http_total: self.http_total + 1,
+            last_route: V1Models404,
+            last_status: 404,
+        }
+    }
+
+    action reject_invalid_post(
+        self,
+        route: LastRoute,
+        status: Int,
+        is_ctx_overflow: Bool
+    ) -> State {
+        require self.server_phase == Serving;
+        require !SKIP_VALIDATION;
+        require self.http_total + self.in_flight() < MAX_COMPLETED_REQS;
+        require (route == V1Responses || route == V1ChatCompletions);
+        require (status == 400 || status == 413);
+        require true;
+        require is_ctx_overflow ==> status == 400;
+        Self {
+            ..self,
+            http4xx: self.http4xx + 1,
+            http_total: self.http_total + 1,
+            admission_rejects:
+                if is_ctx_overflow { self.admission_rejects + 1 } else { self.admission_rejects },
+            last_route: route,
+            last_status: status,
+        }
+    }
+
+    action broken_admit_invalid_post(self, s: Slots, kind: SlotRoute) -> State {
+        require SKIP_VALIDATION;
+        require self.server_phase == Serving;
+        require self.slot_state[s] == Idle;
+        require self.http_total + self.in_flight() < MAX_COMPLETED_REQS;
+        require kind in {ResponsesJson, ResponsesSse, ChatJson, ChatSse};
+        Self {
+            ..self,
+            slot_route: self.slot_route.update(s, kind),
+            slot_state: self.slot_state.update(s, Running),
+            validation_violation: true,
+        }
+    }
+
+    action reject_while_draining(self, route: LastRoute) -> State {
+        require self.server_phase == Draining;
+        require self.http_total + self.in_flight() < MAX_COMPLETED_REQS;
+        require (route == V1Responses || route == V1ChatCompletions);
+        Self {
+            ..self,
+            http5xx: self.http5xx + 1,
+            http_total: self.http_total + 1,
+            last_route: route,
+            last_status: 503,
+        }
+    }
+
+    action admit_generation_post(self, s: Slots, kind: SlotRoute) -> State {
+        require self.server_phase == Serving;
+        require self.slot_state[s] == Idle;
+        require self.http_total + self.in_flight() < MAX_COMPLETED_REQS;
+        require kind in {ResponsesJson, ResponsesSse, ChatJson, ChatSse};
+        Self {
+            ..self,
+            slot_route: self.slot_route.update(s, kind),
+            slot_state: self.slot_state.update(s, Running),
+        }
+    }
+
+    action begin_sighup_drain(self) -> State {
+        require self.server_phase == Serving;
+        Self {
+            ..self,
+            server_phase: Draining,
+        }
+    }
+
+    action finish_reload_exec(self) -> State {
+        require self.server_phase == Draining;
+        require self.in_flight() == 0 || ALLOW_FORCED_RELOAD;
+        Self {
+            ..self,
+            server_phase: Reloaded,
+            reload_drop_violation:
+                if self.in_flight() > 0 { true } else { self.reload_drop_violation },
+        }
+    }
+
+    action reloaded(self) -> State {
+        require self.server_phase == Reloaded;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            any r in {Empty, PiSh, PiStatus, Health, Metrics, V1Models, V1ModelsOk} {
+                self.handle_read_only_get(r)
+            },
+            self.handle_model_not_found(),
+            any r in {V1Responses, V1ChatCompletions},
+            st in {400, 413},
+            ov in {true, false} {
+                self.reject_invalid_post(r, st, ov)
+            },
+            any s: Slots,
+            k in {ResponsesJson, ResponsesSse, ChatJson, ChatSse} {
+                self.broken_admit_invalid_post(s, k)
+            },
+            any r in {V1Responses, V1ChatCompletions} {
+                self.reject_while_draining(r)
+            },
+            any s: Slots,
+            k in {ResponsesJson, ResponsesSse, ChatJson, ChatSse} {
+                self.admit_generation_post(s, k)
+            },
+            any s: Slots,
+            p in {2},
+            c in 0..=2,
+            o in {1},
+            rn in 0..=1 {
+                require self.slot_state[s] == Running;
+                require self.http_total < MAX_COMPLETED_REQS;
+                require (p == 2 || p == 4);
+                require c in 0..=p;
+                require (o == 1 || o == 2);
+                require rn in 0..=o;
+                let route = if (
+                    self.slot_route[s] == ResponsesJson
+                    || self.slot_route[s] == ResponsesSse
+                ) {
+                    V1Responses
+                } else {
+                    V1ChatCompletions
+                };
+                let bad_usage = !(c <= p && rn <= o);
+                Self {
+                    ..self,
+                    slot_route: self.slot_route.update(s, Idle),
+                    slot_state: self.slot_state.update(s, Idle),
+                    http2xx: self.http2xx + 1,
+                    http_total: self.http_total + 1,
+                    last_route: route,
+                    last_status: 200,
+                    usage_violation: self.usage_violation || bad_usage,
+                }
+            },
+            any s: Slots {
+                require self.slot_state[s] == Running;
+                require self.http_total < MAX_COMPLETED_REQS;
+                let is_sse = (self.slot_route[s] == ResponsesSse || self.slot_route[s] == ChatSse);
+                let route = if (
+                    self.slot_route[s] == ResponsesJson
+                    || self.slot_route[s] == ResponsesSse
+                ) {
+                    V1Responses
+                } else {
+                    V1ChatCompletions
+                };
+                Self {
+                    ..self,
+                    slot_route: self.slot_route.update(s, Idle),
+                    slot_state: self.slot_state.update(s, Idle),
+                    http2xx: if is_sse { self.http2xx + 1 } else { self.http2xx },
+                    http5xx: if is_sse { self.http5xx } else { self.http5xx + 1 },
+                    http_total: self.http_total + 1,
+                    last_route: route,
+                    last_status: if is_sse { 200 } else { 500 },
+                }
+            },
+            any s: Slots {
+                require self.slot_state[s] == Running;
+                require self.http_total < MAX_COMPLETED_REQS;
+                let route = if (
+                    self.slot_route[s] == ResponsesJson
+                    || self.slot_route[s] == ResponsesSse
+                ) {
+                    V1Responses
+                } else {
+                    V1ChatCompletions
+                };
+                Self {
+                    ..self,
+                    slot_route: self.slot_route.update(s, Idle),
+                    slot_state: self.slot_state.update(s, Idle),
+                    http2xx: self.http2xx + 1,
+                    http_total: self.http_total + 1,
+                    last_route: route,
+                    last_status: 200,
+                }
+            },
+            self.begin_sighup_drain(),
+            self.finish_reload_exec(),
+            self.reloaded(),
+        }
+    }
+
+    fn in_flight(self) -> Int {
+        {s for s: Slots if self.slot_state[s] == Running}.len()
+    }
+
+    fn type_ok(self) -> Bool {
+        (
+            self.server_phase == Serving || self.server_phase == Draining
+            || self.server_phase == Reloaded
+        )
+        && (
+            self.slot_route.keys() == 1..=MAX_CONCURRENT
+            && all _k in 1..=MAX_CONCURRENT {
+                (self.slot_route[_k] in {Idle, ResponsesJson, ResponsesSse, ChatJson, ChatSse})
+            }
+        )
+        && (
+            self.slot_state.keys() == 1..=MAX_CONCURRENT
+            && all _k in 1..=MAX_CONCURRENT {
+                (self.slot_state[_k] in {Idle, Running})
+            }
+        )
+        && self.http2xx in 0..=MAX_COMPLETED_REQS
+        && self.http4xx in 0..=MAX_COMPLETED_REQS
+        && self.http5xx in 0..=MAX_COMPLETED_REQS
+        && self.http_total in 0..=MAX_COMPLETED_REQS
+        && self.admission_rejects in 0..=MAX_COMPLETED_REQS
+        && self.last_route in {
+            LastRoute::None,
+            Empty,
+            PiSh,
+            PiStatus,
+            Health,
+            Metrics,
+            V1Models,
+            V1ModelsOk,
+            V1Models404,
+            V1Responses,
+            V1ChatCompletions,
+        }
+        && self.last_status in {0, 200, 400, 404, 413, 500, 503}
+        && true
+        && true
+        && true
+    }
+
+    fn http_metrics_exact_accounting(self) -> Bool {
+        self.http_total == self.http2xx + self.http4xx + self.http5xx
+    }
+
+    fn in_flight_bounded_and_clean(self) -> Bool {
+        self.in_flight() <= MAX_CONCURRENT
+        && all s: Slots {
+            (self.slot_state[s] == Idle) == (self.slot_route[s] == Idle)
+        }
+    }
+
+    fn invalid_request_never_enters_engine(self) -> Bool {
+        !self.validation_violation
+    }
+
+    fn usage_bounds_exact(self) -> Bool {
+        !self.usage_violation
+    }
+
+    fn graceful_reload_never_drops_active_stream(self) -> Bool {
+        !self.reload_drop_violation && (self.server_phase == Reloaded ==> self.in_flight() == 0)
+    }
+
+    fn draining_always_completes_reload() -> Temporal {
+        leads_to(
+            fn(st: State) {
+                st.server_phase == Draining
+            },
+            fn(st: State) {
+                st.server_phase == Reloaded
+            }
+        )
+    }
+}
+
+model HttpApiSurface {
+    const ALLOW_FORCED_RELOAD = false;
+    const MAX_COMPLETED_REQS = 3;
+    const MAX_CONCURRENT = 2;
+    const SKIP_VALIDATION = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::http_metrics_exact_accounting,
+        State::in_flight_bounded_and_clean,
+        State::invalid_request_never_enters_engine,
+        State::usage_bounds_exact,
+        State::graceful_reload_never_drops_active_stream,
+    ];
+}
+
+model HttpApiSurfaceBrokenReload {
+    expect = invariant(State::graceful_reload_never_drops_active_stream);
+    const ALLOW_FORCED_RELOAD = true;
+    const MAX_COMPLETED_REQS = 2;
+    const MAX_CONCURRENT = 2;
+    const SKIP_VALIDATION = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::graceful_reload_never_drops_active_stream,
+    ];
+}
+
+model HttpApiSurfaceBrokenValidation {
+    expect = invariant(State::invalid_request_never_enters_engine);
+    const ALLOW_FORCED_RELOAD = false;
+    const MAX_COMPLETED_REQS = 2;
+    const MAX_CONCURRENT = 2;
+    const SKIP_VALIDATION = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::invalid_request_never_enters_engine,
+    ];
+}
+
+model HttpApiSurfaceLiveness {
+    const ALLOW_FORCED_RELOAD = false;
+    const MAX_COMPLETED_REQS = 2;
+    const MAX_CONCURRENT = 2;
+    const SKIP_VALIDATION = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::http_metrics_exact_accounting,
+        State::graceful_reload_never_drops_active_stream,
+    ];
+    fairness = [
+        all s: Slots {
+            weakly_fair(
+                fn(st: State) {
+                    any {
+                        {
+                            require st.slot_state[s] == Running;
+                            require st.http_total < MAX_COMPLETED_REQS;
+                            let is_sse = (
+                                st.slot_route[s] == ResponsesSse
+                                || st.slot_route[s] == ChatSse
+                            );
+                            let route = if (
+                                st.slot_route[s] == ResponsesJson
+                                || st.slot_route[s] == ResponsesSse
+                            ) {
+                                V1Responses
+                            } else {
+                                V1ChatCompletions
+                            };
+                            State {
+                                ..st,
+                                slot_route: st.slot_route.update(s, Idle),
+                                slot_state: st.slot_state.update(s, Idle),
+                                http2xx: if is_sse { st.http2xx + 1 } else { st.http2xx },
+                                http5xx: if is_sse { st.http5xx } else { st.http5xx + 1 },
+                                http_total: st.http_total + 1,
+                                last_route: route,
+                                last_status: if is_sse { 200 } else { 500 },
+                            }
+                        },
+                        {
+                            require st.slot_state[s] == Running;
+                            require st.http_total < MAX_COMPLETED_REQS;
+                            let route = if (
+                                st.slot_route[s] == ResponsesJson
+                                || st.slot_route[s] == ResponsesSse
+                            ) {
+                                V1Responses
+                            } else {
+                                V1ChatCompletions
+                            };
+                            State {
+                                ..st,
+                                slot_route: st.slot_route.update(s, Idle),
+                                slot_state: st.slot_state.update(s, Idle),
+                                http2xx: st.http2xx + 1,
+                                http_total: st.http_total + 1,
+                                last_route: route,
+                                last_status: 200,
+                            }
+                        },
+                    }
+                }
+            )
+        },
+        weakly_fair(State::finish_reload_exec),
+    ];
+    properties = [State::draining_always_completes_reload];
+}

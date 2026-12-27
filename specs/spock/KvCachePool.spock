@@ -1,0 +1,261 @@
+// Migrated from KvCachePool.tla by `spock migrate`.
+
+const BROKEN_EVICT_PINNED: Bool;
+const BROKEN_STALE_HASH: Bool;
+const NUM_BLOCKS: Int;
+const NUM_HASHES: Int;
+const NUM_SEQS: Int;
+
+type Blocks = 1..=NUM_BLOCKS;
+
+type Hashes = 1..=NUM_HASHES;
+
+type Seqs = 1..=NUM_SEQS;
+
+fn assumption_1() -> Bool {
+    NUM_BLOCKS >= 2 && NUM_SEQS >= 2 && NUM_HASHES >= 2
+}
+
+fn range(seq: Seq<Blocks>) -> Set<Blocks> {
+    {seq[i - 1] for i in 1..=seq.len()}
+}
+
+fn remove_elem(seq: Seq<Blocks>, elem: Blocks) -> Seq<Blocks> {
+    if seq.len() == 0 {
+        []
+    } else {
+        if seq.head() == elem {
+            seq.tail()
+        } else {
+            ([seq.head()] ++ remove_elem(seq.tail(), elem))
+        }
+    }
+}
+
+fn count_holders(held: Map<Seqs, Set<Blocks>>, b: Blocks, s: Set<Seqs>) -> Int {
+    if s.is_empty() {
+        0
+    } else {
+        {
+            let s_ = choose x in s {
+                true
+            };
+            let c = if b in held[s_] { 1 } else { 0 };
+            c + count_holders(held, b, s - {s_})
+        }
+    }
+}
+
+fn free_through(n: Int) -> Seq<Blocks> {
+    if n == 0 { [] } else { free_through(n - 1).push(n) }
+}
+
+struct State {
+    free_list: Seq<Blocks>,
+    ref_count: Map<Blocks, 0..=NUM_SEQS>,
+    block_hash: Map<Blocks, 0..=NUM_HASHES>,
+    hash_index: Map<Hashes, 0..=NUM_BLOCKS>,
+    seq_held: Map<Seqs, Set<Blocks>>,
+    evict_violation: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            free_list: free_through(NUM_BLOCKS),
+            ref_count: {b -> 0 for b: Blocks},
+            block_hash: {b -> 0 for b: Blocks},
+            hash_index: {h -> 0 for h: Hashes},
+            seq_held: {s -> {} for s: Seqs},
+            evict_violation: false,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any s: Seqs,
+            h: Hashes {
+                require h in 1..=NUM_HASHES;
+                require self.hash_index[h] != 0;
+                let b = self.hash_index[h];
+                require !(b in self.seq_held[s]);
+                Self {
+                    ..self,
+                    free_list:
+                        if self.ref_count[b] == 0 {
+                            remove_elem(self.free_list, b)
+                        } else {
+                            self.free_list
+                        },
+                    ref_count: self.ref_count.update(b, self.ref_count[b] + 1),
+                    seq_held: self.seq_held.update(s, self.seq_held[s] | {b}),
+                }
+            },
+            any s: Seqs,
+            h in 0..=NUM_HASHES {
+                require self.free_list.len() > 0;
+                require h in 0..=NUM_HASHES;
+                require if h == 0 { true } else { self.hash_index[h] == 0 };
+                let b = self.free_list.head();
+                require !(b in self.seq_held[s]);
+                let old_h = self.block_hash[b];
+                let hi_after_clear = if old_h != 0 && !BROKEN_STALE_HASH {
+                    self.hash_index.update(old_h, 0)
+                } else {
+                    self.hash_index
+                };
+                let hi_final = if h != 0 { hi_after_clear.update(h, b) } else { hi_after_clear };
+                Self {
+                    ..self,
+                    free_list: self.free_list.tail(),
+                    ref_count: self.ref_count.update(b, 1),
+                    block_hash: self.block_hash.update(b, h),
+                    hash_index: hi_final,
+                    seq_held: self.seq_held.update(s, self.seq_held[s] | {b}),
+                }
+            },
+            any s: Seqs {
+                require BROKEN_EVICT_PINNED;
+                require self.free_list.len() == 0;
+                any b: Blocks {
+                    require self.ref_count[b] > 0;
+                    require !(b in self.seq_held[s]);
+                    Self {
+                        ..self,
+                        evict_violation: true,
+                    }
+                }
+            },
+            any s: Seqs,
+            b: Blocks {
+                require b in self.seq_held[s];
+                let new_ref = self.ref_count[b] - 1;
+                Self {
+                    ..self,
+                    ref_count: self.ref_count.update(b, new_ref),
+                    free_list: if new_ref == 0 { self.free_list.push(b) } else { self.free_list },
+                    seq_held: self.seq_held.update(s, self.seq_held[s] - {b}),
+                }
+            },
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        (
+            all _e in self.free_list.elements() {
+                _e in 1..=NUM_BLOCKS
+            }
+        )
+        && self.free_list.len() <= NUM_BLOCKS
+        && (
+            self.ref_count.keys() == 1..=NUM_BLOCKS
+            && all _k in 1..=NUM_BLOCKS {
+                (self.ref_count[_k] in 0..=NUM_SEQS)
+            }
+        )
+        && (
+            self.block_hash.keys() == 1..=NUM_BLOCKS
+            && all _k in 1..=NUM_BLOCKS {
+                (self.block_hash[_k] in 0..=NUM_HASHES)
+            }
+        )
+        && (
+            self.hash_index.keys() == 1..=NUM_HASHES
+            && all _k in 1..=NUM_HASHES {
+                (self.hash_index[_k] in 0..=NUM_BLOCKS)
+            }
+        )
+        && (
+            self.seq_held.keys() == 1..=NUM_SEQS
+            && all _k in 1..=NUM_SEQS {
+                (self.seq_held[_k] <= 1..=NUM_BLOCKS)
+            }
+        )
+        && true
+    }
+
+    fn never_evict_pinned(self) -> Bool {
+        !self.evict_violation
+    }
+
+    fn free_list_unique(self) -> Bool {
+        self.free_list.elements().len() == self.free_list.len()
+    }
+
+    fn free_list_matches_zero_ref(self) -> Bool {
+        all b: Blocks {
+            (b in self.free_list.elements()) == (self.ref_count[b] == 0)
+        }
+    }
+
+    fn block_conservation(self) -> Bool {
+        self.free_list.len() + {b for b: Blocks if self.ref_count[b] > 0}.len() == NUM_BLOCKS
+    }
+
+    fn seq_ref_counts_exact(self) -> Bool {
+        all b: Blocks {
+            self.ref_count[b] == count_holders(self.seq_held, b, 1..=NUM_SEQS)
+        }
+    }
+
+    fn hash_index_exact(self) -> Bool {
+        all h: Hashes {
+            self.hash_index[h] != 0 ==> self.block_hash[self.hash_index[h]] == h
+        }
+        && all b: Blocks {
+            self.block_hash[b] != 0 ==> self.hash_index[self.block_hash[b]] == b
+        }
+    }
+}
+
+model KvCachePool {
+    const BROKEN_EVICT_PINNED = false;
+    const BROKEN_STALE_HASH = false;
+    const NUM_BLOCKS = 3;
+    const NUM_HASHES = 3;
+    const NUM_SEQS = 2;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::never_evict_pinned,
+        State::free_list_unique,
+        State::free_list_matches_zero_ref,
+        State::block_conservation,
+        State::seq_ref_counts_exact,
+        State::hash_index_exact,
+    ];
+}
+
+model KvCachePoolBrokenEvictPinned {
+    expect = invariant(State::never_evict_pinned);
+    const BROKEN_EVICT_PINNED = true;
+    const BROKEN_STALE_HASH = false;
+    const NUM_BLOCKS = 2;
+    const NUM_HASHES = 2;
+    const NUM_SEQS = 2;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::never_evict_pinned,
+    ];
+}
+
+model KvCachePoolBrokenStaleHash {
+    expect = invariant(State::hash_index_exact);
+    const BROKEN_EVICT_PINNED = false;
+    const BROKEN_STALE_HASH = true;
+    const NUM_BLOCKS = 2;
+    const NUM_HASHES = 3;
+    const NUM_SEQS = 2;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::hash_index_exact,
+    ];
+}

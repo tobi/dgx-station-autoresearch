@@ -1,0 +1,270 @@
+// Migrated from ChatCompletionsSse.tla by `spock migrate`.
+
+const ALLOW_BROKEN_USAGE_LEAK: Bool;
+const MAX_DELTAS: Int;
+const MAX_TOOL_CALLS: Int;
+
+type EngineFinish =
+    | None
+    | Stop
+    | Length
+    | Error
+    | ToolCalls
+    | DeltaAfterFinish
+    | UsageWithoutFlag
+    | EmitAfterDone
+
+type Phase =
+    | Init
+    | RoleSent
+    | Streaming
+    | Finished
+    | UsageSent
+    | Done
+    | Disconnected
+
+fn assumption_1() -> Bool {
+    MAX_DELTAS >= 2 && MAX_TOOL_CALLS >= 1
+}
+
+struct State {
+    phase: Phase,
+    include_usage: Bool,
+    delta_count: 0..=MAX_DELTAS,
+    tool_call_count: 0..=MAX_TOOL_CALLS,
+    stop_seq_hit: Bool,
+    engine_finish: EngineFinish,
+    wire_finish: EngineFinish,
+    usage_emitted: Bool,
+    done_emitted: Bool,
+    engine_rx_open: Bool,
+    violation: EngineFinish,
+}
+
+impl State {
+    action init() -> State {
+        let include_usage: Bool = one_of({true, false});
+        State {
+            phase: Init,
+            include_usage,
+            delta_count: 0,
+            tool_call_count: 0,
+            stop_seq_hit: false,
+            engine_finish: EngineFinish::None,
+            wire_finish: EngineFinish::None,
+            usage_emitted: false,
+            done_emitted: false,
+            engine_rx_open: true,
+            violation: EngineFinish::None,
+        }
+    }
+
+    action emit_role_chunk(self) -> State {
+        require self.phase == Init;
+        Self {
+            ..self,
+            phase: RoleSent,
+        }
+    }
+
+    action emit_content_delta(self) -> State {
+        require (self.phase == RoleSent || self.phase == Streaming);
+        require self.delta_count < MAX_DELTAS;
+        require !self.stop_seq_hit;
+        Self {
+            ..self,
+            phase: Streaming,
+            delta_count: self.delta_count + 1,
+        }
+    }
+
+    action emit_tool_call(self) -> State {
+        require (self.phase == RoleSent || self.phase == Streaming);
+        require self.tool_call_count < MAX_TOOL_CALLS;
+        require !self.stop_seq_hit;
+        Self {
+            ..self,
+            phase: Streaming,
+            tool_call_count: self.tool_call_count + 1,
+        }
+    }
+
+    action hit_stop_sequence(self) -> State {
+        require (self.phase == RoleSent || self.phase == Streaming);
+        require !self.stop_seq_hit;
+        Self {
+            ..self,
+            phase: Finished,
+            stop_seq_hit: true,
+            engine_finish: Stop,
+            wire_finish: Stop,
+            engine_rx_open: false,
+        }
+    }
+
+    action engine_error(self) -> State {
+        require (self.phase == RoleSent || self.phase == Streaming);
+        Self {
+            ..self,
+            phase: Done,
+            engine_finish: Error,
+            done_emitted: true,
+            engine_rx_open: false,
+        }
+    }
+
+    action emit_usage_chunk(self) -> State {
+        require self.phase == Finished;
+        require !self.usage_emitted;
+        require self.include_usage || ALLOW_BROKEN_USAGE_LEAK;
+        Self {
+            ..self,
+            phase: UsageSent,
+            usage_emitted: true,
+            violation: if !self.include_usage { UsageWithoutFlag } else { self.violation },
+        }
+    }
+
+    action emit_done(self) -> State {
+        require self.phase == Finished && !self.include_usage || self.phase == UsageSent;
+        require !self.done_emitted;
+        Self {
+            ..self,
+            phase: Done,
+            done_emitted: true,
+        }
+    }
+
+    action client_disconnect(self) -> State {
+        require self.phase in {Init, RoleSent, Streaming, Finished, UsageSent};
+        Self {
+            ..self,
+            phase: Disconnected,
+            engine_rx_open: false,
+        }
+    }
+
+    action terminal(self) -> State {
+        require (self.phase == Done || self.phase == Disconnected);
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.emit_role_chunk(),
+            self.emit_content_delta(),
+            self.emit_tool_call(),
+            self.hit_stop_sequence(),
+            any r in {Stop, Length} {
+                require (self.phase == RoleSent || self.phase == Streaming);
+                require (r == Stop || r == Length);
+                let resolved = if r == Length {
+                    Length
+                } else {
+                    if self.tool_call_count > 0 { ToolCalls } else { Stop }
+                };
+                Self {
+                    ..self,
+                    phase: Finished,
+                    engine_finish: r,
+                    wire_finish: resolved,
+                    engine_rx_open: false,
+                }
+            },
+            self.engine_error(),
+            self.emit_usage_chunk(),
+            self.emit_done(),
+            self.client_disconnect(),
+            self.terminal(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        self.phase in {Init, RoleSent, Streaming, Finished, UsageSent, Done, Disconnected}
+        && true
+        && self.delta_count in 0..=MAX_DELTAS
+        && self.tool_call_count in 0..=MAX_TOOL_CALLS
+        && true
+        && self.engine_finish in {EngineFinish::None, Stop, Length, Error}
+        && self.wire_finish in {EngineFinish::None, Stop, Length, ToolCalls}
+        && true
+        && true
+        && true
+        && self.violation in {EngineFinish::None, DeltaAfterFinish, UsageWithoutFlag, EmitAfterDone}
+    }
+
+    fn no_violation(self) -> Bool {
+        self.violation == EngineFinish::None
+    }
+
+    fn role_chunk_first(self) -> Bool {
+        self.delta_count > 0
+        || self.tool_call_count > 0
+        || self.wire_finish != EngineFinish::None
+        ==> self.phase != Init
+    }
+
+    fn finish_reason_sound(self) -> Bool {
+        self.wire_finish != EngineFinish::None
+        ==> self.stop_seq_hit
+        && self.wire_finish == Stop
+        || !self.stop_seq_hit && self.engine_finish == Length && self.wire_finish == Length
+        || !self.stop_seq_hit
+        && self.engine_finish == Stop
+        && self.tool_call_count > 0
+        && self.wire_finish == ToolCalls
+        || !self.stop_seq_hit
+        && self.engine_finish == Stop
+        && self.tool_call_count == 0
+        && self.wire_finish == Stop
+    }
+
+    fn usage_chunk_contract(self) -> Bool {
+        (self.usage_emitted ==> self.include_usage)
+        && (
+            self.phase == Done && self.engine_finish != Error && self.include_usage
+            ==> self.usage_emitted
+        )
+    }
+
+    fn done_only_after_terminal_finish(self) -> Bool {
+        self.done_emitted && self.engine_finish != Error ==> self.wire_finish != EngineFinish::None
+    }
+
+    fn engine_rx_closed_at_terminal(self) -> Bool {
+        self.phase in {Finished, UsageSent, Done, Disconnected} ==> !self.engine_rx_open
+    }
+}
+
+model ChatCompletionsSse {
+    const ALLOW_BROKEN_USAGE_LEAK = false;
+    const MAX_DELTAS = 3;
+    const MAX_TOOL_CALLS = 2;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::no_violation,
+        State::role_chunk_first,
+        State::finish_reason_sound,
+        State::usage_chunk_contract,
+        State::done_only_after_terminal_finish,
+        State::engine_rx_closed_at_terminal,
+    ];
+}
+
+model ChatCompletionsSseBroken {
+    expect = invariant(State::no_violation);
+    const ALLOW_BROKEN_USAGE_LEAK = true;
+    const MAX_DELTAS = 2;
+    const MAX_TOOL_CALLS = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::no_violation,
+        State::usage_chunk_contract,
+    ];
+}

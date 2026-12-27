@@ -1,0 +1,421 @@
+// Migrated from SchedulerLane.tla by `spock migrate`.
+
+const ENFORCE_DECODE_DEBT: Bool;
+const KV_TOTAL: Int;
+const MAX_DEBT: Int;
+const MAX_SLOTS: Int;
+const RELEASE_RESERVE_ON_ABORT: Bool;
+
+type Slots = 1..=MAX_SLOTS;
+
+type SlotPhase =
+    | Idle
+    | Prefill
+    | Decode
+    | Batched
+
+fn assumption_1() -> Bool {
+    MAX_SLOTS >= 2 && KV_TOTAL >= 4 && MAX_DEBT >= 2
+}
+
+fn sum_fn(f: Map<Slots, Int>, s: Set<Slots>) -> Int {
+    if s.is_empty() {
+        0
+    } else {
+        {
+            let x = choose y in s {
+                true
+            };
+            f[x] + sum_fn(f, s - {x})
+        }
+    }
+}
+
+fn min(a: Int, b: Int) -> Int {
+    if a <= b { a } else { b }
+}
+
+struct State {
+    slot_phase: Map<Slots, SlotPhase>,
+    kv_alloc: Map<Slots, 0..=KV_TOTAL>,
+    kv_reserved: Map<Slots, 0..=KV_TOTAL>,
+    kv_free: 0..=KV_TOTAL,
+    total_reserved: 0..=KV_TOTAL,
+    dspark_synced: Map<Slots, Bool>,
+    lane_turn: SlotPhase,
+    last_lane: SlotPhase,
+    decode_debt: 0..=MAX_DEBT,
+    prefill_streak: 0..=3,
+    dspark_violation: Bool,
+    debt_violation: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            slot_phase: {s -> Idle for s: Slots},
+            kv_alloc: {s -> 0 for s: Slots},
+            kv_reserved: {s -> 0 for s: Slots},
+            kv_free: KV_TOTAL,
+            total_reserved: 0,
+            dspark_synced: {s -> false for s: Slots},
+            lane_turn: Prefill,
+            last_lane: Batched,
+            decode_debt: 0,
+            prefill_streak: 0,
+            dspark_violation: false,
+            debt_violation: false,
+        }
+    }
+
+    action admit(self, s: Slots) -> State {
+        require self.slot_phase[s] == Idle;
+        require self.kv_free >= self.total_reserved + 2;
+        Self {
+            ..self,
+            slot_phase: self.slot_phase.update(s, Prefill),
+            kv_alloc: self.kv_alloc.update(s, 1),
+            kv_reserved: self.kv_reserved.update(s, 1),
+            kv_free: self.kv_free - 1,
+            total_reserved: self.total_reserved + 1,
+            dspark_synced: self.dspark_synced.update(s, false),
+        }
+    }
+
+    action prefill_chunk(self, s: Slots, cost: Int) -> State {
+        require self.slot_phase[s] == Prefill;
+        require cost in 1..=2;
+        require self.decode_slots().is_empty()
+        || self.lane_turn == Prefill && (!ENFORCE_DECODE_DEBT || self.decode_debt == 0);
+        Self {
+            ..self,
+            lane_turn: Decode,
+            last_lane: Prefill,
+            decode_debt:
+                if !self.decode_slots().is_empty() {
+                    min(MAX_DEBT, self.decode_debt + cost)
+                } else {
+                    0
+                },
+            prefill_streak:
+                if !self.decode_slots().is_empty() { self.prefill_streak + 1 } else { 0 },
+            debt_violation:
+                self.debt_violation || !self.decode_slots().is_empty() && self.decode_debt > 0,
+        }
+    }
+
+    action decode_batched(self) -> State {
+        require !self.decode_slots().is_empty();
+        require self.prefill_slots().is_empty() || self.lane_turn == Decode || self.decode_debt > 0;
+        any cap in {MAX_DEBT, 2} {
+            let eff_debt = min(self.decode_debt, cap);
+            let next_debt = if !self.prefill_slots().is_empty() && eff_debt > 0 {
+                eff_debt - 1
+            } else {
+                0
+            };
+            Self {
+                ..self,
+                decode_debt: next_debt,
+                lane_turn:
+                    if !self.prefill_slots().is_empty() && next_debt > 0 && ENFORCE_DECODE_DEBT {
+                        Decode
+                    } else {
+                        Prefill
+                    },
+                dspark_synced:
+                    {
+                        s -> if s in self.decode_slots() {
+                            false
+                        } else {
+                            self.dspark_synced[s]
+                        } for s: Slots
+                    },
+                last_lane: Decode,
+                prefill_streak: 0,
+            }
+        }
+    }
+
+    action complete_decode(self, s: Slots) -> State {
+        require self.slot_phase[s] == Decode;
+        Self {
+            ..self,
+            slot_phase: self.slot_phase.update(s, Idle),
+            kv_free: self.kv_free + self.kv_alloc[s],
+            total_reserved: self.total_reserved - self.kv_reserved[s],
+            kv_alloc: self.kv_alloc.update(s, 0),
+            kv_reserved: self.kv_reserved.update(s, 0),
+            dspark_synced: self.dspark_synced.update(s, false),
+            decode_debt:
+                if (self.decode_slots() - {s}).is_empty() || self.prefill_slots().is_empty() {
+                    0
+                } else {
+                    self.decode_debt
+                },
+        }
+    }
+
+    action abort_slot(self, s: Slots) -> State {
+        require (self.slot_phase[s] == Prefill || self.slot_phase[s] == Decode);
+        Self {
+            ..self,
+            slot_phase: self.slot_phase.update(s, Idle),
+            kv_free: self.kv_free + self.kv_alloc[s],
+            total_reserved:
+                if RELEASE_RESERVE_ON_ABORT {
+                    self.total_reserved - self.kv_reserved[s]
+                } else {
+                    self.total_reserved
+                },
+            kv_alloc: self.kv_alloc.update(s, 0),
+            kv_reserved: self.kv_reserved.update(s, 0),
+            dspark_synced: self.dspark_synced.update(s, false),
+            decode_debt:
+                if (self.decode_slots() - {s}).is_empty()
+                || (self.prefill_slots() - {s}).is_empty() {
+                    0
+                } else {
+                    self.decode_debt
+                },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any s: Slots {
+                self.admit(s),
+                any c in 1..=2 {
+                    self.prefill_chunk(s, c)
+                },
+                any syn in {true, false},
+                c in 1..=2 {
+                    require self.slot_phase[s] == Prefill;
+                    require (syn in {true, false});
+                    require c in 1..=2;
+                    require self.decode_slots().is_empty()
+                    || self.lane_turn == Prefill && (!ENFORCE_DECODE_DEBT || self.decode_debt == 0);
+                    let rem_prefill = self.prefill_slots() - {s};
+                    Self {
+                        ..self,
+                        decode_debt:
+                            if !self.decode_slots().is_empty() && !rem_prefill.is_empty() {
+                                min(MAX_DEBT, self.decode_debt + c)
+                            } else {
+                                0
+                            },
+                        slot_phase: self.slot_phase.update(s, Decode),
+                        dspark_synced: self.dspark_synced.update(s, syn),
+                        lane_turn: Decode,
+                        last_lane: Prefill,
+                        prefill_streak:
+                            if !self.decode_slots().is_empty() {
+                                self.prefill_streak + 1
+                            } else {
+                                0
+                            },
+                        debt_violation:
+                            self.debt_violation
+                            || !self.decode_slots().is_empty() && self.decode_debt > 0,
+                    }
+                },
+                {
+                    require self.active_slots() == {s};
+                    require self.slot_phase[s] == Decode;
+                    require self.dspark_synced[s] == true;
+                    require self.prefill_slots().is_empty()
+                    || self.lane_turn == Decode
+                    || self.decode_debt > 0;
+                    let use_res = if self.kv_reserved[s] > 0 && self.kv_free > 0 { 1 } else { 0 };
+                    Self {
+                        ..self,
+                        kv_alloc: self.kv_alloc.update(s, self.kv_alloc[s] + use_res),
+                        kv_reserved: self.kv_reserved.update(s, self.kv_reserved[s] - use_res),
+                        kv_free: self.kv_free - use_res,
+                        total_reserved: self.total_reserved - use_res,
+                        lane_turn: Prefill,
+                        last_lane: Decode,
+                        decode_debt: 0,
+                        prefill_streak: 0,
+                        dspark_violation:
+                            self.dspark_violation
+                            || !self.dspark_synced[s]
+                            || self.active_slots().len() != 1,
+                    }
+                },
+                self.complete_decode(s),
+                self.abort_slot(s),
+            },
+            any s1: Slots,
+            s2: Slots {
+                require s1 != s2;
+                require self.decode_slots() == {s1, s2};
+                require self.dspark_synced[s1];
+                require self.dspark_synced[s2];
+                require self.prefill_slots().is_empty()
+                || self.lane_turn == Decode
+                || self.decode_debt > 0;
+                any cap in {MAX_DEBT, 2} {
+                    let eff_debt = min(self.decode_debt, cap);
+                    let next_debt = if !self.prefill_slots().is_empty() && eff_debt > 0 {
+                        eff_debt - 1
+                    } else {
+                        0
+                    };
+                    Self {
+                        ..self,
+                        decode_debt: next_debt,
+                        lane_turn:
+                            if !self.prefill_slots().is_empty()
+                            && next_debt > 0
+                            && ENFORCE_DECODE_DEBT {
+                                Decode
+                            } else {
+                                Prefill
+                            },
+                        last_lane: Decode,
+                        prefill_streak: 0,
+                        dspark_violation:
+                            self.dspark_violation
+                            || !self.dspark_synced[s1]
+                            || !self.dspark_synced[s2],
+                    }
+                }
+            },
+            self.decode_batched(),
+        }
+    }
+
+    fn active_slots(self) -> Set<Slots> {
+        {s for s: Slots if self.slot_phase[s] != Idle}
+    }
+
+    fn prefill_slots(self) -> Set<Slots> {
+        {s for s: Slots if self.slot_phase[s] == Prefill}
+    }
+
+    fn decode_slots(self) -> Set<Slots> {
+        {s for s: Slots if self.slot_phase[s] == Decode}
+    }
+
+    fn type_ok(self) -> Bool {
+        (
+            self.slot_phase.keys() == 1..=MAX_SLOTS
+            && all _k in 1..=MAX_SLOTS {
+                (self.slot_phase[_k] in {Idle, Prefill, Decode})
+            }
+        )
+        && (
+            self.kv_alloc.keys() == 1..=MAX_SLOTS
+            && all _k in 1..=MAX_SLOTS {
+                (self.kv_alloc[_k] in 0..=KV_TOTAL)
+            }
+        )
+        && (
+            self.kv_reserved.keys() == 1..=MAX_SLOTS
+            && all _k in 1..=MAX_SLOTS {
+                (self.kv_reserved[_k] in 0..=KV_TOTAL)
+            }
+        )
+        && self.kv_free in 0..=KV_TOTAL
+        && self.total_reserved in 0..=KV_TOTAL
+        && (self.dspark_synced.keys() == 1..=MAX_SLOTS)
+        && (self.lane_turn == Prefill || self.lane_turn == Decode)
+        && (self.last_lane == Prefill || self.last_lane == Decode || self.last_lane == Batched)
+        && self.decode_debt in 0..=MAX_DEBT
+        && self.prefill_streak in 0..=3
+        && true
+        && true
+    }
+
+    fn kv_accounting_exact(self) -> Bool {
+        self.kv_free + sum_fn(self.kv_alloc, 1..=MAX_SLOTS) == KV_TOTAL
+        && self.total_reserved == sum_fn(self.kv_reserved, 1..=MAX_SLOTS)
+        && self.total_reserved <= self.kv_free
+    }
+
+    fn no_decode_starvation(self) -> Bool {
+        self.prefill_streak <= 1
+    }
+
+    fn debt_bounded(self) -> Bool {
+        self.decode_debt <= MAX_DEBT
+    }
+
+    fn no_prefill_while_decode_owed(self) -> Bool {
+        !self.debt_violation
+    }
+
+    fn dspark_sync_soundness(self) -> Bool {
+        !self.dspark_violation
+    }
+
+    fn clean_idle_slots(self) -> Bool {
+        all s: Slots {
+            self.slot_phase[s] == Idle
+            ==> self.kv_alloc[s] == 0 && self.kv_reserved[s] == 0 && !self.dspark_synced[s]
+        }
+    }
+}
+
+model SchedulerLane {
+    const ENFORCE_DECODE_DEBT = true;
+    const KV_TOTAL = 6;
+    const MAX_DEBT = 4;
+    const MAX_SLOTS = 3;
+    const RELEASE_RESERVE_ON_ABORT = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::kv_accounting_exact,
+        State::no_decode_starvation,
+        State::debt_bounded,
+        State::no_prefill_while_decode_owed,
+        State::dspark_sync_soundness,
+        State::clean_idle_slots,
+    ];
+}
+
+model SchedulerLaneBroken {
+    expect = invariant(State::kv_accounting_exact);
+    const ENFORCE_DECODE_DEBT = true;
+    const KV_TOTAL = 4;
+    const MAX_DEBT = 4;
+    const MAX_SLOTS = 2;
+    const RELEASE_RESERVE_ON_ABORT = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::kv_accounting_exact,
+        State::no_decode_starvation,
+        State::debt_bounded,
+        State::no_prefill_while_decode_owed,
+        State::dspark_sync_soundness,
+        State::clean_idle_slots,
+    ];
+}
+
+model SchedulerLaneBrokenDebt {
+    expect = invariant(State::no_prefill_while_decode_owed);
+    const ENFORCE_DECODE_DEBT = false;
+    const KV_TOTAL = 4;
+    const MAX_DEBT = 4;
+    const MAX_SLOTS = 2;
+    const RELEASE_RESERVE_ON_ABORT = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::kv_accounting_exact,
+        State::no_decode_starvation,
+        State::debt_bounded,
+        State::no_prefill_while_decode_owed,
+        State::dspark_sync_soundness,
+        State::clean_idle_slots,
+    ];
+}

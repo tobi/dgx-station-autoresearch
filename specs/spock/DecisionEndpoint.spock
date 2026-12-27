@@ -1,0 +1,337 @@
+// Migrated from DecisionEndpoint.tla by `spock migrate`.
+
+const ALLOW_OVER_CAPACITY: Bool;
+const MAX_COMPLETED_REQS: Int;
+const MAX_CONCURRENT: Int;
+const SKIP_VALIDATION: Bool;
+
+type LastRoute =
+    | None
+    | Health
+    | Metrics
+    | V1Models
+    | V1ModelsOk
+    | V1Models404
+    | V1Decisions
+    | V1Systemone
+    | V1DecisionsBatch
+
+fn assumption_1() -> Bool {
+    MAX_CONCURRENT >= 1 && MAX_COMPLETED_REQS >= 2
+}
+
+struct State {
+    ready: Bool,
+    in_flight: 0..=MAX_CONCURRENT + 1,
+    http2xx: 0..=MAX_COMPLETED_REQS,
+    http4xx: 0..=MAX_COMPLETED_REQS,
+    http5xx: 0..=MAX_COMPLETED_REQS,
+    http_total: 0..=MAX_COMPLETED_REQS,
+    admission_rejects: 0..=MAX_COMPLETED_REQS,
+    decisions_total: 0..=MAX_COMPLETED_REQS,
+    last_route: LastRoute,
+    last_status: Int,
+    validation_violation: Bool,
+    capacity_violation: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            ready: true,
+            in_flight: 0,
+            http2xx: 0,
+            http4xx: 0,
+            http5xx: 0,
+            http_total: 0,
+            admission_rejects: 0,
+            decisions_total: 0,
+            last_route: LastRoute::None,
+            last_status: 0,
+            validation_violation: false,
+            capacity_violation: false,
+        }
+    }
+
+    action handle_read_only_get(self, route: LastRoute) -> State {
+        require self.ready;
+        require self.http_total + self.in_flight < MAX_COMPLETED_REQS;
+        require route in {Health, Metrics, V1Models, V1ModelsOk};
+        Self {
+            ..self,
+            http2xx: self.http2xx + 1,
+            http_total: self.http_total + 1,
+            last_route: route,
+            last_status: 200,
+        }
+    }
+
+    action handle_model_not_found(self) -> State {
+        require self.ready;
+        require self.http_total + self.in_flight < MAX_COMPLETED_REQS;
+        Self {
+            ..self,
+            http4xx: self.http4xx + 1,
+            http_total: self.http_total + 1,
+            last_route: V1Models404,
+            last_status: 404,
+        }
+    }
+
+    action reject_invalid_decision(self, route: LastRoute) -> State {
+        require self.ready;
+        require !SKIP_VALIDATION;
+        require self.http_total + self.in_flight < MAX_COMPLETED_REQS;
+        require (route == V1Decisions || route == V1Systemone || route == V1DecisionsBatch);
+        Self {
+            ..self,
+            http4xx: self.http4xx + 1,
+            http_total: self.http_total + 1,
+            admission_rejects: self.admission_rejects + 1,
+            last_route: route,
+            last_status: 400,
+        }
+    }
+
+    action broken_admit_invalid(self, route: LastRoute) -> State {
+        require SKIP_VALIDATION;
+        require self.ready;
+        require self.in_flight < MAX_CONCURRENT;
+        require self.http_total + self.in_flight < MAX_COMPLETED_REQS;
+        require (route == V1Decisions || route == V1Systemone || route == V1DecisionsBatch);
+        Self {
+            ..self,
+            in_flight: self.in_flight + 1,
+            validation_violation: true,
+        }
+    }
+
+    action reject_busy(self, route: LastRoute) -> State {
+        require self.ready;
+        require !ALLOW_OVER_CAPACITY;
+        require self.in_flight == MAX_CONCURRENT;
+        require self.http_total + self.in_flight < MAX_COMPLETED_REQS;
+        require (route == V1Decisions || route == V1Systemone || route == V1DecisionsBatch);
+        Self {
+            ..self,
+            http5xx: self.http5xx + 1,
+            http_total: self.http_total + 1,
+            admission_rejects: self.admission_rejects + 1,
+            last_route: route,
+            last_status: 503,
+        }
+    }
+
+    action broken_over_capacity(self, route: LastRoute) -> State {
+        require ALLOW_OVER_CAPACITY;
+        require self.ready;
+        require self.in_flight == MAX_CONCURRENT;
+        require self.http_total + self.in_flight < MAX_COMPLETED_REQS;
+        require (route == V1Decisions || route == V1Systemone || route == V1DecisionsBatch);
+        Self {
+            ..self,
+            in_flight: self.in_flight + 1,
+            capacity_violation: true,
+        }
+    }
+
+    action admit_decision(self, route: LastRoute) -> State {
+        require self.ready;
+        require self.in_flight < MAX_CONCURRENT;
+        require self.http_total + self.in_flight < MAX_COMPLETED_REQS;
+        require (route == V1Decisions || route == V1Systemone || route == V1DecisionsBatch);
+        Self {
+            ..self,
+            in_flight: self.in_flight + 1,
+        }
+    }
+
+    action complete_decision(self, route: LastRoute) -> State {
+        require self.in_flight > 0;
+        require self.http_total < MAX_COMPLETED_REQS;
+        require (route == V1Decisions || route == V1Systemone || route == V1DecisionsBatch);
+        Self {
+            ..self,
+            in_flight: self.in_flight - 1,
+            http2xx: self.http2xx + 1,
+            http_total: self.http_total + 1,
+            decisions_total: self.decisions_total + 1,
+            last_route: route,
+            last_status: 200,
+        }
+    }
+
+    action done(self) -> State {
+        require self.http_total == MAX_COMPLETED_REQS;
+        require self.in_flight == 0;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            any r in {Health, Metrics, V1Models, V1ModelsOk} {
+                self.handle_read_only_get(r)
+            },
+            self.handle_model_not_found(),
+            any r in {V1Decisions, V1Systemone, V1DecisionsBatch} {
+                self.reject_invalid_decision(r)
+            },
+            any r in {V1Decisions, V1Systemone, V1DecisionsBatch} {
+                self.broken_admit_invalid(r)
+            },
+            any r in {V1Decisions, V1Systemone, V1DecisionsBatch} {
+                self.reject_busy(r)
+            },
+            any r in {V1Decisions, V1Systemone, V1DecisionsBatch} {
+                self.broken_over_capacity(r)
+            },
+            any r in {V1Decisions, V1Systemone, V1DecisionsBatch} {
+                self.admit_decision(r)
+            },
+            any r in {V1Decisions, V1Systemone, V1DecisionsBatch} {
+                self.complete_decision(r)
+            },
+            self.done(),
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        true
+        && self.in_flight in 0..=MAX_CONCURRENT + 1
+        && self.http2xx in 0..=MAX_COMPLETED_REQS
+        && self.http4xx in 0..=MAX_COMPLETED_REQS
+        && self.http5xx in 0..=MAX_COMPLETED_REQS
+        && self.http_total in 0..=MAX_COMPLETED_REQS
+        && self.admission_rejects in 0..=MAX_COMPLETED_REQS
+        && self.decisions_total in 0..=MAX_COMPLETED_REQS
+        && self.last_route in {
+            LastRoute::None,
+            Health,
+            Metrics,
+            V1Models,
+            V1ModelsOk,
+            V1Models404,
+            V1Decisions,
+            V1Systemone,
+            V1DecisionsBatch,
+        }
+        && self.last_status in {0, 200, 400, 404, 500, 503}
+        && true
+        && true
+    }
+
+    fn in_flight_bounded(self) -> Bool {
+        self.in_flight <= MAX_CONCURRENT && !self.capacity_violation
+    }
+
+    fn invalid_never_admitted(self) -> Bool {
+        !self.validation_violation
+    }
+
+    fn http_metrics_exact(self) -> Bool {
+        self.http_total == self.http2xx + self.http4xx + self.http5xx
+    }
+
+    fn in_flight_eventually_drains() -> Temporal {
+        leads_to(fn(st: State) { st.in_flight > 0 }, fn(st: State) { st.in_flight == 0 })
+    }
+}
+
+model DecisionEndpoint {
+    const ALLOW_OVER_CAPACITY = false;
+    const MAX_COMPLETED_REQS = 3;
+    const MAX_CONCURRENT = 2;
+    const SKIP_VALIDATION = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::in_flight_bounded,
+        State::invalid_never_admitted,
+        State::http_metrics_exact,
+    ];
+    fairness = [
+        weakly_fair(
+            fn(st: State) {
+                any r in {V1Decisions, V1Systemone, V1DecisionsBatch} {
+                    st.complete_decision(r)
+                }
+            }
+        ),
+    ];
+}
+
+model DecisionEndpointBrokenCapacity {
+    expect = invariant(State::in_flight_bounded);
+    const ALLOW_OVER_CAPACITY = true;
+    const MAX_COMPLETED_REQS = 3;
+    const MAX_CONCURRENT = 2;
+    const SKIP_VALIDATION = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::in_flight_bounded,
+    ];
+    fairness = [
+        weakly_fair(
+            fn(st: State) {
+                any r in {V1Decisions, V1Systemone, V1DecisionsBatch} {
+                    st.complete_decision(r)
+                }
+            }
+        ),
+    ];
+}
+
+model DecisionEndpointBrokenValidation {
+    expect = invariant(State::invalid_never_admitted);
+    const ALLOW_OVER_CAPACITY = false;
+    const MAX_COMPLETED_REQS = 3;
+    const MAX_CONCURRENT = 2;
+    const SKIP_VALIDATION = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::invalid_never_admitted,
+    ];
+    fairness = [
+        weakly_fair(
+            fn(st: State) {
+                any r in {V1Decisions, V1Systemone, V1DecisionsBatch} {
+                    st.complete_decision(r)
+                }
+            }
+        ),
+    ];
+}
+
+model DecisionEndpointLiveness {
+    const ALLOW_OVER_CAPACITY = false;
+    const MAX_COMPLETED_REQS = 3;
+    const MAX_CONCURRENT = 2;
+    const SKIP_VALIDATION = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::in_flight_bounded,
+        State::invalid_never_admitted,
+        State::http_metrics_exact,
+    ];
+    fairness = [
+        weakly_fair(
+            fn(st: State) {
+                any r in {V1Decisions, V1Systemone, V1DecisionsBatch} {
+                    st.complete_decision(r)
+                }
+            }
+        ),
+    ];
+    properties = [State::in_flight_eventually_drains];
+}

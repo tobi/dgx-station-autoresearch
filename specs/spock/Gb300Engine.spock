@@ -1,0 +1,372 @@
+// Migrated from Gb300Engine.tla by `spock migrate`.
+
+const BIND_OVERFLOW_NODE0: Bool;
+const INIT_HBM_UNITS: Int;
+const MAX_SLOTS: Int;
+const MIN_HBM_RESERVE: Int;
+const MONOTONIC_STAGE_BANK: Bool;
+const NUM_LAYERS: Int;
+const NUM_STAGE_BANKS: Int;
+const SYNC_ON_LANE_SWITCH: Bool;
+
+type Banks = 0..NUM_STAGE_BANKS;
+
+type Slots = 1..=MAX_SLOTS;
+
+type BankState =
+    | Free
+    | DmaPending
+    | ComputeReading
+
+type SlotPhase =
+    | Idle
+    | PrefillShort
+    | PrefillLong
+    | Decode
+
+fn assumption_1() -> Bool {
+    MAX_SLOTS >= 2 && NUM_LAYERS >= 2 && NUM_STAGE_BANKS >= 2 && INIT_HBM_UNITS > MIN_HBM_RESERVE
+}
+
+struct State {
+    slot_phase: Map<Slots, SlotPhase>,
+    chunks_left: Map<Slots, 0..=3>,
+    hbm_free: 0..=INIT_HBM_UNITS,
+    wedged: Bool,
+    prefill_async_in_flight: Bool,
+    prefill_slot: 0..=MAX_SLOTS,
+    prefill_layer: 0..=NUM_LAYERS,
+    stage_bank_seq: 0..=NUM_LAYERS * NUM_STAGE_BANKS + 2,
+    bank_state: Map<Banks, BankState>,
+    bank_comp_synced: Map<Banks, Bool>,
+    bank_overwrites: Set<Banks>,
+    hot_swap_race: Bool,
+    engram_expected: 0..=3,
+    engram_ready: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            slot_phase: {s -> Idle for s: Slots},
+            chunks_left: {s -> 0 for s: Slots},
+            hbm_free: INIT_HBM_UNITS,
+            wedged: false,
+            prefill_async_in_flight: false,
+            prefill_slot: 0,
+            prefill_layer: 0,
+            stage_bank_seq: 0,
+            bank_state: {b -> Free for b: Banks},
+            bank_comp_synced: {b -> true for b: Banks},
+            bank_overwrites: {},
+            hot_swap_race: false,
+            engram_expected: 0,
+            engram_ready: 0,
+        }
+    }
+
+    action admit_short(self, s: Slots) -> State {
+        require !self.wedged;
+        require self.prefill_layer == 0;
+        require self.slot_phase[s] == Idle;
+        Self {
+            ..self,
+            slot_phase: self.slot_phase.update(s, PrefillShort),
+            chunks_left: self.chunks_left.update(s, 1),
+        }
+    }
+
+    action admit_long(self, s: Slots) -> State {
+        require !self.wedged;
+        require self.prefill_layer == 0;
+        require self.slot_phase[s] == Idle;
+        Self {
+            ..self,
+            slot_phase: self.slot_phase.update(s, PrefillLong),
+            chunks_left: self.chunks_left.update(s, 3),
+        }
+    }
+
+    action prefill_cold_stage_bank(self) -> State {
+        require !self.wedged;
+        require self.prefill_layer in 1..=NUM_LAYERS;
+        require self.stage_bank_seq < NUM_STAGE_BANKS;
+        let bank = self.stage_bank_seq % NUM_STAGE_BANKS;
+        let waits_for_prev = if MONOTONIC_STAGE_BANK {
+            true
+        } else {
+            self.stage_bank_seq >= NUM_STAGE_BANKS
+        };
+        let conflict = self.bank_state[bank] == ComputeReading && !waits_for_prev;
+        Self {
+            ..self,
+            bank_overwrites:
+                if conflict { self.bank_overwrites | {bank} } else { self.bank_overwrites },
+            bank_state: self.bank_state.update(bank, ComputeReading),
+            bank_comp_synced: self.bank_comp_synced.update(bank, waits_for_prev),
+            stage_bank_seq: self.stage_bank_seq + 1,
+        }
+    }
+
+    action prefill_next_layer(self) -> State {
+        require !self.wedged;
+        require self.prefill_layer in 1..NUM_LAYERS;
+        require self.stage_bank_seq == NUM_STAGE_BANKS;
+        Self {
+            ..self,
+            prefill_layer: self.prefill_layer + 1,
+            stage_bank_seq: 0,
+        }
+    }
+
+    action finish_prefill_intermediate(self, s: 0..=MAX_SLOTS) -> State {
+        require !self.wedged;
+        require self.prefill_slot == s;
+        require self.prefill_layer == NUM_LAYERS;
+        require self.stage_bank_seq == NUM_STAGE_BANKS;
+        require (self.slot_phase[s] == PrefillShort || self.slot_phase[s] == PrefillLong);
+        require self.chunks_left[s] > 0;
+        Self {
+            ..self,
+            prefill_slot: 0,
+            prefill_layer: 0,
+            stage_bank_seq: 0,
+            prefill_async_in_flight: true,
+        }
+    }
+
+    action finish_prefill_final(self, s: 0..=MAX_SLOTS) -> State {
+        require !self.wedged;
+        require self.prefill_slot == s;
+        require self.prefill_layer == NUM_LAYERS;
+        require self.stage_bank_seq == NUM_STAGE_BANKS;
+        require (self.slot_phase[s] == PrefillShort || self.slot_phase[s] == PrefillLong);
+        require self.chunks_left[s] == 0;
+        Self {
+            ..self,
+            prefill_slot: 0,
+            prefill_layer: 0,
+            stage_bank_seq: 0,
+            prefill_async_in_flight: false,
+            bank_state: {b -> Free for b: Banks},
+            bank_comp_synced: {b -> true for b: Banks},
+            slot_phase: self.slot_phase.update(s, Decode),
+        }
+    }
+
+    action gpu_drain_cold_banks(self) -> State {
+        require !self.wedged;
+        require self.prefill_layer == 0;
+        require exists b: Banks {
+            self.bank_state[b] == ComputeReading
+        };
+        Self {
+            ..self,
+            bank_state: {b -> Free for b: Banks},
+            bank_comp_synced: {b -> true for b: Banks},
+            prefill_async_in_flight: false,
+        }
+    }
+
+    action decode_step(self) -> State {
+        require !self.wedged;
+        require self.prefill_layer == 0;
+        require exists s: Slots {
+            self.slot_phase[s] == Decode
+        };
+        let next_epoch = self.engram_expected % 3 + 1;
+        let raced = self.prefill_async_in_flight && !SYNC_ON_LANE_SWITCH;
+        Self {
+            ..self,
+            hot_swap_race: self.hot_swap_race || raced,
+            prefill_async_in_flight:
+                if SYNC_ON_LANE_SWITCH { false } else { self.prefill_async_in_flight },
+            bank_state:
+                if SYNC_ON_LANE_SWITCH { {b -> Free for b: Banks} } else { self.bank_state },
+            bank_comp_synced:
+                if SYNC_ON_LANE_SWITCH { {b -> true for b: Banks} } else { self.bank_comp_synced },
+            engram_expected: next_epoch,
+            engram_ready: next_epoch,
+        }
+    }
+
+    action finish_decode(self, s: Slots) -> State {
+        require !self.wedged;
+        require self.prefill_layer == 0;
+        require self.slot_phase[s] == Decode;
+        Self {
+            ..self,
+            slot_phase: self.slot_phase.update(s, Idle),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any s: Slots {
+                self.admit_short(s),
+                self.admit_long(s),
+                {
+                    require !self.wedged;
+                    require self.prefill_layer == 0;
+                    require (
+                        self.slot_phase[s] == PrefillShort
+                        || self.slot_phase[s] == PrefillLong
+                    );
+                    require self.chunks_left[s] > 0;
+                    let hbm_cost = if self.slot_phase[s] == PrefillLong && !BIND_OVERFLOW_NODE0 {
+                        1
+                    } else {
+                        0
+                    };
+                    let next_hbm = if self.hbm_free >= hbm_cost {
+                        self.hbm_free - hbm_cost
+                    } else {
+                        0
+                    };
+                    Self {
+                        ..self,
+                        hbm_free: next_hbm,
+                        wedged: next_hbm < MIN_HBM_RESERVE,
+                        prefill_slot: if next_hbm < MIN_HBM_RESERVE { 0 } else { s },
+                        prefill_layer: if next_hbm < MIN_HBM_RESERVE { 0 } else { 1 },
+                        chunks_left: self.chunks_left.update(s, self.chunks_left[s] - 1),
+                        stage_bank_seq: 0,
+                    }
+                },
+                self.finish_prefill_intermediate(s),
+                self.finish_prefill_final(s),
+                self.finish_decode(s),
+            },
+            self.prefill_cold_stage_bank(),
+            self.prefill_next_layer(),
+            self.gpu_drain_cold_banks(),
+            self.decode_step(),
+        }
+    }
+
+    fn no_hbm_exhaustion(self) -> Bool {
+        self.hbm_free >= MIN_HBM_RESERVE && !self.wedged
+    }
+
+    fn no_cold_stage_overwrite(self) -> Bool {
+        self.bank_overwrites.is_empty()
+    }
+
+    fn no_async_prefill_decode_race(self) -> Bool {
+        !self.hot_swap_race
+    }
+
+    fn no_engram_spin_deadlock(self) -> Bool {
+        self.engram_ready == self.engram_expected
+    }
+
+    fn prefill_chunk_always_completes() -> Temporal {
+        leads_to(fn(st: State) { st.prefill_layer > 0 }, fn(st: State) { st.prefill_layer == 0 })
+    }
+
+    fn async_prefill_always_drains() -> Temporal {
+        leads_to(
+            fn(st: State) {
+                st.prefill_async_in_flight
+            },
+            fn(st: State) {
+                !st.prefill_async_in_flight
+            }
+        )
+    }
+}
+
+model Gb300Engine {
+    const BIND_OVERFLOW_NODE0 = true;
+    const INIT_HBM_UNITS = 3;
+    const MAX_SLOTS = 3;
+    const MIN_HBM_RESERVE = 1;
+    const MONOTONIC_STAGE_BANK = true;
+    const NUM_LAYERS = 3;
+    const NUM_STAGE_BANKS = 2;
+    const SYNC_ON_LANE_SWITCH = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::no_hbm_exhaustion,
+        State::no_cold_stage_overwrite,
+        State::no_async_prefill_decode_race,
+        State::no_engram_spin_deadlock,
+    ];
+}
+
+model Gb300EngineCurrent {
+    expect = invariant(State::no_cold_stage_overwrite);
+    const BIND_OVERFLOW_NODE0 = false;
+    const INIT_HBM_UNITS = 3;
+    const MAX_SLOTS = 2;
+    const MIN_HBM_RESERVE = 1;
+    const MONOTONIC_STAGE_BANK = false;
+    const NUM_LAYERS = 2;
+    const NUM_STAGE_BANKS = 2;
+    const SYNC_ON_LANE_SWITCH = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::no_hbm_exhaustion,
+        State::no_cold_stage_overwrite,
+        State::no_async_prefill_decode_race,
+        State::no_engram_spin_deadlock,
+    ];
+}
+
+model Gb300EngineDeadlock {
+    expect = deadlock;
+    const BIND_OVERFLOW_NODE0 = false;
+    const INIT_HBM_UNITS = 3;
+    const MAX_SLOTS = 2;
+    const MIN_HBM_RESERVE = 1;
+    const MONOTONIC_STAGE_BANK = true;
+    const NUM_LAYERS = 2;
+    const NUM_STAGE_BANKS = 2;
+    const SYNC_ON_LANE_SWITCH = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+}
+
+model Gb300EngineLiveness {
+    const BIND_OVERFLOW_NODE0 = true;
+    const INIT_HBM_UNITS = 3;
+    const MAX_SLOTS = 2;
+    const MIN_HBM_RESERVE = 1;
+    const MONOTONIC_STAGE_BANK = true;
+    const NUM_LAYERS = 2;
+    const NUM_STAGE_BANKS = 2;
+    const SYNC_ON_LANE_SWITCH = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::no_hbm_exhaustion,
+        State::no_cold_stage_overwrite,
+        State::no_async_prefill_decode_race,
+        State::no_engram_spin_deadlock,
+    ];
+    fairness = [
+        weakly_fair(State::prefill_cold_stage_bank),
+        weakly_fair(State::prefill_next_layer),
+        weakly_fair(State::gpu_drain_cold_banks),
+        all s: Slots {
+            weakly_fair(fn(st: State) { st.finish_prefill_intermediate(s) })
+        },
+        all s: Slots {
+            weakly_fair(fn(st: State) { st.finish_prefill_final(s) })
+        },
+    ];
+    properties = [
+        State::prefill_chunk_always_completes,
+        State::async_prefill_always_drains,
+    ];
+}

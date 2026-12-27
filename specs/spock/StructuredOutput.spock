@@ -1,0 +1,102 @@
+// Migrated from StructuredOutput.tla by `spock migrate`.
+
+const ALLOW_MASK_DURING_THINK_BUG: Bool;
+
+type Phase =
+    | WaitingThink
+    | Active
+    | Done
+
+struct State {
+    phase: Phase,
+    mask_applied: Bool,
+    think_mask_bug: Bool,
+}
+
+impl State {
+    action init() -> State {
+        let phase: Phase = one_of({WaitingThink, Active});
+        State { phase, mask_applied: false, think_mask_bug: false }
+    }
+
+    action emit_think_token(self) -> State {
+        require self.phase == WaitingThink;
+        Self {
+            ..self,
+            mask_applied: ALLOW_MASK_DURING_THINK_BUG,
+            think_mask_bug: self.think_mask_bug || ALLOW_MASK_DURING_THINK_BUG,
+        }
+    }
+
+    action close_think(self) -> State {
+        require self.phase == WaitingThink;
+        Self {
+            ..self,
+            phase: Active,
+            mask_applied: false,
+        }
+    }
+
+    action emit_constrained_token(self) -> State {
+        require self.phase == Active;
+        Self {
+            ..self,
+            mask_applied: true,
+        }
+    }
+
+    action finish(self) -> State {
+        require (self.phase == WaitingThink || self.phase == Active);
+        Self {
+            ..self,
+            phase: Done,
+            mask_applied: false,
+        }
+    }
+
+    action stay_done(self) -> State {
+        require self.phase == Done;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.emit_think_token(),
+            self.close_think(),
+            self.emit_constrained_token(),
+            self.finish(),
+            self.stay_done(),
+        }
+    }
+
+    fn mask_only_when_active(self) -> Bool {
+        self.mask_applied ==> self.phase == Active
+    }
+
+    fn think_never_masked(self) -> Bool {
+        !self.think_mask_bug
+    }
+}
+
+model StructuredOutput {
+    const ALLOW_MASK_DURING_THINK_BUG = false;
+    init = State::init;
+    next = State::next;
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::mask_only_when_active,
+        State::think_never_masked,
+    ];
+}
+
+model StructuredOutputBroken {
+    expect = invariant(State::mask_only_when_active);
+    const ALLOW_MASK_DURING_THINK_BUG = true;
+    init = State::init;
+    next = State::next;
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::mask_only_when_active,
+        State::think_never_masked,
+    ];
+}

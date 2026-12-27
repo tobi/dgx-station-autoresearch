@@ -1,0 +1,280 @@
+// Same salt, identical placeholder IDs, one text token then a two-token user
+// image [1,3) and an optional two-token tool image [3,5). Zero = absent.
+// Cut is an exclusive prefix end. All cuts, including half an image, matter.
+// Images denote exact prepared contents while the identities remain resident.
+type Fault =
+    | Correct
+    | TokensOnly
+    | FullSpansOnly
+    | FutureTool
+    | PeerTokensOnly
+    | DropUser
+    | DropTool
+    | Unordered
+    | FirstOnly
+
+const BUG: Fault;
+const FIRST: Int;
+const IMAGES: Int;
+const SECOND: Int;
+const END: Int;
+
+fn ordered() -> Bool {
+    0 < IMAGES && 0 < FIRST && FIRST < SECOND && SECOND < END
+}
+
+struct State {
+    user: Int,
+    tool: Int,
+    produced: Int,
+    cached: Int,
+    wrong: Bool,
+    lost: Bool,
+    dropped: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            user: 0,
+            tool: 0,
+            produced: 0,
+            cached: 0,
+            wrong: false,
+            lost: false,
+            dropped: false,
+        }
+    }
+
+    // A live producer and a snapshot of its prefix. Its work may advance
+    // independently of the snapshot, or the snapshot may be evicted.
+    action start(self, u: Int, t: Int) -> State {
+        Self {
+            ..self,
+            user: u,
+            tool: t,
+            produced: FIRST,
+            cached: 0,
+        }
+    }
+
+    action advance(self) -> State {
+        require self.produced > 0 && self.produced < (if self.tool == 0 { SECOND } else { END });
+        Self {
+            ..self,
+            produced: self.produced + 1,
+        }
+    }
+
+    action save(self) -> State {
+        Self {
+            ..self,
+            cached: self.produced,
+        }
+    }
+
+    action evict(self) -> State {
+        Self {
+            ..self,
+            cached: 0,
+        }
+    }
+
+    // A second request can replay, swap either image, or append a tool image.
+    // Peer path models the content cap on a coalesced prefill, not scheduling.
+    action consume(self, u: Int, t: Int, peer: Bool) -> State {
+        let available = if peer { self.produced } else { self.cached };
+        let cut = if t == 0 && available > SECOND { SECOND } else { available };
+        let a = if BUG == DropUser { 0 } else { u };
+        let b = if BUG == DropTool { 0 } else { t };
+        let ignore = (BUG == TokensOnly && !peer)
+        || (peer && BUG == PeerTokensOnly)
+        || (BUG == Unordered && self.user == b && self.tool == a && cut == END)
+        || (BUG == FirstOnly && self.user == a);
+        let common = if ignore {
+            cut
+        } else if self.user != a && (BUG != FullSpansOnly || cut >= SECOND) {
+            FIRST
+        } else if self.tool != b && BUG == FutureTool {
+            FIRST
+        } else if self.tool != b && (BUG != FullSpansOnly || cut >= END) {
+            SECOND
+        } else {
+            cut
+        };
+        let used = if common < cut { common } else { cut };
+        // Oracle: every reused embedding depends on the whole image, and no
+        // image beginning at or after the cut can invalidate an earlier token.
+        let unsafe_hit = (used > FIRST && self.user != u) || (used > SECOND && self.tool != t);
+        let next_safe = (used < FIRST || self.user == u) && (used < SECOND || self.tool == t);
+        Self {
+            ..self,
+            wrong: unsafe_hit,
+            lost: used < cut && next_safe,
+            dropped: a != u || b != t,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any u in 1..=IMAGES,
+            t in 0..=IMAGES {
+                self.start(u, t)
+            },
+            self.advance(),
+            self.save(),
+            self.evict(),
+            any u in 1..=IMAGES,
+            t in 0..=IMAGES,
+            peer: Bool {
+                self.consume(u, t, peer)
+            },
+        }
+    }
+
+    fn valid(self) -> Bool {
+        0 <= self.cached
+        && self.cached <= self.produced
+        && self.produced <= END
+        && (self.tool != 0 || self.produced <= SECOND)
+    }
+
+    fn exact(self) -> Bool {
+        !self.wrong
+    }
+
+    fn maximal(self) -> Bool {
+        !self.lost
+    }
+
+    fn preserved(self) -> Bool {
+        !self.dropped
+    }
+}
+
+model sharing {
+    const BUG = Correct;
+    const FIRST = 1;
+    const IMAGES = 2;
+    const SECOND = 3;
+    const END = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::valid,
+        State::preserved,
+        State::exact,
+        State::maximal,
+    ];
+}
+
+// Arbitrary positive image lengths and text prefix, not bounded by [1,5].
+model sharing_induction {
+    const BUG = Correct;
+    assumptions = [ordered];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::valid,
+        State::preserved,
+        State::exact,
+        State::maximal,
+    ];
+    deadlock = false;
+}
+
+model broken_TokensOnly {
+    const BUG = TokensOnly;
+    const FIRST = 1;
+    const IMAGES = 2;
+    const SECOND = 3;
+    const END = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::exact];
+    expect = invariant(State::exact);
+}
+
+model broken_FullSpansOnly {
+    const BUG = FullSpansOnly;
+    const FIRST = 1;
+    const IMAGES = 2;
+    const SECOND = 3;
+    const END = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::exact];
+    expect = invariant(State::exact);
+}
+
+model broken_FutureTool {
+    const BUG = FutureTool;
+    const FIRST = 1;
+    const IMAGES = 2;
+    const SECOND = 3;
+    const END = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::maximal];
+    expect = invariant(State::maximal);
+}
+
+model broken_PeerTokensOnly {
+    const BUG = PeerTokensOnly;
+    const FIRST = 1;
+    const IMAGES = 2;
+    const SECOND = 3;
+    const END = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::exact];
+    expect = invariant(State::exact);
+}
+
+model broken_DropUser {
+    const BUG = DropUser;
+    const FIRST = 1;
+    const IMAGES = 2;
+    const SECOND = 3;
+    const END = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserved];
+    expect = invariant(State::preserved);
+}
+
+model broken_DropTool {
+    const BUG = DropTool;
+    const FIRST = 1;
+    const IMAGES = 2;
+    const SECOND = 3;
+    const END = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::preserved];
+    expect = invariant(State::preserved);
+}
+
+model broken_Unordered {
+    const BUG = Unordered;
+    const FIRST = 1;
+    const IMAGES = 2;
+    const SECOND = 3;
+    const END = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::exact];
+    expect = invariant(State::exact);
+}
+
+model broken_FirstOnly {
+    const BUG = FirstOnly;
+    const FIRST = 1;
+    const IMAGES = 2;
+    const SECOND = 3;
+    const END = 5;
+    init = State::init;
+    next = State::next;
+    invariants = [State::exact];
+    expect = invariant(State::exact);
+}

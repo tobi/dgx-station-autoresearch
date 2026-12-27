@@ -1,0 +1,254 @@
+// Migrated from ResponsesSse.tla by `spock migrate`.
+
+const CLOSE_MSG_BEFORE_REASONING: Bool;
+const MAX_ITEMS: Int;
+
+type Lifecycle =
+    | Init
+    | Created
+    | InProgress
+    | Completed
+    | Incomplete
+    | Failed
+    | Done
+
+fn assumption_1() -> Bool {
+    MAX_ITEMS >= 2
+}
+
+struct State {
+    lifecycle: Lifecycle,
+    reasoning_open: Bool,
+    message_open: Bool,
+    next_index: 0..=MAX_ITEMS,
+    closed_count: 0..=MAX_ITEMS,
+    seq_num: 0..=64,
+    emit_after_terminal: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            lifecycle: Init,
+            reasoning_open: false,
+            message_open: false,
+            next_index: 0,
+            closed_count: 0,
+            seq_num: 0,
+            emit_after_terminal: false,
+        }
+    }
+
+    action emit_created(self) -> State {
+        require self.lifecycle == Init;
+        Self {
+            ..self,
+            lifecycle: Created,
+            seq_num: self.seq_num + 1,
+        }
+    }
+
+    action emit_in_progress(self) -> State {
+        require self.lifecycle == Created;
+        Self {
+            ..self,
+            lifecycle: InProgress,
+            seq_num: self.seq_num + 1,
+        }
+    }
+
+    action reasoning_delta(self) -> State {
+        require self.lifecycle == InProgress;
+        require self.seq_num + 10 <= 64;
+        if self.reasoning_open {
+            Self {
+                ..self,
+                seq_num: self.seq_num + 1,
+            }
+        } else {
+            require self.next_index < MAX_ITEMS;
+            let closed_msg = if CLOSE_MSG_BEFORE_REASONING && self.message_open { 1 } else { 0 };
+            let close_frames = if CLOSE_MSG_BEFORE_REASONING && self.message_open { 3 } else { 0 };
+            Self {
+                ..self,
+                message_open: if CLOSE_MSG_BEFORE_REASONING { false } else { self.message_open },
+                reasoning_open: true,
+                next_index: self.next_index + 1,
+                closed_count: self.closed_count + closed_msg,
+                seq_num: self.seq_num + 2 + close_frames,
+            }
+        }
+    }
+
+    action reasoning_done(self) -> State {
+        require self.lifecycle == InProgress;
+        require self.reasoning_open;
+        require self.seq_num + 8 <= 64;
+        Self {
+            ..self,
+            reasoning_open: false,
+            closed_count: self.closed_count + 1,
+            seq_num: self.seq_num + 2,
+        }
+    }
+
+    action text_delta(self) -> State {
+        require self.lifecycle == InProgress;
+        require self.seq_num + 10 <= 64;
+        if self.message_open {
+            Self {
+                ..self,
+                seq_num: self.seq_num + 1,
+            }
+        } else {
+            require self.next_index < MAX_ITEMS;
+            let closed_rs = if self.reasoning_open { 1 } else { 0 };
+            let close_frames = if self.reasoning_open { 2 } else { 0 };
+            Self {
+                ..self,
+                reasoning_open: false,
+                message_open: true,
+                next_index: self.next_index + 1,
+                closed_count: self.closed_count + closed_rs,
+                seq_num: self.seq_num + 3 + close_frames,
+            }
+        }
+    }
+
+    action tool_call(self) -> State {
+        require self.lifecycle == InProgress;
+        require self.next_index < MAX_ITEMS;
+        require self.seq_num + 10 <= 64;
+        let closed_now = (if self.reasoning_open { 1 } else { 0 }) + (
+            if self.message_open {
+                1
+            } else {
+                0
+            }
+        );
+        let close_frames = (if self.reasoning_open { 2 } else { 0 }) + (
+            if self.message_open {
+                3
+            } else {
+                0
+            }
+        );
+        Self {
+            ..self,
+            reasoning_open: false,
+            message_open: false,
+            next_index: self.next_index + 1,
+            closed_count: self.closed_count + closed_now + 1,
+            seq_num: self.seq_num + 4 + close_frames,
+        }
+    }
+
+    action emit_done(self) -> State {
+        require (
+            self.lifecycle == Completed || self.lifecycle == Incomplete
+            || self.lifecycle == Failed
+        );
+        Self {
+            ..self,
+            lifecycle: Done,
+        }
+    }
+
+    action done_stutter(self) -> State {
+        require self.lifecycle == Done;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.emit_created(),
+            self.emit_in_progress(),
+            self.reasoning_delta(),
+            self.reasoning_done(),
+            self.text_delta(),
+            self.tool_call(),
+            any st in {Completed, Incomplete, Failed} {
+                require self.lifecycle == InProgress;
+                require (st == Completed || st == Incomplete || st == Failed);
+                let closed_now = (if self.reasoning_open { 1 } else { 0 }) + (
+                    if self.message_open {
+                        1
+                    } else {
+                        0
+                    }
+                );
+                let close_frames = (if self.reasoning_open { 2 } else { 0 }) + (
+                    if self.message_open {
+                        3
+                    } else {
+                        0
+                    }
+                );
+                Self {
+                    ..self,
+                    reasoning_open: false,
+                    message_open: false,
+                    closed_count: self.closed_count + closed_now,
+                    lifecycle: st,
+                    seq_num: self.seq_num + 1 + close_frames,
+                }
+            },
+            self.emit_done(),
+            self.done_stutter(),
+        }
+    }
+
+    fn single_open_item(self) -> Bool {
+        !(self.reasoning_open && self.message_open)
+    }
+
+    fn no_emit_after_terminal(self) -> Bool {
+        !self.emit_after_terminal
+    }
+
+    fn all_items_closed_on_terminal(self) -> Bool {
+        self.lifecycle in {Completed, Incomplete, Failed, Done}
+        ==> !self.reasoning_open && !self.message_open && self.closed_count == self.next_index
+    }
+
+    fn index_accounting(self) -> Bool {
+        self.closed_count + (if self.reasoning_open { 1 } else { 0 }) + (
+            if self.message_open {
+                1
+            } else {
+                0
+            }
+        ) == self.next_index
+    }
+}
+
+model ResponsesSse {
+    const CLOSE_MSG_BEFORE_REASONING = true;
+    const MAX_ITEMS = 4;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::single_open_item,
+        State::no_emit_after_terminal,
+        State::all_items_closed_on_terminal,
+        State::index_accounting,
+    ];
+}
+
+model ResponsesSseBroken {
+    expect = invariant(State::single_open_item);
+    const CLOSE_MSG_BEFORE_REASONING = false;
+    const MAX_ITEMS = 4;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::single_open_item,
+        State::no_emit_after_terminal,
+        State::all_items_closed_on_terminal,
+        State::index_accounting,
+    ];
+}

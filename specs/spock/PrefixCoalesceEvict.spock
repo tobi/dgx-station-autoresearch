@@ -1,0 +1,352 @@
+// Migrated from PrefixCoalesceEvict.tla by `spock migrate`.
+
+const ACYCLIC_PRODUCER_ORDER: Bool;
+const MAX_PEERS: Int;
+const MAX_SNAPS: Int;
+const PROTECT_USER_BRANCH: Bool;
+
+type Peers = 1..=MAX_PEERS;
+
+type SnapSlots = 1..=MAX_SNAPS;
+
+type PeerState =
+    | Idle
+    | Prefill
+    | Awaiting
+    | Done
+
+type SnapKinds =
+    | None
+    | SaltA
+    | Tail
+    | UserBranch
+
+fn assumption_1() -> Bool {
+    MAX_PEERS >= 2 && MAX_SNAPS >= 2
+}
+
+fn salts() -> Set<SnapKinds> {
+    {SnapKinds::None, SaltA}
+}
+
+fn snap_kinds() -> Set<SnapKinds> {
+    {SnapKinds::None, Tail, UserBranch}
+}
+
+struct State {
+    peer_state: Map<Peers, PeerState>,
+    peer_salt: Map<Peers, SnapKinds>,
+    peer_prog: Map<Peers, 0..=2>,
+    awaiting_of: Map<Peers, 0..=MAX_PEERS>,
+    snap_kind: Map<SnapSlots, SnapKinds>,
+    snap_salt: Map<SnapSlots, SnapKinds>,
+    evict_violation: Bool,
+    salt_violation: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            peer_state: {p -> Idle for p: Peers},
+            peer_salt: {p -> SnapKinds::None for p: Peers},
+            peer_prog: {p -> 0 for p: Peers},
+            awaiting_of: {p -> 0 for p: Peers},
+            snap_kind: {k -> SnapKinds::None for k: SnapSlots},
+            snap_salt: {k -> SnapKinds::None for k: SnapSlots},
+            evict_violation: false,
+            salt_violation: false,
+        }
+    }
+
+    action admit_peer(self, p: Peers, s: SnapKinds) -> State {
+        require self.peer_state[p] == Idle;
+        require s in salts();
+        Self {
+            ..self,
+            peer_state: self.peer_state.update(p, Prefill),
+            peer_salt: self.peer_salt.update(p, s),
+            peer_prog: self.peer_prog.update(p, 0),
+            awaiting_of: self.awaiting_of.update(p, 0),
+        }
+    }
+
+    action wait_on_producer(self, p: Peers, j: Peers) -> State {
+        require p != j;
+        require self.peer_state[p] == Prefill;
+        require (self.peer_state[j] == Prefill || self.peer_state[j] == Awaiting);
+        require self.peer_prog[p] == 0;
+        require self.peer_prog[j] == 0;
+        require self.peer_salt[p] == self.peer_salt[j];
+        require self.ahead(j, p);
+        require ACYCLIC_PRODUCER_ORDER ==> self.peer_state[j] == Prefill;
+        Self {
+            ..self,
+            peer_state: self.peer_state.update(p, Awaiting),
+            awaiting_of: self.awaiting_of.update(p, j),
+            salt_violation: self.salt_violation || self.peer_salt[p] != self.peer_salt[j],
+        }
+    }
+
+    action finish_peer(self, p: Peers) -> State {
+        require self.peer_state[p] == Prefill;
+        require self.peer_prog[p] == 1;
+        Self {
+            ..self,
+            peer_state: self.peer_state.update(p, Done),
+            peer_prog: self.peer_prog.update(p, 2),
+        }
+    }
+
+    action abort_peer(self, p: Peers) -> State {
+        require (self.peer_state[p] == Prefill || self.peer_state[p] == Awaiting);
+        Self {
+            ..self,
+            peer_state:
+                {
+                    q -> if q == p {
+                        Idle
+                    } else {
+                        if self.peer_state[q] == Awaiting && self.awaiting_of[q] == p {
+                            Prefill
+                        } else {
+                            self.peer_state[q]
+                        }
+                    } for q: Peers
+                },
+            peer_prog: self.peer_prog.update(p, 0),
+            awaiting_of:
+                {
+                    q -> if q == p || self.peer_state[q] == Awaiting && self.awaiting_of[q] == p {
+                        0
+                    } else {
+                        self.awaiting_of[q]
+                    } for q: Peers
+                },
+        }
+    }
+
+    action recycle_done(self, p: Peers) -> State {
+        require self.peer_state[p] == Done;
+        Self {
+            ..self,
+            peer_state: self.peer_state.update(p, Idle),
+            peer_prog: self.peer_prog.update(p, 0),
+            awaiting_of: self.awaiting_of.update(p, 0),
+        }
+    }
+
+    action next(self) -> State {
+        any p: Peers {
+            any s in salts() {
+                self.admit_peer(p, s)
+            },
+            any j: Peers {
+                self.wait_on_producer(p, j)
+            },
+            any k in {Tail, UserBranch},
+            sl: SnapSlots {
+                require self.peer_state[p] == Prefill;
+                require self.peer_prog[p] == 0;
+                require (k == Tail || k == UserBranch);
+                require sl in 1..=MAX_SNAPS;
+                require if !self.free_snaps().is_empty() {
+                    sl in self.free_snaps()
+                } else {
+                    if PROTECT_USER_BRANCH && !self.tail_snaps().is_empty() {
+                        sl in self.tail_snaps()
+                    } else {
+                        true
+                    }
+                };
+                let evicted_user_with_tail = self.free_snaps().is_empty()
+                && self.snap_kind[sl] == UserBranch
+                && !self.tail_snaps().is_empty();
+                Self {
+                    ..self,
+                    evict_violation: self.evict_violation || evicted_user_with_tail,
+                    snap_kind: self.snap_kind.update(sl, k),
+                    snap_salt: self.snap_salt.update(sl, self.peer_salt[p]),
+                    peer_prog:
+                        {
+                            q -> if q == p {
+                                1
+                            } else {
+                                if self.peer_state[q] == Awaiting
+                                && self.awaiting_of[q] == p
+                                && self.peer_salt[q] == self.peer_salt[p] {
+                                    1
+                                } else {
+                                    self.peer_prog[q]
+                                }
+                            } for q: Peers
+                        },
+                    peer_state:
+                        {
+                            q -> if self.peer_state[q] == Awaiting && self.awaiting_of[q] == p {
+                                Prefill
+                            } else {
+                                self.peer_state[q]
+                            } for q: Peers
+                        },
+                    awaiting_of:
+                        {
+                            q -> if self.peer_state[q] == Awaiting && self.awaiting_of[q] == p {
+                                0
+                            } else {
+                                self.awaiting_of[q]
+                            } for q: Peers
+                        },
+                }
+            },
+            self.finish_peer(p),
+            self.abort_peer(p),
+            self.recycle_done(p),
+        }
+    }
+
+    fn tail_snaps(self) -> Set<SnapSlots> {
+        {k for k: SnapSlots if self.snap_kind[k] == Tail}
+    }
+
+    fn free_snaps(self) -> Set<SnapSlots> {
+        {k for k: SnapSlots if self.snap_kind[k] == SnapKinds::None}
+    }
+
+    fn type_ok(self) -> Bool {
+        (
+            self.peer_state.keys() == 1..=MAX_PEERS
+            && all _k in 1..=MAX_PEERS {
+                (self.peer_state[_k] in {Idle, Prefill, Awaiting, Done})
+            }
+        )
+        && (
+            self.peer_salt.keys() == 1..=MAX_PEERS
+            && all _k in 1..=MAX_PEERS {
+                (self.peer_salt[_k] in salts())
+            }
+        )
+        && (
+            self.peer_prog.keys() == 1..=MAX_PEERS
+            && all _k in 1..=MAX_PEERS {
+                (self.peer_prog[_k] in 0..=2)
+            }
+        )
+        && (
+            self.awaiting_of.keys() == 1..=MAX_PEERS
+            && all _k in 1..=MAX_PEERS {
+                (self.awaiting_of[_k] in 0..=MAX_PEERS)
+            }
+        )
+        && (
+            self.snap_kind.keys() == 1..=MAX_SNAPS
+            && all _k in 1..=MAX_SNAPS {
+                (self.snap_kind[_k] in snap_kinds())
+            }
+        )
+        && (
+            self.snap_salt.keys() == 1..=MAX_SNAPS
+            && all _k in 1..=MAX_SNAPS {
+                (self.snap_salt[_k] in salts())
+            }
+        )
+        && true
+        && true
+    }
+
+    fn ahead(self, j: Peers, i: Peers) -> Bool {
+        if ACYCLIC_PRODUCER_ORDER {
+            self.peer_prog[j] > self.peer_prog[i] || self.peer_prog[j] == self.peer_prog[i] && j < i
+        } else {
+            self.peer_prog[j] >= self.peer_prog[i]
+        }
+    }
+
+    fn user_branch_spared_when_tail_exists(self) -> Bool {
+        !self.evict_violation
+    }
+
+    fn salt_isolation_exact(self) -> Bool {
+        !self.salt_violation
+        && all p: Peers {
+            self.peer_state[p] == Awaiting
+            ==> self.awaiting_of[p] in 1..=MAX_PEERS
+            && self.peer_salt[p] == self.peer_salt[self.awaiting_of[p]]
+        }
+    }
+
+    fn waiter_graph_acyclic(self) -> Bool {
+        all p: Peers,
+        q: Peers {
+            !(
+                self.peer_state[p] == Awaiting
+                && self.awaiting_of[p] == q
+                && self.peer_state[q] == Awaiting
+                && self.awaiting_of[q] == p
+            )
+        }
+    }
+
+    fn no_orphaned_waiter(self) -> Bool {
+        all p: Peers {
+            self.peer_state[p] == Awaiting
+            ==> self.awaiting_of[p] in 1..=MAX_PEERS
+            && (
+                self.peer_state[self.awaiting_of[p]] == Prefill
+                || self.peer_state[self.awaiting_of[p]] == Awaiting
+            )
+        }
+    }
+}
+
+model PrefixCoalesceEvict {
+    const ACYCLIC_PRODUCER_ORDER = true;
+    const MAX_PEERS = 2;
+    const MAX_SNAPS = 2;
+    const PROTECT_USER_BRANCH = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::user_branch_spared_when_tail_exists,
+        State::salt_isolation_exact,
+        State::waiter_graph_acyclic,
+        State::no_orphaned_waiter,
+    ];
+}
+
+model PrefixCoalesceEvictBrokenCycle {
+    expect = invariant(State::waiter_graph_acyclic);
+    const ACYCLIC_PRODUCER_ORDER = false;
+    const MAX_PEERS = 2;
+    const MAX_SNAPS = 2;
+    const PROTECT_USER_BRANCH = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::user_branch_spared_when_tail_exists,
+        State::salt_isolation_exact,
+        State::waiter_graph_acyclic,
+        State::no_orphaned_waiter,
+    ];
+}
+
+model PrefixCoalesceEvictBrokenUserBranch {
+    expect = invariant(State::user_branch_spared_when_tail_exists);
+    const ACYCLIC_PRODUCER_ORDER = true;
+    const MAX_PEERS = 2;
+    const MAX_SNAPS = 2;
+    const PROTECT_USER_BRANCH = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::user_branch_spared_when_tail_exists,
+        State::salt_isolation_exact,
+        State::waiter_graph_acyclic,
+        State::no_orphaned_waiter,
+    ];
+}

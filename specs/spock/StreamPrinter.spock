@@ -1,0 +1,154 @@
+// Migrated from StreamPrinter.tla by `spock migrate`.
+
+const ALLOW_REOPEN_RAIL: Bool;
+
+type Phase =
+    | Idle
+    | Thinking
+    | Answering
+    | Finished
+
+type Violation =
+    | None
+    | OrphanThinkingText
+    | UnclosedRail
+    | DoubleClose
+
+struct State {
+    phase: Phase,
+    rail_open: Bool,
+    ever_opened_rail: Bool,
+    at_line_start: Bool,
+    show_thinking: Bool,
+    violation: Violation,
+}
+
+impl State {
+    action init() -> State {
+        let show_thinking: Bool = one_of({true, false});
+        State {
+            phase: Idle,
+            rail_open: false,
+            ever_opened_rail: false,
+            at_line_start: true,
+            show_thinking,
+            violation: Violation::None,
+        }
+    }
+
+    action finish_reasoning(self) -> State {
+        require self.phase != Finished;
+        if self.rail_open {
+            Self {
+                ..self,
+                rail_open: false,
+                at_line_start: true,
+            }
+        } else {
+            self
+        }
+    }
+
+    action push_text(self) -> State {
+        require self.phase != Finished;
+        Self {
+            ..self,
+            phase: Answering,
+            rail_open: false,
+            at_line_start: true,
+        }
+    }
+
+    action finish(self) -> State {
+        require self.phase != Finished;
+        Self {
+            ..self,
+            phase: Finished,
+            rail_open: false,
+            at_line_start: true,
+        }
+    }
+
+    action done_stutter(self) -> State {
+        require self.phase == Finished;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            any nl in {true, false} {
+                require self.phase != Finished;
+                require (nl in {true, false});
+                if !self.show_thinking {
+                    self
+                } else {
+                    if !self.rail_open {
+                        if ALLOW_REOPEN_RAIL || !self.ever_opened_rail {
+                            Self {
+                                ..self,
+                                phase: Thinking,
+                                rail_open: true,
+                                ever_opened_rail: true,
+                                at_line_start: nl,
+                            }
+                        } else {
+                            Self {
+                                ..self,
+                                phase: Thinking,
+                                violation: OrphanThinkingText,
+                                at_line_start: nl,
+                            }
+                        }
+                    } else {
+                        Self {
+                            ..self,
+                            phase: Thinking,
+                            at_line_start: nl,
+                        }
+                    }
+                }
+            },
+            self.finish_reasoning(),
+            self.push_text(),
+            self.finish(),
+            self.done_stutter(),
+        }
+    }
+
+    fn no_format_violation(self) -> Bool {
+        self.violation == Violation::None
+    }
+
+    fn no_rail_open_during_answer_or_finish(self) -> Bool {
+        (self.phase == Answering || self.phase == Finished) ==> !self.rail_open
+    }
+
+    fn hidden_thinking_never_opens_rail(self) -> Bool {
+        !self.show_thinking ==> !self.rail_open
+    }
+}
+
+model StreamPrinter {
+    const ALLOW_REOPEN_RAIL = true;
+    init = State::init;
+    next = State::next;
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::no_format_violation,
+        State::no_rail_open_during_answer_or_finish,
+        State::hidden_thinking_never_opens_rail,
+    ];
+}
+
+model StreamPrinterBroken {
+    expect = invariant(State::no_format_violation);
+    const ALLOW_REOPEN_RAIL = false;
+    init = State::init;
+    next = State::next;
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::no_format_violation,
+        State::no_rail_open_during_answer_or_finish,
+        State::hidden_thinking_never_opens_rail,
+    ];
+}

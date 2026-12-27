@@ -1,0 +1,209 @@
+// Migrated from IdleWarmup.tla by `spock migrate`.
+
+const ALLOW_DIRTY_SLOT0BUG: Bool;
+const ALLOW_NO_PREEMPT_BUG: Bool;
+const INIT_WARMUP_TASKS: Int;
+const MAX_REQS: Int;
+
+fn assumption_1() -> Bool {
+    INIT_WARMUP_TASKS >= 1 && MAX_REQS >= 1
+}
+
+struct State {
+    warmup_remaining: 0..=INIT_WARMUP_TASKS,
+    reqs_submitted: 0..=MAX_REQS,
+    waiting_reqs: 0..=MAX_REQS,
+    active_reqs: 0..=MAX_REQS,
+    in_warmup: Bool,
+    slot0dirty: Bool,
+    preempt_violation: Bool,
+    dirty_serve_violation: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            warmup_remaining: INIT_WARMUP_TASKS,
+            reqs_submitted: 0,
+            waiting_reqs: 0,
+            active_reqs: 0,
+            in_warmup: false,
+            slot0dirty: false,
+            preempt_violation: false,
+            dirty_serve_violation: false,
+        }
+    }
+
+    action submit_request(self) -> State {
+        require self.reqs_submitted < MAX_REQS;
+        Self {
+            ..self,
+            reqs_submitted: self.reqs_submitted + 1,
+            waiting_reqs: self.waiting_reqs + 1,
+        }
+    }
+
+    action start_warmup_task(self) -> State {
+        require !self.in_warmup;
+        require self.warmup_remaining > 0;
+        require self.active_reqs == 0;
+        require self.waiting_reqs == 0 || ALLOW_NO_PREEMPT_BUG;
+        Self {
+            ..self,
+            in_warmup: true,
+            slot0dirty: true,
+            preempt_violation: self.preempt_violation || self.waiting_reqs > 0,
+        }
+    }
+
+    action finish_warmup_task(self) -> State {
+        require self.in_warmup;
+        Self {
+            ..self,
+            in_warmup: false,
+            warmup_remaining: self.warmup_remaining - 1,
+            slot0dirty: if ALLOW_DIRTY_SLOT0BUG { true } else { false },
+        }
+    }
+
+    action admit_and_step_request(self) -> State {
+        require !self.in_warmup;
+        require self.waiting_reqs > 0;
+        Self {
+            ..self,
+            waiting_reqs: self.waiting_reqs - 1,
+            active_reqs: self.active_reqs + 1,
+            dirty_serve_violation: self.dirty_serve_violation || self.slot0dirty,
+        }
+    }
+
+    action complete_request(self) -> State {
+        require self.active_reqs > 0;
+        Self {
+            ..self,
+            active_reqs: self.active_reqs - 1,
+        }
+    }
+
+    action idle_done(self) -> State {
+        require self.reqs_submitted == MAX_REQS;
+        require self.waiting_reqs == 0;
+        require self.active_reqs == 0;
+        require self.warmup_remaining == 0;
+        require !self.in_warmup;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.submit_request(),
+            self.start_warmup_task(),
+            self.finish_warmup_task(),
+            self.admit_and_step_request(),
+            self.complete_request(),
+            self.idle_done(),
+        }
+    }
+
+    fn request_preempts_warmup(self) -> Bool {
+        !self.preempt_violation
+    }
+
+    fn slot0clean_before_serve(self) -> Bool {
+        !self.dirty_serve_violation
+        && (self.active_reqs > 0 ==> !self.in_warmup && !self.slot0dirty)
+    }
+
+    fn warmup_queue_bounded(self) -> Bool {
+        self.warmup_remaining <= INIT_WARMUP_TASKS
+    }
+
+    fn all_requests_always_complete() -> Temporal {
+        leads_to(
+            fn(st: State) {
+                st.waiting_reqs > 0 || st.active_reqs > 0
+            },
+            fn(st: State) {
+                st.waiting_reqs == 0 && st.active_reqs == 0
+            }
+        )
+    }
+
+    fn warmup_drains_when_idle() -> Temporal {
+        leads_to(
+            fn(st: State) {
+                st.reqs_submitted == MAX_REQS
+            },
+            fn(st: State) {
+                st.warmup_remaining == 0 && !st.in_warmup
+            }
+        )
+    }
+}
+
+model IdleWarmup {
+    const ALLOW_DIRTY_SLOT0BUG = false;
+    const ALLOW_NO_PREEMPT_BUG = false;
+    const INIT_WARMUP_TASKS = 3;
+    const MAX_REQS = 2;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::request_preempts_warmup,
+        State::slot0clean_before_serve,
+        State::warmup_queue_bounded,
+    ];
+}
+
+model IdleWarmupBrokenDirtySlot0 {
+    expect = invariant(State::slot0clean_before_serve);
+    const ALLOW_DIRTY_SLOT0BUG = true;
+    const ALLOW_NO_PREEMPT_BUG = false;
+    const INIT_WARMUP_TASKS = 2;
+    const MAX_REQS = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [State::slot0clean_before_serve];
+}
+
+model IdleWarmupBrokenNoPreempt {
+    expect = invariant(State::request_preempts_warmup);
+    const ALLOW_DIRTY_SLOT0BUG = false;
+    const ALLOW_NO_PREEMPT_BUG = true;
+    const INIT_WARMUP_TASKS = 2;
+    const MAX_REQS = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [State::request_preempts_warmup];
+}
+
+model IdleWarmupLiveness {
+    const ALLOW_DIRTY_SLOT0BUG = false;
+    const ALLOW_NO_PREEMPT_BUG = false;
+    const INIT_WARMUP_TASKS = 2;
+    const MAX_REQS = 2;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::request_preempts_warmup,
+        State::slot0clean_before_serve,
+    ];
+    fairness = [
+        weakly_fair(State::finish_warmup_task),
+        weakly_fair(State::admit_and_step_request),
+        weakly_fair(State::complete_request),
+        weakly_fair(State::start_warmup_task),
+    ];
+    properties = [
+        State::all_requests_always_complete,
+        State::warmup_drains_when_idle,
+    ];
+}

@@ -1,0 +1,105 @@
+// Migrated from ImageReplay.tla by `spock migrate`.
+
+const DROP_TOOL: Bool;
+const IGNORE_PIXELS: Bool;
+
+type Elem =
+    | Absent
+    | User
+    | Tool
+
+struct State {
+    source: Elem,
+    requested: Int,
+    expanded: Int,
+    prior: Int,
+    hit: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { source: Absent, requested: 0, expanded: 0, prior: 0, hit: false }
+    }
+
+    action replay(self, s: Elem, k: Int) -> State {
+        require self.source in {Absent, s};
+        Self {
+            ..self,
+            source: s,
+            requested: k,
+            expanded: if DROP_TOOL && s == Tool { 0 } else { k },
+            prior: self.expanded,
+            hit: self.expanded != 0 && (IGNORE_PIXELS || self.expanded == k),
+        }
+    }
+
+    action next(self) -> State {
+        any s in {User, Tool},
+        k in 1..=2 {
+            self.replay(s, k)
+        }
+    }
+
+    fn image_preserved(self) -> Bool {
+        self.expanded == self.requested
+    }
+
+    fn no_stale_image(self) -> Bool {
+        self.hit ==> self.prior == self.requested && self.requested != 0
+    }
+
+    fn repeat_reused(self) -> Bool {
+        self.prior != 0 && self.prior == self.requested ==> self.hit
+    }
+}
+
+model ImageReplay {
+    const DROP_TOOL = false;
+    const IGNORE_PIXELS = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::image_preserved,
+        State::no_stale_image,
+        State::repeat_reused,
+    ];
+}
+
+model replay_induction {
+    deadlock = false;
+    const DROP_TOOL = false;
+    const IGNORE_PIXELS = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::image_preserved,
+        State::no_stale_image,
+        State::repeat_reused,
+    ];
+}
+
+model ImageReplayBrokenPixels {
+    expect = invariant(State::no_stale_image);
+    const DROP_TOOL = false;
+    const IGNORE_PIXELS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::image_preserved,
+        State::no_stale_image,
+        State::repeat_reused,
+    ];
+}
+
+model ImageReplayBrokenTool {
+    expect = invariant(State::image_preserved);
+    const DROP_TOOL = true;
+    const IGNORE_PIXELS = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::image_preserved,
+        State::no_stale_image,
+        State::repeat_reused,
+    ];
+}

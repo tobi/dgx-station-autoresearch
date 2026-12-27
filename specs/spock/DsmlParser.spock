@@ -1,0 +1,237 @@
+// Migrated from DsmlParser.tla by `spock migrate`.
+
+const DROP_INVOKE_AT_EOF: Bool;
+const MAX_TOOL_CALLS: Int;
+
+type Mode =
+    | Thinking
+    | Text
+    | ToolBlock
+    | Done
+
+type Violation =
+    | None
+    | TextBeforeThinkClose
+    | ToolBeforeThinkClose
+    | EmitAfterDone
+
+fn assumption_1() -> Bool {
+    MAX_TOOL_CALLS >= 1
+}
+
+struct State {
+    thinking_enabled: Bool,
+    mode: Mode,
+    reasoning_deltas: 0..=2,
+    reasoning_closed: Bool,
+    text_deltas: 0..=2,
+    tool_calls: 0..=MAX_TOOL_CALLS,
+    pending_invoke: Bool,
+    dropped_invoke: Bool,
+    violation: Violation,
+}
+
+impl State {
+    action init() -> State {
+        let thinking_enabled: Bool = one_of({true, false});
+        State {
+            thinking_enabled,
+            mode: if thinking_enabled { Thinking } else { Text },
+            reasoning_deltas: 0,
+            reasoning_closed: false,
+            text_deltas: 0,
+            tool_calls: 0,
+            pending_invoke: false,
+            dropped_invoke: false,
+            violation: Violation::None,
+        }
+    }
+
+    action push_reasoning(self) -> State {
+        require self.mode == Thinking;
+        require self.reasoning_deltas < 2;
+        Self {
+            ..self,
+            reasoning_deltas: self.reasoning_deltas + 1,
+        }
+    }
+
+    action close_think(self) -> State {
+        require self.mode == Thinking;
+        Self {
+            ..self,
+            mode: Text,
+            reasoning_closed: true,
+        }
+    }
+
+    action push_text(self) -> State {
+        require self.mode == Text;
+        require self.text_deltas < 2;
+        Self {
+            ..self,
+            text_deltas: self.text_deltas + 1,
+            violation:
+                if self.thinking_enabled && !self.reasoning_closed {
+                    TextBeforeThinkClose
+                } else {
+                    self.violation
+                },
+        }
+    }
+
+    action open_tool_block(self) -> State {
+        require self.mode == Text;
+        Self {
+            ..self,
+            mode: ToolBlock,
+            violation:
+                if self.thinking_enabled && !self.reasoning_closed {
+                    ToolBeforeThinkClose
+                } else {
+                    self.violation
+                },
+        }
+    }
+
+    action buffer_invoke(self) -> State {
+        require self.mode == ToolBlock;
+        require !self.pending_invoke;
+        require self.tool_calls < MAX_TOOL_CALLS;
+        Self {
+            ..self,
+            pending_invoke: true,
+        }
+    }
+
+    action emit_invoke(self) -> State {
+        require self.mode == ToolBlock;
+        require self.pending_invoke;
+        require self.tool_calls < MAX_TOOL_CALLS;
+        Self {
+            ..self,
+            tool_calls: self.tool_calls + 1,
+            pending_invoke: false,
+        }
+    }
+
+    action close_tool_block(self) -> State {
+        require self.mode == ToolBlock;
+        require !self.pending_invoke;
+        Self {
+            ..self,
+            mode: Done,
+        }
+    }
+
+    action finish_eof(self) -> State {
+        require self.mode != Done;
+        if self.mode == Thinking {
+            Self {
+                ..self,
+                mode: Done,
+                reasoning_closed: true,
+            }
+        } else {
+            if self.mode == Text {
+                Self {
+                    ..self,
+                    mode: Done,
+                }
+            } else {
+                if self.pending_invoke && !DROP_INVOKE_AT_EOF {
+                    Self {
+                        ..self,
+                        tool_calls: self.tool_calls + 1,
+                        pending_invoke: false,
+                        dropped_invoke: false,
+                        mode: Done,
+                    }
+                } else {
+                    if self.pending_invoke && DROP_INVOKE_AT_EOF {
+                        Self {
+                            ..self,
+                            pending_invoke: false,
+                            dropped_invoke: true,
+                            mode: Done,
+                        }
+                    } else {
+                        Self {
+                            ..self,
+                            pending_invoke: false,
+                            mode: Done,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    action done(self) -> State {
+        require self.mode == Done;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.push_reasoning(),
+            self.close_think(),
+            self.push_text(),
+            self.open_tool_block(),
+            self.buffer_invoke(),
+            self.emit_invoke(),
+            self.close_tool_block(),
+            self.finish_eof(),
+            self.done(),
+        }
+    }
+
+    fn no_violation(self) -> Bool {
+        self.violation == Violation::None
+    }
+
+    fn reasoning_closed_before_text_or_tool(self) -> Bool {
+        self.thinking_enabled
+        && (self.text_deltas > 0 || self.tool_calls > 0 || self.mode == ToolBlock)
+        ==> self.reasoning_closed
+    }
+
+    fn chat_mode_never_emits_reasoning(self) -> Bool {
+        !self.thinking_enabled ==> self.reasoning_deltas == 0 && !self.reasoning_closed
+    }
+
+    fn no_dropped_invoke_at_eof(self) -> Bool {
+        !self.dropped_invoke
+    }
+
+    fn clean_terminal_buffer(self) -> Bool {
+        self.mode == Done ==> !self.pending_invoke && !self.dropped_invoke
+    }
+}
+
+model DsmlParser {
+    const DROP_INVOKE_AT_EOF = false;
+    const MAX_TOOL_CALLS = 2;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::no_violation,
+        State::reasoning_closed_before_text_or_tool,
+        State::chat_mode_never_emits_reasoning,
+        State::no_dropped_invoke_at_eof,
+        State::clean_terminal_buffer,
+    ];
+}
+
+model DsmlParserBrokenEof {
+    expect = invariant(State::no_dropped_invoke_at_eof);
+    const DROP_INVOKE_AT_EOF = true;
+    const MAX_TOOL_CALLS = 2;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [State::no_dropped_invoke_at_eof];
+}

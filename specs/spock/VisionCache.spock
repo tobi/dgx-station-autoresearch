@@ -1,0 +1,221 @@
+// Migrated from VisionCache.tla by `spock migrate`.
+
+const ALLOW_ARENA_LEAK_BUG: Bool;
+const ALLOW_CAP_BUG: Bool;
+const CACHE_CAP: Int;
+const NUM_IMAGES: Int;
+
+fn assumption_1() -> Bool {
+    CACHE_CAP >= 1 && NUM_IMAGES >= 2
+}
+
+fn range(s: Seq<1..=NUM_IMAGES>) -> Set<1..=NUM_IMAGES> {
+    {s[i - 1] for i in 1..=s.len()}
+}
+
+fn remove_key(s: Seq<1..=NUM_IMAGES>, k: 1..=NUM_IMAGES) -> Seq<1..=NUM_IMAGES> {
+    _select_seq_0(s, fn(x: 1..=NUM_IMAGES) { x != k })
+}
+
+struct State {
+    cache: Seq<1..=NUM_IMAGES>,
+    arena_busy: Bool,
+    arena_cursor: 0..=1,
+    encoding_key: 0..=NUM_IMAGES,
+    pinned: Set<1..=NUM_IMAGES>,
+    arena_violation: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            cache: [],
+            arena_busy: false,
+            arena_cursor: 0,
+            encoding_key: 0,
+            pinned: {},
+            arena_violation: false,
+        }
+    }
+
+    action cache_hit(self, k: Int) -> State {
+        require k in 1..=NUM_IMAGES;
+        require k in self.cache.elements();
+        Self {
+            ..self,
+            cache: remove_key(self.cache, k).push(k),
+            pinned: self.pinned | {k},
+        }
+    }
+
+    action start_encode_miss(self, k: Int) -> State {
+        require k in 1..=NUM_IMAGES;
+        require !(k in self.cache.elements());
+        require self.encoding_key == 0;
+        require if !ALLOW_ARENA_LEAK_BUG {
+            !self.arena_busy && self.arena_cursor == 0
+        } else {
+            true
+        };
+        Self {
+            ..self,
+            arena_violation: self.arena_violation || self.arena_busy || self.arena_cursor != 0,
+            arena_busy: true,
+            arena_cursor: 1,
+            encoding_key: k,
+        }
+    }
+
+    action finish_encode(self) -> State {
+        require self.encoding_key != 0;
+        if !ALLOW_ARENA_LEAK_BUG {
+            let k = self.encoding_key;
+            let trimmed = if !ALLOW_CAP_BUG && self.cache.len() >= CACHE_CAP {
+                self.cache.tail()
+            } else {
+                self.cache
+            };
+            Self {
+                ..self,
+                cache: trimmed.push(k),
+                arena_busy: false,
+                arena_cursor: 0,
+                pinned: self.pinned | {self.encoding_key},
+                encoding_key: 0,
+            }
+        } else {
+            let k = self.encoding_key;
+            let trimmed = if !ALLOW_CAP_BUG && self.cache.len() >= CACHE_CAP {
+                self.cache.tail()
+            } else {
+                self.cache
+            };
+            Self {
+                ..self,
+                cache: trimmed.push(k),
+                arena_busy: true,
+                arena_cursor: 1,
+                pinned: self.pinned | {self.encoding_key},
+                encoding_key: 0,
+            }
+        }
+    }
+
+    action release_pin(self, k: 1..=NUM_IMAGES) -> State {
+        require k in self.pinned;
+        Self {
+            ..self,
+            pinned: self.pinned - {k},
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any k in 1..=NUM_IMAGES {
+                self.cache_hit(k)
+            },
+            any k in 1..=NUM_IMAGES {
+                self.start_encode_miss(k)
+            },
+            self.finish_encode(),
+            any k in 1..=NUM_IMAGES {
+                self.release_pin(k)
+            },
+        }
+    }
+
+    fn type_ok(self) -> Bool {
+        (
+            all _e in self.cache.elements() {
+                _e in 1..=NUM_IMAGES
+            }
+        )
+        && self.cache.len() <= CACHE_CAP + 1
+        && true
+        && self.arena_cursor in 0..=1
+        && self.encoding_key in 0..=NUM_IMAGES
+        && self.pinned <= (1..=NUM_IMAGES)
+        && true
+    }
+
+    fn cache_bounded(self) -> Bool {
+        self.cache.len() <= CACHE_CAP
+    }
+
+    fn no_duplicate_keys(self) -> Bool {
+        all i in 1..=self.cache.len(),
+        j in 1..=self.cache.len() {
+            i != j ==> self.cache[i - 1] != self.cache[j - 1]
+        }
+    }
+
+    fn arena_exclusive(self) -> Bool {
+        !self.arena_violation
+    }
+
+    fn pinned_always_valid(self) -> Bool {
+        self.pinned <= (1..=NUM_IMAGES)
+    }
+}
+
+fn _select_seq_0(s: Seq<1..=NUM_IMAGES>, f: fn(1..=NUM_IMAGES) -> Bool) -> Seq<1..=NUM_IMAGES> {
+    if s.is_empty() {
+        []
+    } else {
+        let rest = _select_seq_0(s.tail(), f);
+        if f(s.head()) { [s.head()] ++ rest } else { rest }
+    }
+}
+
+model VisionCache {
+    const ALLOW_ARENA_LEAK_BUG = false;
+    const ALLOW_CAP_BUG = false;
+    const CACHE_CAP = 2;
+    const NUM_IMAGES = 3;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::cache_bounded,
+        State::no_duplicate_keys,
+        State::arena_exclusive,
+        State::pinned_always_valid,
+    ];
+}
+
+model VisionCacheBrokenArena {
+    expect = invariant(State::arena_exclusive);
+    const ALLOW_ARENA_LEAK_BUG = true;
+    const ALLOW_CAP_BUG = false;
+    const CACHE_CAP = 2;
+    const NUM_IMAGES = 3;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::cache_bounded,
+        State::no_duplicate_keys,
+        State::arena_exclusive,
+        State::pinned_always_valid,
+    ];
+}
+
+model VisionCacheBrokenCap {
+    expect = invariant(State::cache_bounded);
+    const ALLOW_ARENA_LEAK_BUG = false;
+    const ALLOW_CAP_BUG = true;
+    const CACHE_CAP = 2;
+    const NUM_IMAGES = 3;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    invariants = [
+        State::type_ok,
+        State::cache_bounded,
+        State::no_duplicate_keys,
+        State::arena_exclusive,
+        State::pinned_always_valid,
+    ];
+}

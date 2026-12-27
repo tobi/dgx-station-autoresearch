@@ -1,0 +1,222 @@
+// Migrated from D1Sidecar.tla by `spock migrate`.
+
+const ALLOW_GPU_MIX_BUG: Bool;
+const ALLOW_UNLOAD_WHILE_BUSY: Bool;
+const MAX_REQS: Int;
+
+type Sidecar =
+    | Stopped
+    | Spawning
+    | Ready
+
+fn assumption_1() -> Bool {
+    MAX_REQS >= 1
+}
+
+struct State {
+    sidecar: Sidecar,
+    rtx_vram_loaded: Bool,
+    gpu_isolated: Bool,
+    reqs_submitted: 0..=MAX_REQS,
+    pending_reqs: 0..=MAX_REQS,
+    in_flight: 0..=MAX_REQS,
+    unload_busy_bug: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            sidecar: Stopped,
+            rtx_vram_loaded: false,
+            gpu_isolated: true,
+            reqs_submitted: 0,
+            pending_reqs: 0,
+            in_flight: 0,
+            unload_busy_bug: false,
+        }
+    }
+
+    action arrive_request(self) -> State {
+        require self.reqs_submitted < MAX_REQS;
+        Self {
+            ..self,
+            reqs_submitted: self.reqs_submitted + 1,
+            pending_reqs: self.pending_reqs + 1,
+        }
+    }
+
+    action lazy_spawn(self) -> State {
+        require self.sidecar == Stopped;
+        require self.pending_reqs > 0;
+        Self {
+            ..self,
+            sidecar: Spawning,
+            gpu_isolated: if ALLOW_GPU_MIX_BUG { false } else { true },
+        }
+    }
+
+    action sidecar_ready(self) -> State {
+        require self.sidecar == Spawning;
+        Self {
+            ..self,
+            sidecar: Ready,
+            rtx_vram_loaded: true,
+        }
+    }
+
+    action forward_request(self) -> State {
+        require self.sidecar == Ready;
+        require self.pending_reqs > 0;
+        Self {
+            ..self,
+            pending_reqs: self.pending_reqs - 1,
+            in_flight: self.in_flight + 1,
+        }
+    }
+
+    action complete_request(self) -> State {
+        require self.sidecar == Ready;
+        require self.in_flight > 0;
+        Self {
+            ..self,
+            in_flight: self.in_flight - 1,
+        }
+    }
+
+    action idle_unload(self) -> State {
+        require self.sidecar == Ready;
+        require self.pending_reqs == 0;
+        require self.in_flight == 0 || ALLOW_UNLOAD_WHILE_BUSY;
+        Self {
+            ..self,
+            sidecar: Stopped,
+            rtx_vram_loaded: false,
+            unload_busy_bug: self.unload_busy_bug || self.in_flight > 0,
+            in_flight: 0,
+        }
+    }
+
+    action done(self) -> State {
+        require self.reqs_submitted == MAX_REQS;
+        require self.pending_reqs == 0;
+        require self.in_flight == 0;
+        require self.sidecar == Stopped;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.arrive_request(),
+            self.lazy_spawn(),
+            self.sidecar_ready(),
+            self.forward_request(),
+            self.complete_request(),
+            self.idle_unload(),
+            self.done(),
+        }
+    }
+
+    fn zero_vram_until_demand(self) -> Bool {
+        self.reqs_submitted == 0 ==> !self.rtx_vram_loaded && self.sidecar == Stopped
+    }
+
+    fn strict_gpu_isolation(self) -> Bool {
+        self.gpu_isolated
+    }
+
+    fn idle_unload_only_when_quiescent(self) -> Bool {
+        !self.unload_busy_bug
+    }
+
+    fn vram_matches_sidecar_state(self) -> Bool {
+        self.rtx_vram_loaded == (self.sidecar == Ready)
+    }
+
+    fn request_always_completes() -> Temporal {
+        leads_to(
+            fn(st: State) {
+                st.pending_reqs > 0 || st.in_flight > 0
+            },
+            fn(st: State) {
+                st.pending_reqs == 0 && st.in_flight == 0
+            }
+        )
+    }
+
+    fn idle_eventually_unloads_vram() -> Temporal {
+        leads_to(
+            fn(st: State) {
+                st.reqs_submitted == MAX_REQS
+            },
+            fn(st: State) {
+                !st.rtx_vram_loaded && st.sidecar == Stopped
+            }
+        )
+    }
+}
+
+model D1Sidecar {
+    const ALLOW_GPU_MIX_BUG = false;
+    const ALLOW_UNLOAD_WHILE_BUSY = false;
+    const MAX_REQS = 2;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::zero_vram_until_demand,
+        State::strict_gpu_isolation,
+        State::idle_unload_only_when_quiescent,
+        State::vram_matches_sidecar_state,
+    ];
+}
+
+model D1SidecarBrokenGpuMix {
+    expect = invariant(State::strict_gpu_isolation);
+    const ALLOW_GPU_MIX_BUG = true;
+    const ALLOW_UNLOAD_WHILE_BUSY = false;
+    const MAX_REQS = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [State::strict_gpu_isolation];
+}
+
+model D1SidecarBrokenUnloadBusy {
+    expect = invariant(State::idle_unload_only_when_quiescent);
+    const ALLOW_GPU_MIX_BUG = false;
+    const ALLOW_UNLOAD_WHILE_BUSY = true;
+    const MAX_REQS = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [State::idle_unload_only_when_quiescent];
+}
+
+model D1SidecarLiveness {
+    const ALLOW_GPU_MIX_BUG = false;
+    const ALLOW_UNLOAD_WHILE_BUSY = false;
+    const MAX_REQS = 2;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::zero_vram_until_demand,
+        State::strict_gpu_isolation,
+        State::idle_unload_only_when_quiescent,
+    ];
+    fairness = [
+        weakly_fair(State::lazy_spawn),
+        weakly_fair(State::sidecar_ready),
+        weakly_fair(State::forward_request),
+        weakly_fair(State::complete_request),
+        weakly_fair(State::idle_unload),
+    ];
+    properties = [
+        State::request_always_completes,
+        State::idle_eventually_unloads_vram,
+    ];
+}

@@ -1,0 +1,292 @@
+// Migrated from PrefixCacheThinking.tla by `spock migrate`.
+
+const ALLOW_POST_DECODE_SNAP: Bool;
+const MAX_TURNS: Int;
+const OVERWRITE_PRE_THINK_SNAP: Bool;
+const SNAPSHOT_INCLUDES_THINK: Bool;
+
+type Phase =
+    | Init
+    | Prefilled
+    | Decoded
+    | Done
+
+type Tokens =
+    | BOS
+    | SYS
+    | USER
+    | ASST
+    | THKOPEN
+    | REASON
+    | THKCLOSE
+    | ANS
+    | EOS
+
+fn assumption_1() -> Bool {
+    MAX_TURNS >= 2
+}
+
+fn lcp_len(a: Seq<Tokens>, b: Seq<Tokens>, idx: Int, max_len: Int) -> Int {
+    if idx > max_len || idx > a.len() || idx > b.len() {
+        idx - 1
+    } else {
+        if a[idx - 1] == b[idx - 1] { lcp_len(a, b, idx + 1, max_len) } else { idx - 1 }
+    }
+}
+
+fn snap_match_len(snap: Seq<Tokens>, prompt: Seq<Tokens>) -> Int {
+    {
+        let max_strict = prompt.len() - 1;
+        let lcp = lcp_len(snap, prompt, 1, max_strict);
+        if lcp == snap.len() {
+            lcp
+        } else {
+            ((if (lcp) >= 0 || (lcp) % 2 == 0 { (lcp) / 2 } else { (lcp) / 2 - 1 })) * 2
+        }
+    }
+}
+
+fn snap_is_exact(snap: Seq<Tokens>, prompt: Seq<Tokens>) -> Bool {
+    lcp_len(snap, prompt, 1, prompt.len() - 1) == snap.len()
+}
+
+fn build_prior_body(n_prior: Int, keep_prior_think: Bool) -> Seq<Tokens> {
+    if n_prior == 0 {
+        []
+    } else {
+        {
+            let seg = if keep_prior_think {
+                [THKOPEN, REASON, THKCLOSE, ANS, EOS, USER, ASST]
+            } else {
+                [THKCLOSE, ANS, EOS, USER, ASST]
+            };
+            (
+                build_prior_body(n_prior - 1, keep_prior_think) ++ seg
+            )
+        }
+    }
+}
+
+fn build_prompt(t: Int, has_tools: Bool, client_echoes_think: Bool) -> Seq<Tokens> {
+    {
+        let drop_thinking = !has_tools;
+        let keep_prior_think = !drop_thinking && client_echoes_think;
+        let base = (BOS, SYS, USER, ASST);
+        (
+            ([base.0, base.1, base.2, base.3] ++ build_prior_body(t - 1, keep_prior_think)) ++ [
+                THKOPEN,
+            ]
+        )
+    }
+}
+
+fn build_post_decode_seq(t: Int, has_tools: Bool, client_echoes_think: Bool) -> Seq<Tokens> {
+    (build_prompt(t, has_tools, client_echoes_think) ++ [REASON, THKCLOSE, ANS, EOS])
+}
+
+fn max_match_len(snaps: Set<Seq<Tokens>>, prompt: Seq<Tokens>) -> Int {
+    if snaps.is_empty() {
+        0
+    } else {
+        {
+            let lens = {snap_match_len(s, prompt) for s in snaps};
+            choose m in lens {
+                all x in lens {
+                    m >= x
+                }
+            }
+        }
+    }
+}
+
+struct State {
+    phase: Phase,
+    turn: 0..=MAX_TURNS,
+    has_tools: Bool,
+    client_echoes_think: Bool,
+    snaps: Set<Seq<Tokens>>,
+    last_prompt: Seq<Tokens>,
+    prev_prompt_len: Nat,
+    last_cached_len: Nat,
+    last_restore_exact: Bool,
+    last_restore_snap: Seq<Tokens>,
+}
+
+impl State {
+    action init() -> State {
+        let has_tools: Bool = one_of({true, false});
+        let client_echoes_think: Bool = one_of({true, false});
+        State {
+            phase: Init,
+            turn: 0,
+            has_tools,
+            client_echoes_think,
+            snaps: {},
+            last_prompt: [],
+            prev_prompt_len: 0,
+            last_cached_len: 0,
+            last_restore_exact: false,
+            last_restore_snap: [],
+        }
+    }
+
+    action prefill_turn(self) -> State {
+        require (self.phase == Init || self.phase == Decoded);
+        require self.turn < MAX_TURNS;
+        let next_turn = self.turn + 1;
+        let prompt = build_prompt(next_turn, self.has_tools, self.client_echoes_think);
+        let best_len = max_match_len(self.snaps, prompt);
+        let chosen_snap = if self.snaps.is_empty() || best_len == 0 {
+            []
+        } else {
+            choose s in self.snaps {
+                snap_match_len(s, prompt) == best_len
+            }
+        };
+        let is_exact = !chosen_snap.is_empty() && snap_is_exact(chosen_snap, prompt);
+        let new_prompt_snap = if SNAPSHOT_INCLUDES_THINK {
+            prompt
+        } else {
+            (if (1) >(prompt.len() - 1) { [] } else { prompt.slice(0, prompt.len() - 1) })
+        };
+        Self {
+            ..self,
+            phase: Prefilled,
+            turn: next_turn,
+            prev_prompt_len: self.last_prompt.len(),
+            last_prompt: prompt,
+            last_cached_len: best_len,
+            last_restore_exact: is_exact,
+            last_restore_snap: chosen_snap,
+            snaps: self.snaps | {new_prompt_snap},
+        }
+    }
+
+    action decode_turn(self) -> State {
+        require self.phase == Prefilled;
+        let pre_think_snap = if SNAPSHOT_INCLUDES_THINK {
+            self.last_prompt
+        } else {
+            (
+                if (1) >(self.last_prompt.len() - 1) {
+                    []
+                } else {
+                    self.last_prompt.slice(0, self.last_prompt.len() - 1)
+                }
+            )
+        };
+        let post_snap = build_post_decode_seq(self.turn, self.has_tools, self.client_echoes_think);
+        let next_snaps = if !ALLOW_POST_DECODE_SNAP {
+            self.snaps
+        } else {
+            if OVERWRITE_PRE_THINK_SNAP {
+                (self.snaps - {pre_think_snap}) | {post_snap}
+            } else {
+                self.snaps | {post_snap}
+            }
+        };
+        Self {
+            ..self,
+            phase: if self.turn == MAX_TURNS { Done } else { Decoded },
+            snaps: next_snaps,
+        }
+    }
+
+    action done(self) -> State {
+        require self.phase == Done;
+        self
+    }
+
+    action next(self) -> State {
+        any { self.prefill_turn(), self.decode_turn(), self.done() }
+    }
+
+    fn cached_prefix_exact_match(self) -> Bool {
+        self.last_cached_len > 0
+        ==> self.last_cached_len < self.last_prompt.len()
+        && self.last_cached_len <= self.last_restore_snap.len()
+        && all i in 1..=self.last_cached_len {
+            self.last_restore_snap[i - 1] == self.last_prompt[i - 1]
+        }
+    }
+
+    fn even_aligned_partial_restore(self) -> Bool {
+        self.last_cached_len > 0 && !self.last_restore_exact ==> self.last_cached_len % 2 == 0
+    }
+
+    fn never_miss_prior_prompt_on_next_turn(self) -> Bool {
+        (self.phase == Prefilled || self.phase == Decoded || self.phase == Done)
+        && self.turn >= 2
+        ==> self.last_cached_len >= self.prev_prompt_len - 1
+    }
+
+    fn tool_continuation_hits_post_decode(self) -> Bool {
+        ALLOW_POST_DECODE_SNAP
+        && (self.phase == Prefilled || self.phase == Decoded || self.phase == Done)
+        && self.turn >= 2
+        && self.has_tools
+        && self.client_echoes_think
+        ==> self.last_cached_len >= self.prev_prompt_len + 4
+    }
+
+    fn pre_think_snap_stops_before_think(self) -> Bool {
+        all s in self.snaps {
+            s.len() > 0 ==> s[s.len() - 1] != THKOPEN
+        }
+    }
+}
+
+model PrefixCacheThinking {
+    const ALLOW_POST_DECODE_SNAP = true;
+    const MAX_TURNS = 3;
+    const OVERWRITE_PRE_THINK_SNAP = false;
+    const SNAPSHOT_INCLUDES_THINK = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::cached_prefix_exact_match,
+        State::even_aligned_partial_restore,
+        State::never_miss_prior_prompt_on_next_turn,
+        State::tool_continuation_hits_post_decode,
+        State::pre_think_snap_stops_before_think,
+    ];
+}
+
+model PrefixCacheThinkingBrokenEvict {
+    expect = invariant(State::never_miss_prior_prompt_on_next_turn);
+    const ALLOW_POST_DECODE_SNAP = true;
+    const MAX_TURNS = 3;
+    const OVERWRITE_PRE_THINK_SNAP = true;
+    const SNAPSHOT_INCLUDES_THINK = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::cached_prefix_exact_match,
+        State::even_aligned_partial_restore,
+        State::never_miss_prior_prompt_on_next_turn,
+        State::tool_continuation_hits_post_decode,
+        State::pre_think_snap_stops_before_think,
+    ];
+}
+
+model PrefixCacheThinkingBrokenSnap {
+    expect = invariant(State::pre_think_snap_stops_before_think);
+    const ALLOW_POST_DECODE_SNAP = false;
+    const MAX_TURNS = 3;
+    const OVERWRITE_PRE_THINK_SNAP = false;
+    const SNAPSHOT_INCLUDES_THINK = true;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::cached_prefix_exact_match,
+        State::even_aligned_partial_restore,
+        State::never_miss_prior_prompt_on_next_turn,
+        State::pre_think_snap_stops_before_think,
+    ];
+}

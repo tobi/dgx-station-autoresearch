@@ -1,0 +1,293 @@
+// Migrated from RtxSidecarMux.tla by `spock migrate`.
+
+const ALLOW_CO_RESIDENT: Bool;
+const ALLOW_GPU_MIX: Bool;
+const ALLOW_KILL_WHILE_BUSY: Bool;
+const MAX_REQS_PER_KIND: Int;
+
+type Kinds =
+    | D1
+    | Embed
+
+type StateKind =
+    | Stopped
+    | Spawning
+    | Ready
+
+fn assumption_1() -> Bool {
+    MAX_REQS_PER_KIND >= 1
+}
+
+fn other(k: Kinds) -> Kinds {
+    if k == D1 { Embed } else { D1 }
+}
+
+struct State {
+    state: Map<Kinds, StateKind>,
+    vram_loaded: Map<Kinds, Bool>,
+    submitted: Map<Kinds, 0..=MAX_REQS_PER_KIND>,
+    pending: Map<Kinds, 0..=MAX_REQS_PER_KIND>,
+    in_flight: Map<Kinds, 0..=MAX_REQS_PER_KIND>,
+    gpu_isolated: Bool,
+    kill_busy_bug: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            state: {k -> Stopped for k: Kinds},
+            vram_loaded: {k -> false for k: Kinds},
+            submitted: {k -> 0 for k: Kinds},
+            pending: {k -> 0 for k: Kinds},
+            in_flight: {k -> 0 for k: Kinds},
+            gpu_isolated: true,
+            kill_busy_bug: false,
+        }
+    }
+
+    action arrive(self, k: Kinds) -> State {
+        require true;
+        require self.submitted[k] < MAX_REQS_PER_KIND;
+        Self {
+            ..self,
+            submitted: self.submitted.update(k, self.submitted[k] + 1),
+            pending: self.pending.update(k, self.pending[k] + 1),
+        }
+    }
+
+    action unload(self, k: Kinds) -> State {
+        require true;
+        require self.state[k] == Ready;
+        require self.pending[k] == 0;
+        require self.in_flight[k] == 0 || ALLOW_KILL_WHILE_BUSY;
+        Self {
+            ..self,
+            state: self.state.update(k, Stopped),
+            vram_loaded: self.vram_loaded.update(k, false),
+            kill_busy_bug: self.kill_busy_bug || self.in_flight[k] > 0,
+            in_flight: self.in_flight.update(k, 0),
+        }
+    }
+
+    action spawn(self, k: Kinds) -> State {
+        require true;
+        require self.state[k] == Stopped;
+        require self.pending[k] > 0;
+        require self.state[other(k)] == Stopped || ALLOW_CO_RESIDENT;
+        Self {
+            ..self,
+            state: self.state.update(k, Spawning),
+            gpu_isolated: if ALLOW_GPU_MIX { false } else { self.gpu_isolated },
+        }
+    }
+
+    action ready(self, k: Kinds) -> State {
+        require true;
+        require self.state[k] == Spawning;
+        Self {
+            ..self,
+            state: self.state.update(k, Ready),
+            vram_loaded: self.vram_loaded.update(k, true),
+        }
+    }
+
+    action forward(self, k: Kinds) -> State {
+        require true;
+        require self.state[k] == Ready;
+        require self.pending[k] > 0;
+        Self {
+            ..self,
+            pending: self.pending.update(k, self.pending[k] - 1),
+            in_flight: self.in_flight.update(k, self.in_flight[k] + 1),
+        }
+    }
+
+    action complete(self, k: Kinds) -> State {
+        require true;
+        require self.state[k] == Ready;
+        require self.in_flight[k] > 0;
+        Self {
+            ..self,
+            in_flight: self.in_flight.update(k, self.in_flight[k] - 1),
+        }
+    }
+
+    action done(self) -> State {
+        require all k: Kinds {
+            self.submitted[k] == MAX_REQS_PER_KIND
+            && self.pending[k] == 0
+            && self.in_flight[k] == 0
+            && self.state[k] == Stopped
+        };
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            any k: Kinds {
+                self.arrive(k)
+            },
+            any k: Kinds {
+                self.unload(k)
+            },
+            any k: Kinds {
+                self.spawn(k)
+            },
+            any k: Kinds {
+                self.ready(k)
+            },
+            any k: Kinds {
+                self.forward(k)
+            },
+            any k: Kinds {
+                self.complete(k)
+            },
+            self.done(),
+        }
+    }
+
+    fn mutual_exclusion_no_oom(self) -> Bool {
+        !(self.vram_loaded[D1] && self.vram_loaded[Embed])
+    }
+
+    fn swap_drains_before_unload(self) -> Bool {
+        !self.kill_busy_bug
+    }
+
+    fn zero_vram_until_demand(self) -> Bool {
+        self.submitted[D1] == 0
+        && self.submitted[Embed] == 0
+        ==> !self.vram_loaded[D1] && !self.vram_loaded[Embed]
+    }
+
+    fn strict_gpu_isolation(self) -> Bool {
+        self.gpu_isolated
+    }
+
+    fn all_decision_reqs_complete() -> Temporal {
+        leads_to(
+            fn(st: State) {
+                st.pending[D1] > 0 || st.in_flight[D1] > 0
+            },
+            fn(st: State) {
+                st.pending[D1] == 0 && st.in_flight[D1] == 0
+            }
+        )
+    }
+
+    fn all_embed_reqs_complete() -> Temporal {
+        leads_to(
+            fn(st: State) {
+                st.pending[Embed] > 0 || st.in_flight[Embed] > 0
+            },
+            fn(st: State) {
+                st.pending[Embed] == 0 && st.in_flight[Embed] == 0
+            }
+        )
+    }
+
+    fn idle_eventually_unloads_both() -> Temporal {
+        leads_to(
+            fn(st: State) {
+                st.submitted[D1] == MAX_REQS_PER_KIND && st.submitted[Embed] == MAX_REQS_PER_KIND
+            },
+            fn(st: State) {
+                !st.vram_loaded[D1] && !st.vram_loaded[Embed]
+            }
+        )
+    }
+}
+
+model RtxSidecarMux {
+    const ALLOW_CO_RESIDENT = false;
+    const ALLOW_GPU_MIX = false;
+    const ALLOW_KILL_WHILE_BUSY = false;
+    const MAX_REQS_PER_KIND = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::mutual_exclusion_no_oom,
+        State::swap_drains_before_unload,
+        State::zero_vram_until_demand,
+        State::strict_gpu_isolation,
+    ];
+}
+
+model RtxSidecarMuxBrokenGpuMix {
+    expect = invariant(State::strict_gpu_isolation);
+    const ALLOW_CO_RESIDENT = false;
+    const ALLOW_GPU_MIX = true;
+    const ALLOW_KILL_WHILE_BUSY = false;
+    const MAX_REQS_PER_KIND = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [State::strict_gpu_isolation];
+}
+
+model RtxSidecarMuxBrokenKillBusy {
+    expect = invariant(State::swap_drains_before_unload);
+    const ALLOW_CO_RESIDENT = false;
+    const ALLOW_GPU_MIX = false;
+    const ALLOW_KILL_WHILE_BUSY = true;
+    const MAX_REQS_PER_KIND = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [State::swap_drains_before_unload];
+}
+
+model RtxSidecarMuxBrokenOom {
+    expect = invariant(State::mutual_exclusion_no_oom);
+    const ALLOW_CO_RESIDENT = true;
+    const ALLOW_GPU_MIX = false;
+    const ALLOW_KILL_WHILE_BUSY = false;
+    const MAX_REQS_PER_KIND = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [State::mutual_exclusion_no_oom];
+}
+
+model RtxSidecarMuxLiveness {
+    const ALLOW_CO_RESIDENT = false;
+    const ALLOW_GPU_MIX = false;
+    const ALLOW_KILL_WHILE_BUSY = false;
+    const MAX_REQS_PER_KIND = 1;
+    init = State::init;
+    next = State::next;
+    assumptions = [assumption_1];
+    // TypeOK enforced statically by State's types.
+    invariants = [
+        State::mutual_exclusion_no_oom,
+        State::swap_drains_before_unload,
+        State::strict_gpu_isolation,
+    ];
+    fairness = [
+        all k: Kinds {
+            weakly_fair(fn(st: State) { st.unload(k) })
+        },
+        all k: Kinds {
+            weakly_fair(fn(st: State) { st.spawn(k) })
+        },
+        all k: Kinds {
+            weakly_fair(fn(st: State) { st.ready(k) })
+        },
+        all k: Kinds {
+            weakly_fair(fn(st: State) { st.forward(k) })
+        },
+        all k: Kinds {
+            weakly_fair(fn(st: State) { st.complete(k) })
+        },
+    ];
+    properties = [
+        State::all_decision_reqs_complete,
+        State::all_embed_reqs_complete,
+        State::idle_eventually_unloads_both,
+    ];
+}

@@ -1,0 +1,221 @@
+const DROP_MID: Bool;
+const DROP_TOOLS: Bool;
+const LEAK_SEARCH: Bool;
+const ACCEPT_BAD: Bool;
+const HOIST: Bool;
+const FORCE_IMAGE: Bool;
+const LEAK_SIDECAR: Bool;
+
+type Surface =
+    | Boot
+    | Catalog
+    | Detail
+    | Installer
+    | SideList
+    | SideDetail
+
+type Operation =
+    | Idle
+    | AddTool
+    | UpdateTool
+    | Invalid
+    | Conflict
+
+struct State {
+    vision: Bool,
+    surface: Surface,
+    compat: Bool,
+    mid: Bool,
+    additional: Bool,
+    search: Bool,
+    image: Bool,
+    op: Operation,
+    accepted: Bool,
+    anchored: Bool,
+}
+
+impl State {
+    action init() -> State {
+        let vision: Bool = one_of({false, true});
+        State { vision, surface: Boot, compat: false, mid: false,
+                additional: false, search: false, image: false,
+                op: Idle, accepted: false, anchored: false }
+    }
+
+    action observe(self) -> State {
+        any s in {Catalog, Detail, Installer, SideList, SideDetail} {
+            let publish: Bool = (s in {Catalog, Detail, Installer}) || LEAK_SIDECAR;
+            Self {
+                ..self,
+                surface: s,
+                compat: publish,
+                mid: publish && !(DROP_MID && s == Installer),
+                additional: publish && !(DROP_TOOLS && s == Catalog),
+                search: LEAK_SEARCH && s == Detail,
+                op: Idle, accepted: false, anchored: false,
+                image: publish && (self.vision || FORCE_IMAGE),
+            }
+        }
+    }
+
+    action submit(self) -> State {
+        require self.additional;
+        any k in {AddTool, UpdateTool, Invalid, Conflict} {
+            require k != UpdateTool || self.op == AddTool;
+            Self {
+                ..self,
+                op: k,
+                accepted: (k in {AddTool, UpdateTool}) || ACCEPT_BAD,
+                anchored: (k in {AddTool, UpdateTool}) && !(HOIST && k == UpdateTool),
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any { self.observe(), self.submit() }
+    }
+
+    fn primary_only(self) -> Bool {
+        self.compat == (self.surface in {Catalog, Detail, Installer})
+    }
+    fn system_messages(self) -> Bool { self.mid == self.compat }
+    fn tool_flags(self) -> Bool { self.additional == self.compat && !self.search }
+    fn valid_only(self) -> Bool { self.accepted == (self.op in {AddTool, UpdateTool}) }
+    fn preserve_prefix(self) -> Bool { self.accepted ==> self.anchored }
+    fn boot_input(self) -> Bool { self.image == (self.compat && self.vision) }
+}
+
+model Discovery {
+    const DROP_MID = false;
+    const DROP_TOOLS = false;
+    const LEAK_SEARCH = false;
+    const ACCEPT_BAD = false;
+    const HOIST = false;
+    const FORCE_IMAGE = false;
+    const LEAK_SIDECAR = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::primary_only, State::system_messages, State::tool_flags,
+        State::valid_only, State::preserve_prefix, State::boot_input,
+    ];
+}
+
+model DiscoveryBrokenMid {
+    expect = invariant(State::system_messages);
+    const DROP_MID = true;
+    const DROP_TOOLS = false;
+    const LEAK_SEARCH = false;
+    const ACCEPT_BAD = false;
+    const HOIST = false;
+    const FORCE_IMAGE = false;
+    const LEAK_SIDECAR = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::primary_only, State::system_messages, State::tool_flags,
+        State::valid_only, State::preserve_prefix, State::boot_input,
+    ];
+}
+
+model DiscoveryBrokenTools {
+    expect = invariant(State::tool_flags);
+    const DROP_MID = false;
+    const DROP_TOOLS = true;
+    const LEAK_SEARCH = false;
+    const ACCEPT_BAD = false;
+    const HOIST = false;
+    const FORCE_IMAGE = false;
+    const LEAK_SIDECAR = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::primary_only, State::system_messages, State::tool_flags,
+        State::valid_only, State::preserve_prefix, State::boot_input,
+    ];
+}
+
+model DiscoveryBrokenSearch {
+    expect = invariant(State::tool_flags);
+    const DROP_MID = false;
+    const DROP_TOOLS = false;
+    const LEAK_SEARCH = true;
+    const ACCEPT_BAD = false;
+    const HOIST = false;
+    const FORCE_IMAGE = false;
+    const LEAK_SIDECAR = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::primary_only, State::system_messages, State::tool_flags,
+        State::valid_only, State::preserve_prefix, State::boot_input,
+    ];
+}
+
+model DiscoveryBrokenValidation {
+    expect = invariant(State::valid_only);
+    const DROP_MID = false;
+    const DROP_TOOLS = false;
+    const LEAK_SEARCH = false;
+    const ACCEPT_BAD = true;
+    const HOIST = false;
+    const FORCE_IMAGE = false;
+    const LEAK_SIDECAR = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::primary_only, State::system_messages, State::tool_flags,
+        State::valid_only, State::preserve_prefix, State::boot_input,
+    ];
+}
+
+model DiscoveryBrokenPrefix {
+    expect = invariant(State::preserve_prefix);
+    const DROP_MID = false;
+    const DROP_TOOLS = false;
+    const LEAK_SEARCH = false;
+    const ACCEPT_BAD = false;
+    const HOIST = true;
+    const FORCE_IMAGE = false;
+    const LEAK_SIDECAR = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::primary_only, State::system_messages, State::tool_flags,
+        State::valid_only, State::preserve_prefix, State::boot_input,
+    ];
+}
+
+model DiscoveryBrokenImage {
+    expect = invariant(State::boot_input);
+    const DROP_MID = false;
+    const DROP_TOOLS = false;
+    const LEAK_SEARCH = false;
+    const ACCEPT_BAD = false;
+    const HOIST = false;
+    const FORCE_IMAGE = true;
+    const LEAK_SIDECAR = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::primary_only, State::system_messages, State::tool_flags,
+        State::valid_only, State::preserve_prefix, State::boot_input,
+    ];
+}
+
+model DiscoveryBrokenSidecar {
+    expect = invariant(State::primary_only);
+    const DROP_MID = false;
+    const DROP_TOOLS = false;
+    const LEAK_SEARCH = false;
+    const ACCEPT_BAD = false;
+    const HOIST = false;
+    const FORCE_IMAGE = false;
+    const LEAK_SIDECAR = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::primary_only, State::system_messages, State::tool_flags,
+        State::valid_only, State::preserve_prefix, State::boot_input,
+    ];
+}

@@ -1,0 +1,133 @@
+// Project a cache onto a single interner entry and any one retained KV key.
+// A key binds (parent serial, prepared image incl. start). Zero means absent.
+// Unrelated misses can advance the serial even while this entry stays resident.
+const LIMIT: Int;
+const IMAGES: Int;
+const RECYCLE: Bool;
+const FORGET_PARENT: Bool;
+
+struct State {
+    serial: Int,
+    resident: Int,
+    parent: Int,
+    pixel: Int,
+    saved: Int,
+    saved_parent: Int,
+    saved_pixel: Int,
+    stale: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            serial: 0,
+            resident: 0,
+            parent: 0,
+            pixel: 0,
+            saved: 0,
+            saved_parent: 0,
+            saved_pixel: 0,
+            stale: false,
+        }
+    }
+
+    action identify(self, parent: Int, pixel: Int) -> State {
+        let hit = self.resident != 0
+        && self.pixel == pixel
+        && (FORGET_PARENT || self.parent == parent);
+        require hit || self.serial < LIMIT;
+        let id = if hit { self.resident } else { self.serial + 1 };
+        Self {
+            ..self,
+            resident: id,
+            parent,
+            pixel,
+            serial: if hit { self.serial } else { id },
+            stale: id == self.saved && (parent != self.saved_parent || pixel != self.saved_pixel),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any p in 0..=self.serial,
+            x in 1..=IMAGES {
+                self.identify(p, x)
+            },
+            {
+                require self.serial < LIMIT;
+                Self {
+                    ..self,
+                    serial: self.serial + 1,
+                }
+            },
+            {
+                require self.resident != 0;
+                Self {
+                    ..self,
+                    saved: self.resident,
+                    saved_parent: self.parent,
+                    saved_pixel: self.pixel,
+                }
+            },
+            Self {
+                ..self,
+                resident: 0,
+                serial: if RECYCLE { 0 } else { self.serial },
+            },
+        }
+    }
+
+    fn allocated(self) -> Bool {
+        self.serial >= 0
+        && self.resident >= 0
+        && self.resident <= self.serial
+        && self.saved >= 0
+        && self.saved <= self.serial
+    }
+
+    fn binding(self) -> Bool {
+        self.resident != 0
+        && self.resident == self.saved
+        ==> self.parent == self.saved_parent && self.pixel == self.saved_pixel
+    }
+
+    fn no_alias(self) -> Bool {
+        !self.stale
+    }
+}
+
+// LIMIT unbound: no wrap at any serial budget. Exhaustion rejects misses.
+model identity_induction {
+    const RECYCLE = false;
+    const FORGET_PARENT = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::allocated,
+        State::binding,
+        State::no_alias,
+    ];
+    deadlock = false;
+}
+
+model recycled_after_eviction {
+    const LIMIT = 3;
+    const IMAGES = 2;
+    const RECYCLE = true;
+    const FORGET_PARENT = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_alias];
+    expect = invariant(State::no_alias);
+}
+
+model last_image_only {
+    const LIMIT = 3;
+    const IMAGES = 2;
+    const RECYCLE = false;
+    const FORGET_PARENT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_alias];
+    expect = invariant(State::no_alias);
+}
