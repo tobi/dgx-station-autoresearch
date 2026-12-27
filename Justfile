@@ -29,7 +29,11 @@ verify-equiv url="http://127.0.0.1:8002":
 verify-long-context target="505000" url="http://127.0.0.1:8002":
     ./scripts/run_test_cycle.sh --command uv run --quiet python scripts/verify_long_context.py --url {{url}} --target-tokens {{target}}
 
-# Run Rust trace-conformance tests (`everystate conform`) across all 15 TLA+ modules.
+# Exercise full image histories, same-size swaps and Responses tool images against local ds.
+eval-vision:
+    ./scripts/run_test_cycle.sh --command uv run --script evals/vision_torture.py
+
+# Run Rust trace-conformance tests (`everystate conform`).
 test-conform:
     cargo test --release -p ds-frontend everystate_conform_ -- --nocapture
     cargo test --release -p ds-engine everystate_conform_ -- --nocapture
@@ -45,7 +49,7 @@ clippy:
 clippy-all:
     cargo clippy --workspace --all-targets -- -D warnings
 
-# Full gate: all 22 TLA+ specs + 26 mutations + strict clippy + workspace CPU & 15/15 conform tests.
+# Full gate: TLA+ specs and mutations, strict clippy, workspace CPU and conformance tests.
 test: verify-specs clippy
     cargo test --release -p ds-arena -p ds-config -p ds-engram -p ds-weights -p ds-frontend -p ds-engine -p ds-server -p ds-bench -p qwen3-embed -- --skip gb300_
     cargo test --release -p d1-decision -- --skip rtx2000_

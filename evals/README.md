@@ -224,3 +224,49 @@ verifier isolation; its result is **not** a Terminal-Bench score. Inspect and
 adapter upgrades were checked in an isolated environment, leaving ongoing
 quality runs' shared virtualenv untouched. ACP is constrained below 1.0 because
 Inspect 0.3.264 imports `acp.helpers`, removed in ACP 1.x.
+
+### Local Responses regression checks
+
+Use `just eval-vision` for the 32-turn, 80-image numbered-card conversation.
+Each newly generated card has a distinct five-digit number. Only the pixels carry
+its number and background color. Each turn appends the actual assistant answer,
+including mistakes. `replay_hits` scores exact number, background, and ordered
+pair separately, excluding controls. Swaps keep prompt text and shape fixed;
+identical retries and independently salted calls deliberately use the same card.
+The runner also compares tool results to direct inputs, cold histories to warm
+histories, and the newest batch alone. Inputs include 1/8/16-bit PNG, RGBA,
+CMYK JPEG, GIF, WebP and BMP, through 8192×8192 and a large uncompressed BMP.
+
+```sh
+./scripts/run_test_cycle.sh --command uv run --script evals/vision_torture.py --quick
+./scripts/run_test_cycle.sh --command uv run --script evals/vision_torture.py --seed 413
+./scripts/run_test_cycle.sh --command uv run --script evals/vision_torture.py --resume YYYYMMDD-HHMMSS
+./scripts/run_test_cycle.sh --command uv run --script evals/additional_tools.py
+```
+
+`--resume` uses the timestamp under `evals/logs/vision-torture-*`. Wait for any
+in-flight request to finish before resuming. Previously answered requests are
+verified against their hashes, not re-sent; unanswered transport errors are
+retained and keep the reliability check red. Elapsed time includes interruptions.
+Use a new seed/run, not resume, for matched performance comparisons. The tool
+check records synthetic calls without executing anything. All target port 8002.
+
+### Pi streaming transcript and rejection tests
+
+From the repo root, after `bun install --frozen-lockfile` in
+`benchmarks/pi-coding-bench/`, run these independently under light load:
+
+```sh
+./scripts/run_test_cycle.sh --command bun benchmarks/pi-coding-bench/test-transcript.mjs
+./scripts/run_test_cycle.sh --command bun benchmarks/pi-coding-bench/test-invalid-updates.mjs
+```
+
+The first uses the benchmark's pinned Pi AI Responses adapter against the
+live model card. It checks the actual streamed text or tool name and argument
+object, stop reason, unchanged earlier wire items and cache reads. It records
+synthetic prompts, assistant outputs, server headroom and per-request seconds
+under `evals/logs/pi-transcript-*`. Calls get synthetic results only. Named
+prompt sections and tool removals are textual instructions emitted by Pi,
+not server-side access control: the client must enforce tool permissions.
+The second sends malformed updates Pi itself would not generate and expects
+HTTP 400. It doesn't require any tokens to be generated.
